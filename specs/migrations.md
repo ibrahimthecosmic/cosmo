@@ -126,6 +126,20 @@ Created lazily (unqualified — the connection's default schema) by `migrate` an
 `migrate baseline`; `migrate status` is read-only and treats a missing ledger as
 "nothing applied".
 
+**Projects sharing a ledger (B264).** With `cosmo.json#project` set, the ledger
+gains a nullable `project text` column (`ADD COLUMN IF NOT EXISTS`, on the write
+path only; reads go through `to_jsonb(row)`, so `status` reads a ledger from
+before it), every row this project writes carries it, and a run plans against
+its own rows and the untagged ones (`ledger.ts#ownRows`): another project's rows
+are neither `missing` nor an ordering constraint. Untagged rows whose file this
+project has are claimed (tagged) when it writes — a ledger shared from before
+the column, or before the project was named. A file whose name another project's
+row holds is refused by name (the ledger's key is the file name): distinct
+names, or a `migrations.table` of its own. Unnamed, a project sees only untagged
+rows; two unnamed projects still read each other's history, and the out-of-order
+refusal that follows says so before it offers the squash directive, which would
+retire the other project's rows.
+
 **`pull` excludes the ledger**: a relation whose name equals `migrations.table`,
 in any schema, never becomes a base interface or a cache entry. It stays a plain
 table for everything else (`FOR ALL TABLES` publications include it; the

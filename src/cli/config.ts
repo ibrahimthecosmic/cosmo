@@ -27,6 +27,12 @@ export interface CosmoConfig {
   seed?: string;
   /** Subscriptions publication name (default `cosmo`). */
   publication?: string;
+  /** The name this project goes by in a database it shares with others
+   * (B263, B264): the publication records which tables it wants, so another
+   * project's `subscription-setup` keeps them, and the migrations ledger
+   * tags its rows, so another project's history is not this one's. Unset,
+   * neither is told apart — one app per database. */
+  project?: string;
   /** `subscription-setup` provisioning knobs (specs/cli.md). */
   subscription?: {
     /** Tenant column exposed through `REPLICA IDENTITY USING INDEX` over
@@ -108,6 +114,7 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
     'classes',
     'seed',
     'publication',
+    'project',
     'subscription',
     'import',
     'pull',
@@ -188,6 +195,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       'classes',
       'seed',
       'publication',
+      'project',
       'import',
     ] as const
   ) {

@@ -102,6 +102,7 @@ const SUBSCRIBE = group({
   keyedRefreshCap: 'count',
   selfWrite: 'boolean',
   selfWriteCap: 'count',
+  publicationCheck: 'ms',
 });
 
 /** `cache.reads` (specs/read-cache.md): the key set is closed here, the

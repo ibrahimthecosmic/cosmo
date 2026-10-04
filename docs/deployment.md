@@ -143,6 +143,35 @@ fixed, the stream comes up and the live queries catch up without a restart. A
 live query with no `error` listener prints its first error, so a missing
 listener does not hide a broken stream ([Live queries](live-queries.md)).
 
+## Two apps, one database
+
+Two services with their own models on one database share two things by default:
+the publication (`cosmo`) and the migrations ledger (`cosmo_migrations`). Give
+each a `project` in its `cosmo.json`:
+
+```jsonc
+{ "project": "orders", "metadata": "src/cosmo.metadata.ts" /* … */ }
+```
+
+- **The publication.** `cosmo subscription-setup` (and `migrate`'s reconcile)
+  records which tables each project wants and keeps a table another project
+  recorded, saying so; `--prune` drops it anyway. Without names, one service's
+  setup drops the other's tables — its line says `dropped (no model covers it)`
+  and suggests the name. Each service can also take a publication of its own
+  (`publication` in `cosmo.json`; each client then holds its own slot).
+- **The ledger.** `cosmo migrate` tags its rows with the project and plans
+  against its own: the other service's files are neither `missing` nor
+  out-of-order. A ledger shared from before is claimed file by file. Two
+  projects cannot both have a file of one name — or give each its own
+  `migrations.table`.
+- **The client notices regardless.** A table the client watches that leaves the
+  publication — a service without a name, a hand `ALTER PUBLICATION` — is an
+  outage on that table within `subscribe.publicationCheck` (30 s): the read
+  cache stops admitting and says so, every live query on it gets an `error`
+  naming the fix, and they refresh once the table is back. Give each client a
+  `name` so its warnings say which service spoke
+  ([observability](observability.md)).
+
 ## Taking request JSON
 
 A query built from a request — a filter UI, a GraphQL layer, a search API —

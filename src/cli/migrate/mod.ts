@@ -34,9 +34,11 @@ import {
   unguarded,
 } from '../session.ts';
 import {
+  claimRows,
   ensureLedger,
   insertLedgerRow,
   type LedgerRow,
+  ownRows,
   type Queryable,
   readLedger,
   resolveLedger,
@@ -295,6 +297,9 @@ export interface ConnectionOptions {
   log: (line: string) => void;
   /** Warnings (stderr): the missing-file notices. */
   warn: (line: string) => void;
+  /** `cosmo.json#project` (B264): this project's ledger rows are tagged,
+   * and another project's are not its history. */
+  project?: string;
 }
 
 export interface MigrateOptions extends ConnectionOptions {
@@ -319,6 +324,40 @@ export interface MigrateOptions extends ConnectionOptions {
   afterApply?: () => Promise<void>;
 }
 
+/** The ledger rows this project plans against (B264): its own and the
+ * untagged ones (`ownRows`) — after `claim`ing the untagged rows whose files
+ * it has, when it writes. A file whose name another project recorded is a
+ * problem, kept on the session (`foreign`): the ledger's key is the name. */
+async function projectRows(
+  session: Session,
+  files: MigrationFile[],
+  claim: boolean,
+): Promise<LedgerRow[]> {
+  const { sql, ledger, project } = session;
+  let rows = await readLedger(sql, ledger);
+  if (project !== undefined && claim) {
+    const names = new Set(files.map((file) => file.name));
+    const untagged = rows.filter((row) =>
+      row.project === null && names.has(row.name)
+    );
+    if (untagged.length > 0) {
+      await claimRows(sql, ledger, project, untagged.map((row) => row.name));
+      rows = await readLedger(sql, ledger);
+    }
+  }
+  const own = ownRows(rows, project);
+  const theirs = new Map(
+    rows.filter((row) => !own.includes(row)).map((row) => [row.name, row]),
+  );
+  const clashes = files.filter((file) => theirs.has(file.name)).map((file) =>
+    `${file.name} is recorded in this ledger by project "${
+      theirs.get(file.name)!.project
+    }" — projects sharing a ledger need distinct file names; give this one its own \`migrations.table\``
+  );
+  if (clashes.length > 0) session.foreign = clashes;
+  return own;
+}
+
 /** One session, no pool: a no-transaction file's statements (an author's
  * own BEGIN/COMMIT, a SET LOCAL) must share a connection, and the driver
  * refuses transaction control on a pooled one. The ledger's
@@ -333,6 +372,10 @@ interface Session {
   guard: Interrupts;
   /** The ledger's schema-qualified name. */
   ledger: string;
+  /** The project its rows are tagged with (B264). */
+  project?: string;
+  /** Files whose names another project's rows hold (B264). */
+  foreign?: string[];
   /** The session's backend, whose blockers the lock watch asks about. */
   pid?: number;
   url?: string;
@@ -370,7 +413,15 @@ async function openSession(
     const [{ pid }] = await guard.run(
       sql.unsafe('SELECT pg_backend_pid() AS pid'),
     );
-    return { sql, guard, ledger, pid, url: options.url, log: options.log };
+    return {
+      sql,
+      guard,
+      ledger,
+      pid,
+      url: options.url,
+      log: options.log,
+      project: options.project,
+    };
   } catch (error) {
     await closeSession({ sql, guard, ledger: '' });
     throw stopped(guard, command, error);
@@ -432,8 +483,8 @@ export async function applyMigrations(
     squashed: [],
   };
   try {
-    await ensureLedger(sql, ledger);
-    const rows = await readLedger(sql, ledger);
+    await ensureLedger(sql, ledger, options.project);
+    const rows = await projectRows(session, files, !options.dryRun);
     const plan = planMigrations(files, rows);
     warnMissing(plan, options);
     result.missing = plan.missing;
@@ -452,7 +503,7 @@ export async function applyMigrations(
       return result;
     }
 
-    const problems: string[] = [];
+    const problems: string[] = [...session.foreign ?? []];
     for (const { file } of plan.modified) {
       problems.push(
         `${file.name} was modified after it was applied (checksum differs ` +
@@ -476,9 +527,11 @@ export async function applyMigrations(
       for (const file of plan.outOfOrder) {
         problems.push(
           replaced
-            ? `${file.name} is pending but sorts before an applied migration, and no applied migration's file is on disk — if it replaces them, add \`-- cosmo: squashes ${
-              rows[0].name
-            } .. ${
+            ? `${file.name} is pending but sorts before an applied migration, and no applied migration's file is on disk — ${
+              options.project === undefined
+                ? `if another project migrates this database with the same ledger, those are its rows: give each project a \`project\` in cosmo.json (or its own \`migrations.table\`) and do not squash them; `
+                : ''
+            }if it replaces them, add \`-- cosmo: squashes ${rows[0].name} .. ${
               rows[rows.length - 1].name
             }\` to its leading comments (docs/migrations.md "Squashing history")`
             : `${file.name} is pending but sorts before an applied migration ` +
@@ -571,7 +624,7 @@ async function recordSquash(
       name: file.name,
       checksum: file.checksum,
       durationMs: 0,
-    }));
+    }, session.project));
     await guard.run(
       tx.unsafe(`DELETE FROM ${ledger} WHERE name = ANY($1::text[])`, [
         rows.map((row) => row.name),
@@ -701,7 +754,7 @@ async function applyFile(
       name: file.name,
       checksum: file.checksum,
       durationMs: Date.now() - started,
-    }));
+    }, session.project));
   };
   const unwatch = watchLocks(session, file, () => current, lockTimeout);
   try {
@@ -925,14 +978,17 @@ function watchFailed(): void {}
 /** The ledger against the files, read-only: a missing ledger table reads as
  * an empty ledger. */
 export async function readStatus(
-  options: Pick<ConnectionOptions, 'url' | 'dir' | 'table'>,
+  options: Pick<ConnectionOptions, 'url' | 'dir' | 'table' | 'project'>,
 ): Promise<Plan> {
   const files = loadMigrationFiles(options.dir);
   const sql = connect(options.url);
   try {
     return planMigrations(
       files,
-      await readLedger(sql, await resolveLedger(sql, options.table)),
+      ownRows(
+        await readLedger(sql, await resolveLedger(sql, options.table)),
+        options.project,
+      ),
     );
   } finally {
     await sql.end();
@@ -1062,8 +1118,13 @@ export async function migrateBaseline(
   const session = await openSession(options, 'migrate baseline');
   const { sql, guard, ledger } = session;
   try {
-    await ensureLedger(sql, ledger);
-    const rows = await readLedger(sql, ledger);
+    await ensureLedger(sql, ledger, options.project);
+    const rows = await projectRows(session, files, true);
+    if (session.foreign !== undefined) {
+      throw new MigrationError({
+        message: `cosmo migrate baseline: ${session.foreign.join('; ')}`,
+      });
+    }
     if (rows.length > 0 && !options.force) {
       throw new MigrationError({
         message:
@@ -1084,7 +1145,7 @@ export async function migrateBaseline(
           name: file.name,
           checksum: file.checksum,
           durationMs: 0,
-        }));
+        }, session.project));
       }
     });
     for (const file of toMark) options.log(`baselined ${file.name}`);

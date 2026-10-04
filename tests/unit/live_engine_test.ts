@@ -38,6 +38,7 @@ function engine(concurrency: number): LiveEngine {
     transport: TRANSPORT,
     counters: newCounters(),
     warn: warner(undefined),
+    publicationCheck: 0,
   });
 }
 
@@ -271,6 +272,7 @@ test('live engine: the first stream start re-reads only what may have missed a c
       },
       counters: newCounters(),
       warn: warner(undefined),
+      publicationCheck: 0,
     });
     const [covered, behind] = [fake(), fake()];
     for (const query of [covered, behind]) {

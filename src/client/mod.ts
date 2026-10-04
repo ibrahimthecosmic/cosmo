@@ -180,7 +180,12 @@ export interface ClientOptionsBase<
    * from the statement's row images, independent of replication
    * (specs/subscription-selfwrite.md); `selfWriteCap` (default 256) is the
    * most images per written table a statement ships before that table is
-   * marked wholesale. `slot` names a durable replication slot
+   * marked wholesale. `publicationCheck` (default 30000 ms; `0` never) is
+   * how often the client reads the publication's coverage of the tables
+   * it watches again (B263): a table dropped from it since — another app's
+   * `subscription-setup` on a shared publication — is an outage on that
+   * table instead of silently frozen live queries and cached reads.
+   * `slot` names a durable replication slot
    * (specs/durable-slots.md): delivery becomes at-least-once and a
    * reconnect no longer resets every subscription; the slot survives the
    * process and is removed with `cosmo subscription-setup --drop-slot`.
@@ -200,6 +205,7 @@ export interface ClientOptionsBase<
     keyedRefreshCap?: number;
     selfWrite?: boolean;
     selfWriteCap?: number;
+    publicationCheck?: number;
   };
   /** The compiled-statement cache (specs/statement-cache.md): on by default
    * with 512 entries; `{ statements: false }` turns it off, `shadow: true`
@@ -539,6 +545,8 @@ export function createClient<
     concurrency: options.subscribe?.concurrency ?? LIVE_DEFAULTS.concurrency,
     counters,
     warn,
+    publicationCheck: options.subscribe?.publicationCheck ??
+      LIVE_DEFAULTS.publicationCheck,
   });
   transport.engine = engine;
   // The read cache (specs/read-cache.md): registrations go into the same

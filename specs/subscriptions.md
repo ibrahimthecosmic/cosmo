@@ -597,6 +597,17 @@ alone, as a unique selector.
   footprint) — a table dropped and recreated has left the publication, and
   nothing on the wire says so. No auto-create — that needs privileges a runtime
   shouldn't hold.
+- **Coverage, again** (B263): once the stream is up, a table-list publication's
+  coverage of the tables the client watches (live queries and read-cache
+  footprints) is read again every `subscribe.publicationCheck` ms (default
+  30000; `0` never; an unref'd timer). A watched table gone from it — another
+  project's `subscription-setup` on a shared publication, a hand
+  `ALTER PUBLICATION` — is an outage on that table: the read cache faults (one
+  `read-cache-disabled` warning) and admits nothing while any watched table is
+  uncovered, and every live query reading it gets one `server-setup` error
+  naming the fix (`cli.md` "`cosmo subscription-setup`"). When the publication
+  covers it again every live query refreshes: its writes in between were never
+  streamed. A failed read is no verdict; the next one answers.
 - Parser parity: predicate matching compares replication-decoded values against
   query parameters — both sides must come from the same driver type
   configuration. Using the client's own `sql` instance for the subscribe

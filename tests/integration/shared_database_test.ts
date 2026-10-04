@@ -1,0 +1,338 @@
+// Two projects on one database (the fourteenth assessment's third lens):
+// each with its own models, the default publication name and the default
+// migrations ledger. `subscription-setup` keeps the tables another project
+// recorded wanting, and the client notices a table dropped from the
+// publication anyway (B263); the ledger keeps each project's history apart
+// (B264).
+import { test } from '../runtime.ts';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import postgres from 'postgres';
+import { type CosmoWarning, createClient } from '../../src/mod.ts';
+import {
+  migrate,
+  migrationStatus,
+  subscriptionSetup,
+} from '../../src/migrate.ts';
+import {
+  assert,
+  CACHE_OPTIONS,
+  importSourceFor,
+  makeProjectDir,
+  runCli,
+  withDatabase,
+} from './util.ts';
+import { assertSame } from './asserts.ts';
+
+// deno-lint-ignore no-explicit-any
+type Loose = any;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const SCHEMA = `
+CREATE TABLE users (id serial PRIMARY KEY, name text NOT NULL);
+CREATE TABLE a_things (id serial PRIMARY KEY, v int NOT NULL);
+CREATE TABLE b_things (id serial PRIMARY KEY, v int NOT NULL);
+INSERT INTO users (name) VALUES ('ann');
+INSERT INTO a_things (v) VALUES (1), (2);
+`;
+
+/** The artifact with only `keep` of its models: one project's view. */
+function only(metadata: Loose, keep: string[]): Loose {
+  const copy = structuredClone(metadata);
+  for (const key of Object.keys(copy.models)) {
+    if (!keep.includes(key)) delete copy.models[key];
+  }
+  return copy;
+}
+
+test('two projects on one database (B263, B264)', async (t) => {
+  await withDatabase('shared_db', SCHEMA, async (url) => {
+    const dir = makeProjectDir();
+    const flags = [
+      '--url',
+      url,
+      '--base',
+      join(dir, 'models.base.ts'),
+      '--entry',
+      join(dir, 'models.ts'),
+      '--import',
+      importSourceFor(dir),
+    ];
+    const metadataPath = join(dir, 'cosmo.metadata.ts');
+    const pull = await runCli(['pull', ...flags]);
+    assert(pull.code === 0, `pull: ${pull.err}`);
+    const generated = await runCli([
+      'generate',
+      ...flags,
+      '--metadata',
+      metadataPath,
+    ]);
+    assert(generated.code === 0, `generate: ${generated.err}`);
+    const full = (await import(`file://${metadataPath}`)).metadata;
+    const metaA = only(full, ['user', 'aThing']);
+    const metaB = only(full, ['user', 'bThing']);
+    const admin = postgres(url, { prepare: false });
+    const members = async () =>
+      (await admin<{ table: string }[]>`
+        SELECT c.relname AS table FROM pg_publication_rel r
+          JOIN pg_publication p ON p.oid = r.prpubid
+          JOIN pg_class c ON c.oid = r.prrelid
+        WHERE p.pubname = 'cosmo' ORDER BY 1`).map((row) => row.table);
+    const setup = async (
+      metadata: Loose,
+      options: Record<string, unknown> = {},
+    ) => {
+      const lines: string[] = [];
+      await subscriptionSetup({
+        url,
+        metadata,
+        log: (line) => lines.push(line),
+        ...options,
+      });
+      return lines;
+    };
+
+    try {
+      await t.step(
+        'unnamed projects: the second drops the first one`s table, and says why',
+        async () => {
+          await setup(metaA);
+          assertSame(await members(), ['a_things', 'users'], 'A published');
+          const lines = await setup(metaB);
+          assert(
+            lines.includes(
+              'cosmo subscription-setup: public.a_things → dropped (no model covers it) — if another app on this database needs it, give each app a `project` in cosmo.json',
+            ),
+            lines.join('\n'),
+          );
+          assertSame(await members(), ['b_things', 'users'], 'B published');
+        },
+      );
+
+      await t.step(
+        'named projects keep each other`s tables; --prune does not',
+        async () => {
+          await setup(metaA, { project: 'a' });
+          const lines = await setup(metaB, { project: 'b' });
+          assert(
+            lines.includes(
+              'cosmo subscription-setup: public.a_things → kept (project "a" wants it; --prune drops it anyway)',
+            ),
+            lines.join('\n'),
+          );
+          assertSame(
+            await members(),
+            ['a_things', 'b_things', 'users'],
+            'both covered',
+          );
+          const [{ comment }] = await admin`
+            SELECT obj_description(oid, 'pg_publication') AS comment
+            FROM pg_publication WHERE pubname = 'cosmo'`;
+          const recorded = JSON.parse(comment)['cosmo.members'];
+          assertSame(
+            Object.keys(recorded).sort(),
+            ['', 'a', 'b'],
+            'one record per project (the unnamed one from the step before)',
+          );
+          assertSame(
+            recorded.b,
+            [
+              JSON.stringify(['public', 'b_things']),
+              JSON.stringify(['public', 'users']),
+            ],
+            "b's tables",
+          );
+          // Up to date: the record is not rewritten.
+          const again = await setup(metaB, { project: 'b' });
+          assert(
+            again.some((line) => line.includes('is up to date')),
+            again.join('\n'),
+          );
+          const pruned = await setup(metaB, { project: 'b', prune: true });
+          assert(
+            pruned.includes(
+              'cosmo subscription-setup: public.a_things → dropped (no model covers it)',
+            ),
+            pruned.join('\n'),
+          );
+          await setup(metaA, { project: 'a' });
+          assertSame(
+            await members(),
+            ['a_things', 'b_things', 'users'],
+            'A puts it back',
+          );
+          // A comment cosmo did not write is replaced, and said so.
+          await admin`COMMENT ON PUBLICATION cosmo IS 'mine'`;
+          const replaced = await setup(metaA, { project: 'a' });
+          assert(
+            replaced.some((line) =>
+              line.includes('has a comment cosmo did not write')
+            ),
+            replaced.join('\n'),
+          );
+        },
+      );
+
+      await t.step(
+        'a client notices its table leaving the publication (B263)',
+        async () => {
+          const warnings: CosmoWarning[] = [];
+          const client: Loose = createClient({
+            cache: {
+              ...CACHE_OPTIONS,
+              reads: { ttl: 60_000, models: ['aThing'] },
+            },
+            connection: url,
+            metadata: metaA,
+            subscribe: { throttle: 40, publicationCheck: 100 },
+            onWarning: (warning: CosmoWarning) => warnings.push(warning),
+          } as never);
+          try {
+            await client.$ready();
+            const sub = client.aThing.findMany({
+              orderBy: { id: 'asc' },
+              subscribe: true,
+            });
+            const errors: Error[] = [];
+            sub.on('error', (error: Error) => errors.push(error));
+            await sub.latest();
+            const read = () => client.aThing.findMany({});
+            await read();
+            await read();
+            assertSame(client.$metrics().readCache.hits, 1, 'cached');
+            // The other project prunes: a_things leaves the publication.
+            await setup(metaB, { project: 'b', prune: true });
+            for (let n = 0; errors.length === 0; n++) {
+              assert(n < 100, 'the live query never heard');
+              await sleep(25);
+            }
+            assert(
+              errors[0].message.startsWith(
+                'cosmo: publication "cosmo" no longer covers "public.a_things"',
+              ),
+              errors[0].message,
+            );
+            assertSame(
+              warnings.map((warning) => warning.code),
+              ['read-cache-disabled'],
+              'the cache says so',
+            );
+            const hits = client.$metrics().readCache.hits;
+            await read();
+            await read();
+            assertSame(
+              client.$metrics().readCache.hits,
+              hits,
+              'nothing admitted meanwhile',
+            );
+            // Covered again: the live query refreshes — the writes in
+            // between were never streamed.
+            await admin`INSERT INTO a_things (v) VALUES (3)`;
+            await setup(metaA, { project: 'a' });
+            for (let n = 0; sub.current.data.length !== 3; n++) {
+              assert(n < 200, 'never refreshed after coverage returned');
+              await sleep(25);
+            }
+            sub.destroy();
+          } finally {
+            await client.$disconnect();
+          }
+        },
+      );
+
+      await t.step(
+        'the ledger keeps each project`s history apart (B264)',
+        async () => {
+          const dirs = {
+            a: join(dir, 'migrations-a'),
+            b: join(dir, 'migrations-b'),
+          };
+          mkdirSync(dirs.a, { recursive: true });
+          mkdirSync(dirs.b, { recursive: true });
+          writeFileSync(
+            join(dirs.a, '20261001000000_a.sql'),
+            'CREATE TABLE a_led (id int);\n',
+          );
+          // B's own first file sorts before A's applied one.
+          writeFileSync(
+            join(dirs.b, '20260901000000_b.sql'),
+            'CREATE TABLE b_led (id int);\n',
+          );
+          const reset = async () => {
+            await admin`DROP TABLE IF EXISTS cosmo_migrations, a_led, b_led`;
+          };
+          // Unnamed: B reads A's row as its own history, and the message
+          // says so before it offers a squash.
+          await migrate({ url, dir: dirs.a });
+          let refused: Error | undefined;
+          try {
+            await migrate({ url, dir: dirs.b });
+          } catch (error) {
+            refused = error as Error;
+          }
+          assert(
+            refused?.message.includes(
+              'if another project migrates this database with the same ledger, those are its rows',
+            ) === true,
+            `unnamed: ${refused?.message}`,
+          );
+          // Named: A's row, untagged from before, is claimed by A, and B
+          // plans against its own rows alone.
+          await migrate({ url, dir: dirs.a, project: 'a' });
+          const [tagged] = await admin`
+            SELECT project FROM cosmo_migrations WHERE name = '20261001000000_a.sql'`;
+          assertSame(tagged.project, 'a', 'claimed');
+          const ran = await migrate({ url, dir: dirs.b, project: 'b' });
+          assertSame(
+            ran.applied.map((file) => file.name),
+            ['20260901000000_b.sql'],
+            "B applies its file, not refused by A's",
+          );
+          assertSame(ran.missing, [], "A's row is not missing to B");
+          const statusB = await migrationStatus({
+            url,
+            dir: dirs.b,
+            project: 'b',
+          });
+          assert(statusB.current, 'B is current');
+          assertSame(
+            statusB.applied.map((entry) => entry.name),
+            ['20260901000000_b.sql'],
+            "B's history",
+          );
+          const statusA = await migrationStatus({
+            url,
+            dir: dirs.a,
+            project: 'a',
+          });
+          assert(
+            statusA.current && statusA.missing.length === 0,
+            'A is current',
+          );
+          // A file name another project recorded is refused, named.
+          writeFileSync(
+            join(dirs.b, '20261001000000_a.sql'),
+            'SELECT 1;\n',
+          );
+          refused = undefined;
+          try {
+            await migrate({ url, dir: dirs.b, project: 'b' });
+          } catch (error) {
+            refused = error as Error;
+          }
+          assert(
+            refused?.message.includes(
+              '20261001000000_a.sql is recorded in this ledger by project "a"',
+            ) === true,
+            `clash: ${refused?.message}`,
+          );
+          await reset();
+        },
+      );
+    } finally {
+      await admin.end();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
