@@ -61,6 +61,12 @@ until the push: `probe/round10/`, `probe/round12/`
 (`cosmo_probe_r12_{plans,ext,spec}`) and `probe/round13/`
 (`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`).
 
+The fourteenth round (randomized differential, porting from Kysely, many
+databases in one process, the docs executed) is **filed, not decided**:
+B263–B278 in `plans/backlog.md`, awaiting the user's contract calls (B263, B267,
+B275 and the rest's build order). Its probes are `probe/round14/` with
+`cosmo_probe_r14_{diff,ky,ma,mb,docs}`.
+
 ## Next
 
 Push `main`, then cut v0.15.0 (below; run `pg-matrix` first — round 13's new e2e
