@@ -410,6 +410,83 @@ test('read: a cursor order ends in the primary key, and its keyset is sargable (
   );
 });
 
+// B275: a cursor anchored on values — the walk's keys, then the primary
+// key — compares against them as typed parameters, and excludes them: a token
+// an API handed out survives its row being deleted.
+test('read: a value cursor anchors on its values, exclusive (B275)', () => {
+  const where = (query: Rec) => {
+    const { text, params } = render(
+      compileFindMany(ctx(), model('user'), {
+        select: { id: true },
+        take: 2,
+        ...query,
+      }).statement,
+    );
+    return [text.slice(text.indexOf(' where ') + 7), params];
+  };
+  assertEq(
+    where({
+      orderBy: { createdAt: 'desc' },
+      cursor: { after: { createdAt: new Date('2026-01-01T00:00:00Z'), id: 5 } },
+    }),
+    [
+      '("t0"."created_at", "t0"."id") < ($1::timestamp with time zone, ($2)::integer) order by "t0"."created_at" desc, "t0"."id" desc limit $3',
+      ['2026-01-01T00:00:00.000Z', 5, 2],
+    ],
+    'a row comparison, strict',
+  );
+  // A NULL anchor on a nullable key: the null-aware disjunction, without
+  // the "equal on every key" branch an inclusive anchor has.
+  assertEq(
+    where({ orderBy: { age: 'asc' }, cursor: { after: { age: null, id: 5 } } }),
+    [
+      '((("t0"."age" > ($1)::integer or ("t0"."age" is null and ($2)::integer is not null))) or ("t0"."age" is not distinct from ($3)::integer and "t0"."id" > ($4)::integer)) order by "t0"."age" asc, "t0"."id" asc limit $5',
+      [null, null, null, 5, 2],
+    ],
+    'nullable key',
+  );
+  for (
+    const [query, message] of [
+      [
+        { orderBy: { age: 'asc' }, cursor: { after: { id: 5 } } },
+        '`cursor.after` takes a value for every key of the order and the primary key (age, id), got id',
+      ],
+      [
+        { orderBy: { age: 'asc' }, cursor: { after: {} } },
+        'the primary key (age, id), got nothing',
+      ],
+      [
+        {
+          orderBy: { age: 'asc' },
+          cursor: { after: { age: 1, id: 5 } },
+          skip: 1,
+        },
+        '`cursor.after` takes no `skip`',
+      ],
+      [
+        { orderBy: { id: 'asc' }, cursor: { after: { id: null } } },
+        '`cursor.after.id` is null, which id never is',
+      ],
+      [
+        { orderBy: { id: 'asc' }, cursor: { after: { id: undefined } } },
+        '`cursor.after.id` is undefined',
+      ],
+    ] as [Rec, string][]
+  ) {
+    assertThrowsMessage(() => where(query), message, message);
+  }
+  assertThrowsMessage(
+    () =>
+      compileFindMany(ctx(), model('post'), {
+        take: 2,
+        orderBy: { author: { name: 'asc' } },
+        cursor: { after: { id: 1 } },
+      }),
+    "`cursor.after` needs an order over the model's own columns — `orderBy.author` is not one",
+    'a relation order',
+  );
+});
+
 test('read: a cursor skip counts the anchor only when the query sees it (B112)', () => {
   const compiled = compileFindMany(ctx(), model('post'), {
     select: { id: true },

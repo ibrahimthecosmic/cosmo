@@ -441,6 +441,37 @@ A cursor page costs the same at any depth when an index covers the walk's order
 (`(created_at, id)` here): the keyset is a row comparison on the order's columns
 when they are `NOT NULL` and share one direction.
 
+A row cursor reads its anchor's order values from the row, so the row has to
+exist: when the end row of a page is hard-deleted before the next request, the
+next page is empty and the walk ends early. An API that hands out a token
+anchors on **values** instead — the order's keys and the primary key, as the
+last row held them — and the page starts strictly after them, whether or not
+that row is still there:
+
+```ts
+const listed = await client.post.findMany({
+  orderBy: { createdAt: 'desc', id: 'desc' },
+  pageSize: 20,
+  select: { id: true, createdAt: true, title: true },
+});
+const end = listed[listed.length - 1];
+// The token: { createdAt, id } — hand it out, take it back.
+const following = await client.post.findMany({
+  cursor: { after: { createdAt: end.createdAt, id: end.id } },
+  take: 20, // exclusive already: no `skip`
+  orderBy: { createdAt: 'desc' },
+  select: { id: true, createdAt: true, title: true },
+});
+```
+
+`after` takes a value for every key of the walk's order and the primary key —
+nothing more, nothing less — over the model's own columns (a relation order
+anchors on a row). It compiles to the same keyset as a row cursor, minus the
+anchor itself; a negative `take` walks back from the values. A value is the
+column's own: a `Date` holds milliseconds, so a timestamp key with microseconds
+that differ inside one millisecond is a poor token — order by a column whose
+precision the token keeps, or tie-break on the key.
+
 `distinct` (an array of scalar columns, `DISTINCT ON`-style) is available in
 both modes.
 

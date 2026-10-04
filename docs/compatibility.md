@@ -227,6 +227,7 @@ Validator
 ValidatorOptions
 Validators
 Vector
+ValueCursor
 VectorMetric
 VectorOperators
 Version

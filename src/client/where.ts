@@ -42,7 +42,7 @@ import {
   unorderable,
   userFragment,
 } from './context.ts';
-import { columnOf } from './schema.ts';
+import { columnOf, type RuntimeModel } from './schema.ts';
 import { recordAllColumns, typesOf } from './footprint.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
@@ -371,6 +371,26 @@ type Rounding = (value: number) => number;
  * and exact to the microsecond on every one (B146). On an
  * integer column, a fraction is rounded by `round` (an ordering operator)
  * or refused (equality). */
+/** A value of the column `prop` as a typed operand — what a value cursor
+ * (B275) compares its keys against: checked as a filter value on that
+ * column is, and cast to the column's type, since a bare parameter alone in
+ * `$1 is null` has none Postgres can infer. */
+export function columnValue(
+  ctx: Ctx,
+  model: RuntimeModel,
+  prop: string,
+  value: unknown,
+  at: Path,
+): Fragment {
+  const column = columnOf(model, prop);
+  const env: OpEnv = { ctx, expr: ctx.sql`null`, column, at, model: model.key };
+  const operand = valueParam(env, value, at);
+  // A date binds cast already (intake.ts#dateParam).
+  return column.decode === 'date' && value !== null
+    ? operand
+    : ctx.sql`(${operand})::${ctx.sql.unsafe(filterCast(ctx, column))}`;
+}
+
 function valueParam(
   env: OpEnv,
   value: unknown,

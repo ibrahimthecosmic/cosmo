@@ -5677,6 +5677,24 @@ type _InferredModels = Expect<Eq<typeof _inferred, Client<Models>>>;
 // An artifact typed with the default passes where a typed one is expected.
 const _untyped: CosmoMetadata<Models> = obsMetadata;
 const _ready: Promise<void> = client.$ready();
+// B275: a cursor anchored on values — the order's keys and the primary key.
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  cursor: { after: { name: 'a', id: 3 } },
+  take: 10,
+});
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  // @ts-expect-error a value is the column's type
+  cursor: { after: { name: 1, id: 3 } },
+  take: 10,
+});
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  // @ts-expect-error the primary key is always one of the values
+  cursor: { after: { name: 'a' } },
+  take: 10,
+});
 // B273: every live surface keeps its last emission.
 const _liveOne = client.user.findOne({ where: { id: 1 }, subscribe: true });
 type _liveCurrent = Expect<

@@ -59,6 +59,7 @@ insert into posts (author_id, k, created_at, meta) values
   (50, 9, '2025-01-01', '{"title": 5}'),
   (50, 9, '2025-01-01', '[1, 2, 3, 4]'),
   (50, 9, '2025-01-01', '"text"');
+create table posts_b275 as select * from posts where author_id = 11;
 analyze;
 `;
 
@@ -280,6 +281,114 @@ test('query plans at volume, by shape (B233, B234, B235, B240)', async (t) => {
             `no GIN scan: ${
               JSON.stringify(plan.map((node) => node['Node Type']))
             }`,
+          );
+        },
+      );
+
+      await t.step(
+        'B275: a value cursor walk survives its anchor rows being deleted',
+        async () => {
+          // Author 11's posts, a copy to delete from: the walk hands out a
+          // token of values and the row behind it is gone by the next page.
+          const where = { authorId: 11 };
+          for (
+            const orderBy of [
+              { k: 'asc' },
+              { n: 'asc' },
+              { n: { dir: 'desc', nulls: 'last' } },
+              { k: 'asc', n: 'desc' },
+              { createdAt: 'desc' },
+            ] as Loose[]
+          ) {
+            const keys = [...Object.keys(orderBy), 'id'];
+            const lastKey = Object.values(orderBy).at(-1) as Loose;
+            const dir = typeof lastKey === 'string' ? lastKey : lastKey.dir;
+            const full: number[] = (await client.post.findMany({
+              where,
+              orderBy: { ...orderBy, id: dir },
+              select: { id: true },
+            })).map((row: Loose) => row.id);
+            const select = Object.fromEntries(keys.map((key) => [key, true]));
+            let page: Loose[] = await client.post.findMany({
+              where,
+              orderBy: { ...orderBy, id: dir },
+              pageSize: 7,
+              select,
+            });
+            const seen: number[] = [];
+            const deleted: number[] = [];
+            for (let pages = 0; page.length > 0; pages++) {
+              assert(pages < 100, `${JSON.stringify(orderBy)}: never ended`);
+              seen.push(...page.map((row) => row.id));
+              const end = page[page.length - 1];
+              const after = Object.fromEntries(
+                keys.map((key) => [key, end[key]]),
+              );
+              await admin`delete from posts where id = ${end.id}`;
+              deleted.push(end.id);
+              page = await client.post.findMany({
+                where,
+                cursor: { after },
+                take: 7,
+                orderBy,
+                select,
+              });
+            }
+            assert(
+              JSON.stringify(seen) === JSON.stringify(full),
+              `${
+                JSON.stringify(orderBy)
+              }: walked ${seen.length} of ${full.length}`,
+            );
+            // Backward from the end: the same rows, the other way round.
+            const survivors = full.filter((id) => !deleted.includes(id));
+            const tail = await client.post.findOne({
+              where: { id: survivors.at(-1) },
+              select,
+            });
+            const before: Loose[] = await client.post.findMany({
+              where,
+              cursor: {
+                after: Object.fromEntries(keys.map((key) => [key, tail[key]])),
+              },
+              take: -3,
+              orderBy,
+              select: { id: true },
+            });
+            assert(
+              JSON.stringify(before.map((row) => row.id)) ===
+                JSON.stringify(survivors.slice(-4, -1)),
+              `${JSON.stringify(orderBy)}: backward ${JSON.stringify(before)}`,
+            );
+            // Put the author's posts back for the next order.
+            await admin`
+              insert into posts (id, author_id, k, n, created_at, meta)
+              select id, author_id, k, n, created_at, meta from posts_b275
+              where id = any(${deleted}) on conflict do nothing`;
+          }
+          // A live walk opens on values too: the first window is the
+          // plain read's.
+          const sub = client.post.findMany({
+            where,
+            cursor: { after: { k: 1, id: 0 } },
+            take: 5,
+            orderBy: { k: 'asc' },
+            select: { id: true },
+            subscribe: true,
+          });
+          const live = await sub.latest();
+          sub.destroy();
+          const plain = await client.post.findMany({
+            where,
+            cursor: { after: { k: 1, id: 0 } },
+            take: 5,
+            orderBy: { k: 'asc' },
+            select: { id: true },
+          });
+          assert(
+            JSON.stringify(live.data) === JSON.stringify(plain) &&
+              plain.length === 5,
+            `live ${JSON.stringify(live)} vs ${JSON.stringify(plain)}`,
           );
         },
       );

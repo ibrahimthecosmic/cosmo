@@ -44,6 +44,7 @@ import {
   aggregateOf,
   aggregateRows,
   type ColumnAggregate,
+  columnValue,
   compileFieldCondition,
   compileWhere,
   geoExpr,
@@ -2393,7 +2394,7 @@ function buildKeyset(
   ctx: Ctx,
   model: RuntimeModel,
   scope: Scope,
-  cursor: Rec,
+  cursor: CursorInput,
   effectiveOrder: Rec,
 ): Fragment {
   const { sql } = ctx;
@@ -2401,18 +2402,30 @@ function buildKeyset(
   const items = buildOrder(ctx, scope, effectiveOrder, ['orderBy']).map((
     item,
   ) => item.compare === undefined ? item : { ...item, expr: item.compare });
-  const anchorExprs = items.map((_, index) =>
-    cursorAnchorExpr(ctx, model, cursor, effectiveOrder, index)
-  );
+  // A value cursor (B275) is its own anchor, and excludes it: `after` is
+  // strictly beyond the values. A row cursor reads them off its row and
+  // includes it (`skip: 1` steps past).
+  const values = cursor.values;
+  const anchorExprs = values === undefined
+    ? items.map((_, index) =>
+      cursorAnchorExpr(ctx, model, cursor.cursor, effectiveOrder, index)
+    )
+    : Object.keys(effectiveOrder).map((prop) =>
+      columnValue(ctx, model, prop, values[prop], ['cursor', 'after', prop])
+    );
+  const exclusive = values !== undefined;
   const [lead] = items;
   const inclusive = sql.unsafe(lead.dir === 'asc' ? '>=' : '<=');
   if (items.every((item) => item.total && item.dir === lead.dir)) {
+    const compare = exclusive
+      ? sql.unsafe(lead.dir === 'asc' ? '>' : '<')
+      : inclusive;
     if (items.length === 1) {
-      return sql`${lead.expr} ${inclusive} ${anchorExprs[0]}`;
+      return sql`${lead.expr} ${compare} ${anchorExprs[0]}`;
     }
     return sql`(${
       joinFragments(ctx, items.map((item) => item.expr), ', ')
-    }) ${inclusive} (${joinFragments(ctx, anchorExprs, ', ')})`;
+    }) ${compare} (${joinFragments(ctx, anchorExprs, ', ')})`;
   }
   const equal = (index: number) =>
     items[index].total
@@ -2425,11 +2438,13 @@ function buildKeyset(
     parts.push(afterAnchor(ctx, items[index], anchorExprs[index]));
     branches.push(sql`(${joinFragments(ctx, parts, ' and ')})`);
   }
-  branches.push(
-    sql`(${
-      joinFragments(ctx, items.map((_, index) => equal(index)), ' and ')
-    })`,
-  );
+  if (!exclusive) {
+    branches.push(
+      sql`(${
+        joinFragments(ctx, items.map((_, index) => equal(index)), ' and ')
+      })`,
+    );
+  }
   const disjunction = sql`(${joinFragments(ctx, branches, ' or ')})`;
   return lead.total
     ? sql`(${lead.expr} ${inclusive} ${anchorExprs[0]} and ${disjunction})`
@@ -2526,6 +2541,79 @@ interface CursorInput {
   skip: number;
   cursor: Rec;
   orderBy: Rec;
+  /** A value cursor's anchor (B275): `cursor.after`, one value per key of
+   * `orderBy` (the caller's keys and the primary key). */
+  values?: Rec;
+}
+
+/** `{ after: { … } }`: a cursor anchored on values, not on a row. A primary
+ * key named `after` takes a plain value, never an object. */
+function isValueCursor(cursor: unknown): cursor is { after: Rec } {
+  if (typeof cursor !== 'object' || cursor === null) return false;
+  const keys = Object.keys(cursor);
+  const after = (cursor as Rec).after;
+  return keys.length === 1 && keys[0] === 'after' &&
+    typeof after === 'object' && after !== null && !Array.isArray(after) &&
+    !(after instanceof Date) && !(after instanceof Uint8Array);
+}
+
+/** A value cursor's own checks (B275, specs/pagination.md "Value
+ * cursors"): one value for every key of the walk's order — the caller's
+ * keys and then the primary key — over the model's own columns, and no
+ * `skip`, since there is no anchor row to step past. */
+function valueCursorInput(
+  model: RuntimeModel,
+  values: Rec,
+  orderBy: Rec,
+  skip: number,
+): void {
+  const at = `cosmo: ${model.key}.findMany: `;
+  if (skip !== 0) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `${at}\`cursor.after\` takes no \`skip\` — the walk starts strictly after the values, with no anchor row to step past (specs/pagination.md)`,
+    });
+  }
+  const keys = Object.keys(orderBy);
+  for (const prop of keys) {
+    const column = model.meta.columns[prop];
+    const order = orderBy[prop];
+    const plain = order === 'asc' || order === 'desc' ||
+      (typeof order === 'object' && order !== null &&
+        Object.keys(order).every((key) => key === 'dir' || key === 'nulls'));
+    if (column === undefined || column.custom !== undefined || !plain) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `${at}\`cursor.after\` needs an order over the model's own columns — \`orderBy.${prop}\` is not one; anchor on a row with \`cursor: { <primary key> }\` (specs/pagination.md)`,
+      });
+    }
+  }
+  const given = Object.keys(values);
+  if (
+    given.length !== keys.length || !keys.every((key) => given.includes(key))
+  ) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `${at}\`cursor.after\` takes a value for every key of the order and the primary key (${
+          keys.join(', ')
+        }), got ${given.length === 0 ? 'nothing' : given.join(', ')}`,
+    });
+  }
+  for (const prop of keys) {
+    if (values[prop] === undefined) {
+      undefinedFilter(undefined, model.key, ['cursor', 'after', prop]);
+    }
+    if (values[prop] === null && !model.meta.columns[prop].nullable) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `${at}\`cursor.after.${prop}\` is null, which ${prop} never is`,
+      });
+    }
+  }
 }
 
 /** The cursor form's own inputs, read once for both the plain and the live
@@ -2559,6 +2647,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
       message: `${at}\`cursor\` must be an object, got ${showValue(cursor)}`,
     });
   }
+  const valued = isValueCursor(cursor);
   const keys = Object.keys(cursor);
   for (const key of keys) {
     if ((cursor as Rec)[key] === undefined) {
@@ -2566,6 +2655,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
     }
   }
   const pk = model.meta.primaryKey;
+  if (valued) return valueCursor(model, query, take as number, skip);
   if (
     keys.length !== pk.length || !pk.every((prop) => keys.includes(prop))
   ) {
@@ -2594,6 +2684,31 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
       });
     }
   }
+  return {
+    take: take as number,
+    skip,
+    cursor: cursor as Rec,
+    orderBy: cursorOrder(model, query),
+  };
+}
+
+/** The value-cursor half of `cursorInput`. */
+function valueCursor(
+  model: RuntimeModel,
+  query: Rec,
+  take: number,
+  skip: number,
+): CursorInput {
+  const cursor = query.cursor as { after: Rec };
+  const orderBy = cursorOrder(model, query);
+  valueCursorInput(model, cursor.after, orderBy, skip);
+  return { take, skip, cursor, orderBy, values: cursor.after };
+}
+
+/** A cursor walk's order, checked: required, real columns, then made
+ * total (`totalOrder`). */
+function cursorOrder(model: RuntimeModel, query: Rec): Rec {
+  const at = `cosmo: ${model.key}.findMany: `;
   const orderBy = query.orderBy;
   if (
     typeof orderBy !== 'object' || orderBy === null ||
@@ -2613,12 +2728,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
         'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
     });
   }
-  return {
-    take: take as number,
-    skip,
-    cursor: cursor as Rec,
-    orderBy: totalOrder(model, orderBy as Rec),
-  };
+  return totalOrder(model, orderBy as Rec);
 }
 
 function compileCursorFind(
@@ -2627,7 +2737,8 @@ function compileCursorFind(
   query: Rec,
 ): CompiledRead {
   const { sql } = ctx;
-  const { take, skip, cursor, orderBy } = cursorInput(model, query);
+  const input = cursorInput(model, query);
+  const { take, skip, cursor, orderBy } = input;
   const reversed = take < 0;
 
   const scope = newScope(ctx, model);
@@ -2637,7 +2748,7 @@ function compileCursorFind(
   for (const [prop, value] of Object.entries(orderBy)) {
     effectiveOrder[prop] = reversed ? flipOrderValue(value) : value;
   }
-  const keyset = buildKeyset(ctx, model, scope, cursor, effectiveOrder);
+  const keyset = buildKeyset(ctx, model, scope, input, effectiveOrder);
 
   const level: LevelQuery = {
     select: query.select as Rec | undefined,
@@ -3160,14 +3271,15 @@ export function compileLiveCursor(
   query: Rec,
 ): CompiledLiveCursor {
   const { sql } = ctx;
-  const { take, skip, cursor, orderBy } = cursorInput(model, query);
+  const input = cursorInput(model, query);
+  const { take, skip, cursor, orderBy } = input;
   const reversed = take < 0;
   const scope = newScope(ctx, model);
   const effectiveOrder: Rec = {};
   for (const [prop, value] of Object.entries(orderBy)) {
     effectiveOrder[prop] = reversed ? flipOrderValue(value) : value;
   }
-  const keyset = buildKeyset(ctx, model, scope, cursor, effectiveOrder);
+  const keyset = buildKeyset(ctx, model, scope, input, effectiveOrder);
 
   const level: LevelQuery = {
     select: query.select as Rec | undefined,
@@ -3208,7 +3320,7 @@ export function compileLiveCursor(
   );
   if (probeWhere !== undefined) probePreds.push(probeWhere);
   probePreds.push(
-    sql`not ${buildKeyset(ctx, model, probeScope, cursor, effectiveOrder)}`,
+    sql`not ${buildKeyset(ctx, model, probeScope, input, effectiveOrder)}`,
   );
   const probeI18n = i18nLateral(ctx, probeScope);
   const probeFrom = probeI18n === undefined

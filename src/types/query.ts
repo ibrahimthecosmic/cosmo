@@ -33,6 +33,7 @@ import type {
   TopScope,
   UniqueWhere,
   UpdatePayload,
+  ValueCursor,
   Where,
   WhereIn,
 } from './inputs.ts';
@@ -225,7 +226,9 @@ export type CursorFindManyQuery<
     orderBy: Omit<OrderBy<Model>, '$sql'>;
     subscribe?: SubscribeKnob;
     distinct?: DistinctKey<Model>[];
-    cursor: UniqueWhere<Model>;
+    // A row (its unique key, inclusive — `skip: 1` steps past it) or values
+    // (`{ after: { …order keys, …primary key } }`, exclusive; B275).
+    cursor: UniqueWhere<Model> | ValueCursor<Model>;
     // Signed, as in Prisma: negative walks backward from the cursor.
     take: number;
     skip?: number;
