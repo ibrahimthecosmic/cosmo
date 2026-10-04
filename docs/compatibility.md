@@ -77,6 +77,8 @@ CompiledSql
 CosmoErrorOptions
 CosmoErrorReason
 CosmoMetadata
+CosmoWarning
+CosmoWarningCode
 CountQuery
 CreateManyQuery
 CreatePayload
@@ -85,6 +87,7 @@ CursorFindManyQuery
 CursorPaginatedResult
 Custom
 CustomConfig
+CustomOption
 CustomResolver
 CustomSql
 CustomSqlResolver

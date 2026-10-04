@@ -174,7 +174,7 @@ export type EnumMeta =
 /** The artifact envelope. `generate` writes it as JSON beside a module that
  * exports it as `metadata`; `createClient` validates it once and caches the
  * parsed form. */
-export type CosmoMetadata = {
+export type CosmoMetadata<M = unknown> = {
   /** The artifact format (specs/metadata.md "Format version", B226). A
    * runtime reads a range of formats and refuses the rest by name — an older
    * one when a fix needs the artifact regenerated, a newer one rather than
@@ -201,4 +201,12 @@ export type CosmoMetadata = {
    * their functions and operators (backlog B142). Absent when none is
    * installed, and on an artifact from before it. */
   extensions?: Readonly<Record<string, string>>;
+  /** Type-only (B271): the `Models` the artifact was generated for, which
+   * the module `generate` writes types it with (`CosmoMetadata<Models>`),
+   * so `createClient({ connection, metadata })` infers its models — and
+   * requires `custom` / `scalars` exactly when they need it — without the
+   * explicit generic. Never present on the value. A method, so the
+   * parameter is compared both ways: an artifact typed with the default
+   * still passes where a `CosmoMetadata<Models>` is expected. */
+  __models?(models: M): void;
 };

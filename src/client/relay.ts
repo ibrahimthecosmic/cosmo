@@ -4,6 +4,7 @@
 // driver-parsed values, `subscribed({ resumed })` per (re)connect, one `lost`
 // per outage. A relay-mode client holds no slot and needs no `REPLICATION`
 // privilege. The global `WebSocket` client keeps this runtime-agnostic.
+import type { Warn } from './warnings.ts';
 import type { Sql, TransactionInfo } from 'postgres';
 import type { Counters } from './metrics.ts';
 import { CosmoError } from './errors.ts';
@@ -157,6 +158,7 @@ export class RelayTransport implements Transport {
   private readonly options: RelayClientOptions;
   private readonly sql: Sql;
   private readonly counters: Counters['live'];
+  private readonly warn: Warn;
   private sink!: TransportSink;
   private socket: WebSocketLike | undefined;
   /** `ready` received on the current socket. */
@@ -219,8 +221,10 @@ export class RelayTransport implements Transport {
     options: RelayClientOptions,
     sql: Sql,
     counters: Counters['live'],
+    warn: Warn,
   ) {
     this.options = options;
+    this.warn = warn;
     this.sql = sql;
     this.counters = counters;
     this.urls = (typeof options.url === 'string' ? [options.url] : [
@@ -435,8 +439,9 @@ export class RelayTransport implements Transport {
           this.options.matching === true && !this.matching && !this.declined
         ) {
           this.declined = true;
-          console.warn(
-            "cosmo: the relay did not take this client's registrations — it is an older `cosmo relay`, or this client parses types with its own driver `types`; live queries keep working, matched in-process (specs/relay-matching.md)",
+          this.warn(
+            'relay-matching-declined',
+            "the relay did not take this client's registrations — it is an older `cosmo relay`, or this client parses types with its own driver `types`; live queries keep working, matched in-process (specs/relay-matching.md)",
           );
         }
         if (this.ever) {

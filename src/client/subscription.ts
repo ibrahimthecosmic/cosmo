@@ -506,8 +506,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         if (predicates !== null && size > this.live.membershipCap) {
           if (!this.capWarned) {
             this.capWarned = true;
-            console.warn(
-              `cosmo: live ${this.model.key} query — include path "${
+            this.live.core.warn(
+              'membership-cap',
+              `live ${this.model.key} query — include path "${
                 conjuncts[0].path
               }" spans ${size} parent keys, above subscribe.membershipCap (${this.live.membershipCap}); that hop refreshes on every write to its table (raise the cap via createClient({ subscribe: { membershipCap } }))`,
             );
@@ -946,8 +947,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.live.core.counters.live.unheardErrors++;
     if (this.unheard) return;
     this.unheard = true;
-    console.error(
-      `cosmo: a live query on ${this.model.key} failed with no \`error\` listener — ${error.message} (add .on('error', …) to handle it; later errors on this live query are counted in $metrics().live.unheardErrors, not printed)`,
+    this.live.core.warn(
+      'unheard-live-error',
+      `a live query on ${this.model.key} failed with no \`error\` listener — ${error.message} (add .on('error', …) to handle it; later errors on this live query are counted in $metrics().live.unheardErrors, not printed)`,
+      error,
     );
   }
 

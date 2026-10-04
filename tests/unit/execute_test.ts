@@ -30,6 +30,7 @@ const core: ClientCore = {
   schema: SCHEMA,
   defaultLang: undefined,
   counters: newCounters(),
+  warn: () => {},
 };
 
 /** A statement the server answers with `wire`. */

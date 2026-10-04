@@ -37,6 +37,7 @@ import {
   visibleIn,
 } from './snapshot.ts';
 import { parseLsn } from './replicas.ts';
+import type { Warn } from './warnings.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
@@ -149,6 +150,8 @@ export interface LiveOptions {
   transport: Transport;
   /** The client's counters (specs/observability.md). */
   counters: Counters;
+  /** The client's warnings (warnings.ts). */
+  warn: Warn;
 }
 
 /** Registration ids. Subscriptions and read-cache entries share one space:
@@ -253,6 +256,9 @@ export function setupError(error: Error): CosmoError | undefined {
 export class LiveEngine {
   private readonly sql: Sql;
   private readonly options: LiveOptions;
+  /** matcher.ts#matchChange's drift warning, once per table. */
+  private readonly drift = (text: string) =>
+    this.options.warn('replica-identity-drift', text);
   private readonly infos: Map<string, TableInfo>;
   private readonly byId = new Map<number, QueryState>();
   /** Per-table predicate tries (specs/subscription-index.md): routing
@@ -278,6 +284,11 @@ export class LiveEngine {
    * registration that asks while it runs (B173). */
   private readonly checking = new Map<string, Promise<Set<string>>>();
   private connected = false;
+  /** `$ready()` calls waiting for the stream (B268). */
+  private waiting: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }[] = [];
   /** Per table the transport is still acknowledging (specs/relay.md "Watch
    * acknowledgement"): a first read on it waits. Empty in direct mode. */
   private readonly acks = new Map<string, Promise<void>>();
@@ -912,7 +923,7 @@ export class LiveEngine {
           this.routed(key, trie, info, change),
           info,
           change,
-          console.warn,
+          this.drift,
           neutral,
           keyed,
         );
@@ -1123,6 +1134,44 @@ export class LiveEngine {
 
   // ---------------------- lifecycle ----------------------
 
+  /** `$ready()` (B268): resolves once the stream is live — `admits()` —
+   * opening it if nothing has yet; rejects when it cannot be opened, or
+   * the engine is stopped. */
+  ready(): Promise<void> {
+    if (this.stopped) {
+      return Promise.reject(
+        new CosmoError({
+          reason: 'invalid-state',
+          message: 'cosmo: $ready on a disconnected client',
+        }),
+      );
+    }
+    if (this.admits()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      this.waiting.push({ resolve, reject });
+      this.ensureTransport(
+        { id: 0, tables: new Map() },
+        (error) => this.settleReady(error),
+      );
+    });
+  }
+
+  /** Answer every waiting `$ready()`: with `error`, or resolved. */
+  private settleReady(error?: Error): void {
+    const waiting = this.waiting;
+    this.waiting = [];
+    for (const each of waiting) {
+      if (error === undefined) each.resolve();
+      else each.reject(error);
+    }
+  }
+
+  /** `$disconnect` stopped the engine: what fails from here on is the
+   * close, not the stream. */
+  get closed(): boolean {
+    return this.stopped;
+  }
+
   /** A live query on a disconnected client is a programming error
    * (specs/client-lifecycle.md): loud and synchronous, at registration. */
   assertOpen(): void {
@@ -1140,6 +1189,12 @@ export class LiveEngine {
    * ended when cosmo constructed them, left alone when the caller did. */
   stop(): void {
     this.stopped = true;
+    this.settleReady(
+      new CosmoError({
+        reason: 'invalid-state',
+        message: 'cosmo: the client disconnected before its stream was ready',
+      }),
+    );
     this.options.transport.stop();
   }
 
@@ -1152,11 +1207,13 @@ export class LiveEngine {
       this.refused = undefined;
       this.transport = Promise.resolve();
       this.connected = true;
+      this.settleReady();
       this.markAllStale();
       return;
     }
     const first = !this.connected;
     this.connected = true;
+    this.settleReady();
     // A stream that resumed (a durable slot, a relay replaying from our
     // position) delivers the gap as ordinary transactions — nothing to do.
     // Any other starts history now (specs/durable-slots.md "Reconnect
@@ -1217,6 +1274,7 @@ export class LiveEngine {
       if (this.refused === setup.message) return;
       this.refused = setup.message;
       this.options.counters.live.setupFailures++;
+      this.settleReady(setup);
       for (const state of this.byId.values()) state.query.transportError(setup);
       return;
     }
@@ -1324,7 +1382,7 @@ export class LiveEngine {
           this.routed(key, trie, info, change),
           info,
           change,
-          console.warn,
+          this.drift,
           neutral,
           keyed,
         );

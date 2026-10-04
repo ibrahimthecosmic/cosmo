@@ -61,16 +61,24 @@ client's lifetime.
 ```ts
 // generated: cosmo.metadata.ts (the data is cosmo.metadata.json)
 import type { CosmoMetadata } from 'cosmo';
+import type { Models } from './models.ts';
 import data from './cosmo.metadata.json' with { type: 'json' };
 
-export const metadata = data as unknown as CosmoMetadata;
+export const metadata = data as unknown as CosmoMetadata<Models>;
 
-export type { Models } from './models.ts';
+export type { Models };
 ```
 
 `CosmoMetadata` is a **runtime-facing value type** exported from `src/mod.ts` (a
 new `src/types/metadata.ts` module — value-level, so plain `export type`
-consumed by runtime code; it does not join the tag machinery).
+consumed by runtime code; it does not join the tag machinery). Its one parameter
+is type-only (B271): the module types the value with the project's `Models` (a
+phantom method member, `__models?(models: M): void`, never on the value), so
+`createClient({ connection, metadata })` infers its models from the artifact and
+requires `custom` / `scalars` exactly when they are needed, with no generic. A
+method's parameter compares both ways, so an artifact module from before it —
+typed with the default, `CosmoMetadata<unknown>` — still passes where a typed
+one is expected; it just infers nothing.
 
 **Why the data is JSON (backlog B76).** It used to be a TypeScript literal in
 the module, `export const metadata = {…} as const satisfies CosmoMetadata`, so

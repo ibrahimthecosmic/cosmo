@@ -171,6 +171,7 @@ cosmo: server NOTICE: table "tmp_import" does not exist, skipping
 const quiet = createClient({
   connection: process.env.DATABASE_URL!,
   metadata,
+  custom,
   onNotice(notice) {
     // severity, code (the SQLSTATE), message, and detail / hint / where when sent
     if (notice.severity === 'WARNING') console.warn(notice.message);
@@ -182,6 +183,42 @@ await quiet.$disconnect();
 `onNotice: () => {}` drops them. The option applies to every pool cosmo builds
 from a URL (the primary's and the replicas'). A `postgres()` instance you pass
 in keeps its own `onnotice`.
+
+## Client warnings
+
+A client also speaks for itself: the read cache switching itself off (no
+publication, the stream refused), a table's replica identity drifting from the
+artifact, an include hop past `subscribe.membershipCap`, a live query failing
+with no `error` listener, `$disconnect` waiting on a transaction never
+committed, a relay declining this client's registrations. By default each is one
+line on stderr. Give the client a `name` and every line says which client it was
+— and so does every `QueryEvent`, as `client`:
+
+```
+cosmo [orders]: read cache disabled — cosmo: publication "cosmo" does not exist in this database …
+```
+
+`onWarning` routes them, with a stable `code` to switch on:
+
+```ts
+const named = createClient({
+  connection: process.env.DATABASE_URL!,
+  metadata,
+  custom,
+  name: 'orders',
+  onWarning(warning) {
+    // code: 'read-cache-disabled' | 'replica-identity-drift' | 'membership-cap'
+    //     | 'unheard-live-error' | 'open-transactions' | 'relay-matching-declined'
+    // message: the line the default prints; client: 'orders'; error, when one caused it
+    console.warn(
+      JSON.stringify({ code: warning.code, client: warning.client }),
+    );
+  },
+});
+await named.$disconnect();
+```
+
+`onWarning: () => {}` drops them. A graceful `$disconnect` prints nothing.
 
 ## `toSQL()`
 

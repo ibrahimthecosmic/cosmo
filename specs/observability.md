@@ -73,6 +73,7 @@ const client = createClient<Models>({
 | `queuedMs`   | `number`              | Time from dispatch to that start: waiting for a pool connection, or behind another statement pipelined on the same connection. `durationMs + queuedMs` is the old dispatch-to-settle wall time.                        |
 | `rows`       | `number \| undefined` | Rows the statement returned; `undefined` on failure.                                                                                                                                                                   |
 | `error`      | `Error \| undefined`  | The error the caller receives (already mapped by `errors.md`); `undefined` on success.                                                                                                                                 |
+| `client`     | `string \| undefined` | The client's `name` (B269, "Client warnings" below); `undefined` on an unnamed client.                                                                                                                                 |
 
 Delivery: synchronously after the statement settles, before the result is
 decoded or the error rethrown, once per statement. A `MutationStream` reports
@@ -227,6 +228,21 @@ exists`. A caller's
 `postgres()` instance is left alone (its `onnotice` is its own). Notices are not
 counted in `$metrics()` and do not reach `onQuery`: they are not statements, and
 a hook that wants them takes the option.
+
+### Client warnings
+
+The client's own warnings (B269) go through one function (`client/warnings.ts`):
+each has a stable `code` (`CosmoWarningCode`: `read-cache-disabled`,
+`replica-identity-drift`, `membership-cap`, `unheard-live-error`,
+`open-transactions`, `relay-matching-declined`), a `message` — the line the
+default prints, headed `cosmo:` or, on a client created with `name`,
+`cosmo [<name>]:` — the client's `name`, and the `error` behind it when there is
+one. `onWarning` receives them; without it each is one line on stderr
+(`console.error` for the two that report a failure — `unheard-live-error`,
+`open-transactions` — `console.warn` for the rest). The default `onNotice` line
+carries the same head, and every `QueryEvent` carries the name as `client`
+(`undefined` on an unnamed client). A stream ending because `$disconnect` ended
+it is no fault and raises nothing (B270).
 
 ### Implementation shape
 

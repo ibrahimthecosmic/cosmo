@@ -4,6 +4,7 @@
 // order with the end LSN, watch acknowledgements, position and reset
 // frames, protocol errors closing the socket, the reconnect with `since`
 // and the whole table set, the first-connect failure, and stop().
+import { warner } from '../../src/client/warnings.ts';
 import type { Sql, TransactionChange, TransactionInfo } from 'postgres';
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
@@ -119,6 +120,7 @@ function make(token: string | null = 'secret') {
     { url: 'ws://relay.test/v1/stream', token: token ?? undefined },
     sql,
     counters,
+    warner(undefined),
   );
   transport.check();
   return { transport, counters, ...sink() };
@@ -132,6 +134,7 @@ function makePair(urls: string[]) {
     { url: urls, token: 'secret' },
     sql,
     counters,
+    warner(undefined),
   );
   transport.check();
   return { transport, counters, ...sink() };
@@ -149,6 +152,7 @@ function makeMatching(types?: Record<string, { from: number | number[] }>) {
     { url: 'ws://relay.test/v1/stream', token: 'secret', matching: true },
     instance,
     counters,
+    warner(undefined),
   );
   return { transport, counters, ...sink() };
 }

@@ -3,6 +3,7 @@
 // while it queues for a concurrency slot never refreshes and hands its slot
 // on, and a refresh that breaks the never-throws contract reaches the query's
 // `error` path instead of escaping as an unhandled rejection.
+import { warner } from '../../src/client/warnings.ts';
 import { test } from '../runtime.ts';
 import type { Sql } from 'postgres';
 import { assert, assertEq, SCHEMA } from './util.ts';
@@ -36,6 +37,7 @@ function engine(concurrency: number): LiveEngine {
     publication: 'cosmo',
     transport: TRANSPORT,
     counters: newCounters(),
+    warn: warner(undefined),
   });
 }
 
@@ -268,6 +270,7 @@ test('live engine: the first stream start re-reads only what may have missed a c
         },
       },
       counters: newCounters(),
+      warn: warner(undefined),
     });
     const [covered, behind] = [fake(), fake()];
     for (const query of [covered, behind]) {

@@ -143,6 +143,8 @@ const OPTIONS = group({
   queryTimeout: 'positive',
   onQuery: 'function',
   onNotice: 'function',
+  onWarning: 'function',
+  name: 'string',
 }, [
   [
     'connection',

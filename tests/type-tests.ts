@@ -2404,9 +2404,11 @@ interface XsNone {
   v: Vector<2>;
 }
 type XsNoneModels = { none: ModelEntry<XsNone> };
+declare const xsCustom: CustomConfig<Models>;
 const _xsOptions3: ClientOptions<Models> = {
   connection: '',
   metadata: xsMetadata,
+  custom: xsCustom,
 };
 const _xsScalars6: ScalarsConfig<Models> = {};
 const _xsScalars6b: ScalarsConfig<Models> = {
@@ -5592,6 +5594,7 @@ import type {
   ClientOptions,
   CompiledSql,
   CosmoErrorReason,
+  CosmoWarningCode,
   Metrics,
   QueryEvent,
   SchemaDifference,
@@ -5620,17 +5623,51 @@ const _obsCache: number | undefined = _obsMetrics.cache?.hits;
 (await client.$transaction()).$metrics();
 
 declare const obsMetadata: CosmoMetadata;
+declare const obsCustom: CustomConfig<Models>;
 createClient<Models>({
   connection: 'postgres://x',
   metadata: obsMetadata,
+  custom: obsCustom,
   onQuery(event: QueryEvent) {
     const _model: string = event.model;
+    // The client's `name` (B269), undefined on an unnamed client.
+    const _client: string | undefined = event.client;
     const _live: boolean = event.live;
     const _rows: number | undefined = event.rows;
     const _error: Error | undefined = event.error;
     const _params: readonly unknown[] = event.params;
   },
 });
+
+// B271: `custom` is required exactly when the models declare a Custom or
+// CustomSql column — leaving it out type-checked and threw at run time.
+createClient<Models>(
+  // @ts-expect-error custom is required: Models declares Custom columns
+  { connection: 'postgres://x', metadata: obsMetadata },
+);
+createClient<XsNoneModels>({
+  connection: 'postgres://x',
+  metadata: obsMetadata,
+});
+// The artifact module types its value with the project's models, and the
+// bare call infers them from it: the same requirement, no generic.
+declare const typedMetadata: CosmoMetadata<Models>;
+// @ts-expect-error custom is required, inferred from the artifact
+createClient({ connection: 'postgres://x', metadata: typedMetadata });
+const _inferred = createClient({
+  connection: 'postgres://x',
+  metadata: typedMetadata,
+  custom: obsCustom,
+  name: 'orders',
+  onWarning(warning) {
+    type _Code = Expect<Eq<typeof warning.code, CosmoWarningCode>>;
+    const _line: string = warning.message;
+  },
+});
+type _InferredModels = Expect<Eq<typeof _inferred, Client<Models>>>;
+// An artifact typed with the default passes where a typed one is expected.
+const _untyped: CosmoMetadata<Models> = obsMetadata;
+const _ready: Promise<void> = client.$ready();
 
 // ---------------- read replicas (specs/read-replicas.md) ------------------
 
@@ -5644,6 +5681,7 @@ createClient<Models>({
     lsnInterval: 20,
   },
   metadata: obsMetadata,
+  custom: obsCustom,
 });
 // `replicas` is required in that form — a lone `primary` is not the shape.
 createClient<Models>({
@@ -5670,6 +5708,7 @@ const _repNodes: readonly { parked: boolean }[] | undefined = _obsMetrics
 createClient<Models>({
   connection: 'postgres://x',
   metadata: obsMetadata,
+  custom: obsCustom,
   onQuery(event: QueryEvent) {
     // The node that served it: a replica index, or null for the primary.
     const _node: number | null = event.replica;

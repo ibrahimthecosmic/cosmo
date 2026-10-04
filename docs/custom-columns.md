@@ -104,7 +104,10 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 ```
 
 Leaving a model out is a compile error at the `createClient` call, the same
-"property is missing" an incomplete object literal gets.
+"property is missing" an incomplete object literal gets — and so is leaving
+`custom` out altogether while a model declares a Custom or CustomSql column,
+with the `Models` generic or without it: the artifact module `cosmo generate`
+writes types `metadata` with your `Models`, and the call infers them from it.
 
 ### With generated classes
 
