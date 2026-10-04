@@ -174,6 +174,13 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   private streak: string | undefined;
   /** An `error` went out with nobody listening, and was printed. */
   private unheard = false;
+  /** The last `data` payload (B273), boxed so a `null` row is one. */
+  private emitted: { value: unknown } | undefined;
+  /** `latest()` calls waiting for the first `data`. */
+  private awaiting: {
+    resolve: (value: unknown) => void;
+    reject: (error: Error) => void;
+  }[] = [];
   /** The identity and content hash of every row of the last *delta-reported*
    * emission (specs/subscriptions.md "Delta emissions") — keys and hashes,
    * never rows. Null while nobody listens for deltas, so a subscription
@@ -940,10 +947,15 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * its own writes refresh, while a deploy got no cross-instance updates. */
   private emitError(error: Error): void {
     if (this.destroyed) return;
+    // A `latest()` waiting for the first result hears it: delivered.
+    const awaiting = this.awaiting;
+    this.awaiting = [];
+    for (const each of awaiting) each.reject(error);
     if (this.hasListeners('error') === true) {
       this.emit('error', error);
       return;
     }
+    if (awaiting.length > 0) return;
     this.live.core.counters.live.unheardErrors++;
     if (this.unheard) return;
     this.unheard = true;
@@ -973,8 +985,39 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       this.lastHash = settled ? hash : null;
       this.lastRaw = settled ? rawHash : null;
     }
+    this.emitted = { value: payload };
+    const awaiting = this.awaiting;
+    this.awaiting = [];
+    for (const each of awaiting) each.resolve(payload);
     this.emit('data', payload, settled);
     this.emitDelta(payload, settled);
+  }
+
+  /** The last `data` payload, `undefined` before the first (B273): what a
+   * late joiner of a fanned-out live query — an SSE endpoint per request —
+   * starts from, without caching the emission itself. */
+  get current(): unknown {
+    return this.emitted?.value;
+  }
+
+  /** `current` at once when there is one; else the first `data`. Rejects
+   * on an `error` before it, and when the live query is destroyed first. */
+  latest(): Promise<unknown> {
+    if (this.emitted !== undefined) {
+      return Promise.resolve(this.emitted.value);
+    }
+    if (this.destroyed) {
+      return Promise.reject(
+        new CosmoError({
+          reason: 'invalid-state',
+          message:
+            `cosmo: latest() on a destroyed live ${this.model.key} query with no result`,
+        }),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      this.awaiting.push({ resolve, reject });
+    });
   }
 
   /** The next emit is unconditional. */
@@ -1034,6 +1077,17 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.live.subscriptions.delete(this);
     this.live.engine.unregister(this);
     this.live.shares.leave(this.group, this.id);
+    const awaiting = this.awaiting;
+    this.awaiting = [];
+    for (const each of awaiting) {
+      each.reject(
+        new CosmoError({
+          reason: 'invalid-state',
+          message:
+            `cosmo: the live ${this.model.key} query was destroyed before its first result`,
+        }),
+      );
+    }
     this.emit('destroy');
     this.removeAllListeners();
   }

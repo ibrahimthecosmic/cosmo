@@ -315,5 +315,92 @@ export function runMutationStream(
     }
     emitter.emit('finish', committed ? count : 0, committed);
   })();
+  return consumable(emitter, model.key);
+}
+
+type StreamEmitter = EventEmitter<{
+  data(row: Rec, index: number): void;
+  error(error: Error, index?: number): void;
+  finish(count: number, committed: boolean): void;
+}>;
+
+/** The stream as a promise of its rows and an async iterable of them, beside
+ * its events (B274): an `insert … returning` port wrapped the emitter in a
+ * hand-written promise every time. Nothing is buffered until one of the two
+ * is first used — a stream read through its events alone holds no rows — so
+ * using either after an event went by refuses, rather than answer with the
+ * rows that came after it. The rows are those `data` carried; the outcome is
+ * `finish`'s: committed resolves (with `continueOnError`, the survivors),
+ * rolled back rejects with the first error. */
+function consumable(emitter: StreamEmitter, model: string): StreamEmitter {
+  let seen = false;
+  const watch = () => {
+    seen = true;
+  };
+  emitter.once('data', watch);
+  emitter.once('finish', watch);
+  let collected: Promise<Rec[]> | undefined;
+  /** Every row and the outcome, from the first use on. */
+  const collect = (onRow?: (row: Rec) => void): Promise<Rec[]> => {
+    if (seen) {
+      return Promise.reject(
+        new CosmoError({
+          reason: 'invalid-state',
+          message:
+            `cosmo: ${model} stream: await it or iterate it before its first event — the rows already emitted are gone`,
+        }),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const rows: Rec[] = [];
+      let failure: Error | undefined;
+      emitter.on('data', (row) => {
+        rows.push(row);
+        onRow?.(row);
+      });
+      emitter.on('error', (error) => {
+        failure ??= error;
+      });
+      emitter.once('finish', (_count, committed) => {
+        if (committed) resolve(rows);
+        else reject(failure);
+      });
+    });
+  };
+  const outcome = (): Promise<Rec[]> => (collected ??= collect());
+  Object.assign(emitter, {
+    then<A = Rec[], B = never>(
+      onFulfilled?: ((rows: Rec[]) => A | PromiseLike<A>) | null,
+      onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null,
+    ): Promise<A | B> {
+      return outcome().then(onFulfilled, onRejected);
+    },
+    async *[Symbol.asyncIterator](): AsyncGenerator<Rec> {
+      const queue: Rec[] = [];
+      let wake: (() => void) | undefined;
+      let done = false;
+      const ended = collect((row) => {
+        queue.push(row);
+        wake?.();
+      }).finally(() => {
+        done = true;
+        wake?.();
+      });
+      // The outcome is read below; a stream left mid-iteration still settles.
+      ended.catch(() => {});
+      while (true) {
+        if (queue.length > 0) {
+          yield queue.shift()!;
+          continue;
+        }
+        if (done) break;
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+        wake = undefined;
+      }
+      await ended;
+    },
+  });
   return emitter;
 }

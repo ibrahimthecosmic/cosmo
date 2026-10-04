@@ -311,7 +311,15 @@ export type MutationStreamEvents<R> = {
   finish: (count: number, committed: boolean) => void;
 };
 
-export type MutationStream<R> = IEventEmitter<MutationStreamEvents<R>>;
+/** The events, and (B274) the stream as a promise of the rows it applied —
+ * resolved on a committed `finish` (with `continueOnError`, the survivors),
+ * rejected with the first error on a rolled-back one — and as an async
+ * iterable of them, which throws that error at its end. Await or iterate it
+ * before its first event: nothing is buffered until one of them is used. */
+export type MutationStream<R> =
+  & IEventEmitter<MutationStreamEvents<R>>
+  & PromiseLike<R[]>
+  & AsyncIterable<R>;
 
 export interface Subscription<
   Query,
@@ -319,6 +327,13 @@ export interface Subscription<
   Events extends Record<string, Listener> = Record<never, never>,
 > extends IEventEmitter<SubscriptionEvents<Query, Result> & Events> {
   readonly query: Query;
+
+  /** The last `data` payload, `undefined` before the first (B273). */
+  readonly current: Result | undefined;
+
+  /** `current` at once when there is one; else the first `data`. Rejects on
+   * an `error` before it, and when the live query is destroyed first. */
+  latest(): Promise<Result>;
 
   patch(query: Omit<Query, 'select' | 'include' | 'omit' | 'subscribe'>): void;
 

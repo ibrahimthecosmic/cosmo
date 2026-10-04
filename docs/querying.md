@@ -755,7 +755,10 @@ await client.post.update({
 on any bulk verb switches its return from `Promise<number>` to a
 `MutationStream<Result>` emitter, unlocking `select`/`include` on it. The whole
 stream is one transaction; by default any row's failure rolls it back, and
-`continueOnError: true` commits the survivors instead.
+`continueOnError: true` commits the survivors instead. Await the stream for its
+rows, iterate it with `for await`, or listen to its events; await or iterate it
+before its first event (in the same tick you create it) — nothing is held until
+you do, so a stream read through its events alone keeps no rows.
 
 What a row costs depends on the verb. A `createMany` stream writes 1,000 rows
 per statement and reads them back in input order (10,000 rows: about 0.5 s); a
@@ -780,6 +783,24 @@ const stream = client.comment.createMany({
 stream.on('data', (row, index) => console.log(index, row.id));
 stream.on('error', (error, index) => console.error(index, error));
 stream.on('finish', (count, committed) => console.log(count, committed));
+
+// The same stream is a promise of its rows — `insert … returning` — and an
+// async iterable of them: resolved on a committed finish (with
+// `continueOnError`, the survivors), rejected with the first error otherwise.
+const created = await client.comment.createMany({
+  data: [{ body: 'third', postId: 1, authorId: 1 }],
+  stream: true,
+  select: { id: true },
+});
+console.log(created[0].id);
+for await (
+  const row of client.comment.updateMany({
+    where: { postId: 1 },
+    data: { body: 'edited' },
+    stream: true,
+    select: { id: true },
+  })
+) console.log(row.id);
 
 // @ts-expect-error a projection on a count is a dead knob — needs `stream: true`
 client.comment.createMany({ data: [], select: { id: true } });

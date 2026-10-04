@@ -23,8 +23,8 @@ type Loose = any;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const SCHEMA = `
-CREATE TABLE notes (id serial PRIMARY KEY, body text NOT NULL);
-INSERT INTO notes (body) VALUES ('a'), ('b');
+CREATE TABLE notes (id serial PRIMARY KEY, body text NOT NULL, title text);
+INSERT INTO notes (body, title) VALUES ('a', 'A'), ('b', 'B');
 `;
 
 /** Every line the block prints on stderr through `console`. */
@@ -42,7 +42,7 @@ async function stderrOf(block: () => Promise<void>): Promise<string[]> {
   return lines;
 }
 
-test('many clients in one process (B268, B269, B270)', async (t) => {
+test('many clients in one process (B268–B270, B272, B273)', async (t) => {
   await withDatabase('many_clients', SCHEMA, async (url) => {
     const dir = makeProjectDir();
     const flags = [
@@ -200,6 +200,117 @@ test('many clients in one process (B268, B269, B270)', async (t) => {
           );
         },
       );
+
+      await t.step(
+        'a live result serializes as the plain read does (B272)',
+        async () => {
+          const client = cached();
+          try {
+            const select = { title: true, id: true, body: true };
+            const shapes: [string, Loose][] = [
+              ['findMany', { select, orderBy: { id: 'asc' } }],
+              ['findOne', { select, where: { id: 1 } }],
+              ['findMany', { select, orderBy: { id: 'asc' }, pageSize: 1 }],
+              ['findMany', { omit: { body: true }, orderBy: { id: 'asc' } }],
+            ];
+            for (const [verb, query] of shapes) {
+              const plain = await client.note[verb](query);
+              const sub = client.note[verb]({ ...query, subscribe: true });
+              const live = await new Promise<Loose>((resolve, reject) => {
+                // A live findOne emits the row; the lists, `{ data }`.
+                sub.on(
+                  'data',
+                  (event: Loose) =>
+                    resolve(verb === 'findOne' ? event : event.data),
+                );
+                sub.on('error', reject);
+              });
+              sub.destroy();
+              assertSame(
+                JSON.stringify(live),
+                JSON.stringify(plain),
+                `${verb} ${JSON.stringify(query)}`,
+              );
+            }
+          } finally {
+            await client.$disconnect();
+          }
+        },
+      );
+
+      await t.step('a live query keeps its last emission (B273)', async () => {
+        const client = cached();
+        try {
+          const sub = client.note.findMany({
+            select: { id: true, body: true },
+            orderBy: { id: 'asc' },
+            subscribe: true,
+          });
+          assertSame(sub.current, undefined, 'nothing before the first');
+          const first = await sub.latest();
+          assertSame(first.data.length, 2, 'the first emission');
+          assert(sub.current === first, 'current is that payload');
+          // Already emitted: at once, the same payload — where the guide's
+          // "next data" helper waited for a write that never came.
+          assert((await sub.latest()) === first, 'latest() at once');
+          await client.$ready();
+          await admin`insert into notes (body) values ('c')`;
+          for (let n = 0; sub.current.data.length === 2; n++) {
+            assert(n < 200, 'no refresh');
+            await sleep(25);
+          }
+          assertSame(
+            sub.current.data.length,
+            3,
+            'current follows the refreshes',
+          );
+          sub.destroy();
+          assertSame((await sub.latest()).data.length, 3, 'kept past destroy');
+          await admin`delete from notes where body = 'c'`;
+          // Destroyed before any result: refused, named.
+          const early = client.note.findMany({ subscribe: true });
+          const pending = early.latest();
+          early.destroy();
+          let refused: Error | undefined;
+          try {
+            await pending;
+          } catch (error) {
+            refused = error as Error;
+          }
+          assertSame(
+            refused?.message,
+            'cosmo: the live note query was destroyed before its first result',
+            'destroyed first',
+          );
+        } finally {
+          await client.$disconnect();
+        }
+        // An error before the first result rejects it — delivered, so not
+        // also printed as unheard.
+        const broken: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: url,
+          metadata,
+          subscribe: { publication: 'nope' },
+        } as never);
+        try {
+          let refused: Error | undefined;
+          const lines = await stderrOf(async () => {
+            try {
+              await broken.note.findMany({ subscribe: true }).latest();
+            } catch (error) {
+              refused = error as Error;
+            }
+          });
+          assert(
+            refused?.message.includes('publication "nope"') === true,
+            `rejected: ${refused?.message}`,
+          );
+          assertSame(lines, [], 'not printed as unheard');
+        } finally {
+          await broken.$disconnect();
+        }
+      });
 
       await t.step(
         'a graceful $disconnect prints nothing (B270)',

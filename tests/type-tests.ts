@@ -997,8 +997,17 @@ const updateStream = client.user.updateMany({
   stream: true,
   continueOnError: true,
 });
-type _mu12 = Expect<Eq<Has<'then', typeof updateStream>, false>>;
+// B274: awaitable (the rows it applied) and async-iterable, beside the events.
+type _mu12 = Expect<Eq<Has<'then', typeof updateStream>, true>>;
 type _mu13 = Expect<Eq<Has<'on', typeof updateStream>, true>>;
+const _muRows = await updateStream;
+type _mu12b = Expect<Eq<typeof _muRows[number]['name'], string>>;
+for await (const row of deleteStreamIterable()) {
+  type _mu12c = Expect<Eq<typeof row.id, number>>;
+}
+function deleteStreamIterable() {
+  return client.user.deleteMany({ where: {}, stream: true });
+}
 
 const deleteStream = client.user.deleteMany({ where: {}, stream: true });
 type _mu14 = Expect<Eq<Has<'on', typeof deleteStream>, true>>;
@@ -5668,6 +5677,14 @@ type _InferredModels = Expect<Eq<typeof _inferred, Client<Models>>>;
 // An artifact typed with the default passes where a typed one is expected.
 const _untyped: CosmoMetadata<Models> = obsMetadata;
 const _ready: Promise<void> = client.$ready();
+// B273: every live surface keeps its last emission.
+const _liveOne = client.user.findOne({ where: { id: 1 }, subscribe: true });
+type _liveCurrent = Expect<
+  Eq<typeof _liveOne.current, SubscriptionData<typeof _liveOne> | undefined>
+>;
+const _livePage = client.user.findMany({ subscribe: true, pageSize: 5 });
+const _liveLatest: Promise<SubscriptionData<typeof _livePage>> = _livePage
+  .latest();
 
 // ---------------- read replicas (specs/read-replicas.md) ------------------
 

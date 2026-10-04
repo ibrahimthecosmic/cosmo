@@ -8,7 +8,7 @@
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
-import { createClient } from '../../src/mod.ts';
+import { createClient, UniqueViolationError } from '../../src/mod.ts';
 import {
   assert,
   assertContains,
@@ -2178,6 +2178,91 @@ test('M3 mutations', async (t) => {
         assert(
           (await client.video.count({})) === before,
           'transaction rolled back',
+        );
+      });
+
+      await t.step('streams: awaitable and async-iterable (B274)', async () => {
+        const rows = await client.comment.createMany({
+          data: [
+            { content: 'aw 1', userId: 1, articleId: 1 },
+            { content: 'aw 2', userId: 2, articleId: 1 },
+          ],
+          stream: true,
+          select: { content: true },
+        });
+        assertSame(
+          rows,
+          [{ content: 'aw 1' }, { content: 'aw 2' }],
+          'await: the rows applied',
+        );
+        const iterated: Loose[] = [];
+        for await (
+          const row of client.comment.updateMany({
+            where: { content: { startsWith: 'aw ' } },
+            data: { content: 'aw x' },
+            stream: true,
+            select: { content: true },
+          })
+        ) iterated.push(row);
+        assertSame(
+          iterated,
+          [{ content: 'aw x' }, { content: 'aw x' }],
+          'iterate: each row as it applies',
+        );
+        const failing = () =>
+          client.video.createMany({
+            data: [
+              { title: 'aw a', url: 'aw-a', meta: {}, authorId: 1 },
+              { title: 'Brand new', url: 'dup', meta: {}, authorId: 1 },
+            ],
+            stream: true,
+            select: { title: true },
+          });
+        let rejected: unknown;
+        try {
+          await failing();
+        } catch (error) {
+          rejected = error;
+        }
+        assert(
+          rejected instanceof UniqueViolationError,
+          `a rolled-back stream rejects with its error: ${show(rejected)}`,
+        );
+        const before: Loose[] = [];
+        let thrown: unknown;
+        try {
+          for await (const row of failing()) before.push(row);
+        } catch (error) {
+          thrown = error;
+        }
+        assertSame(before, [{ title: 'aw a' }], 'rows before the failure');
+        assert(thrown instanceof UniqueViolationError, 'then the error');
+        const survivors = await client.video.createMany({
+          data: [
+            { title: 'aw keep', url: 'aw-k', meta: {}, authorId: 1 },
+            { title: 'Brand new', url: 'dup', meta: {}, authorId: 1 },
+          ],
+          stream: true,
+          continueOnError: true,
+          select: { title: true },
+        });
+        assertSame(survivors, [{ title: 'aw keep' }], 'continueOnError');
+        // Nothing is buffered until a use: one after an event refuses.
+        const late = client.comment.deleteMany({
+          where: { content: 'aw x' },
+          stream: true,
+        });
+        await new Promise((resolve) => late.once('finish', resolve));
+        let refused: unknown;
+        try {
+          await late;
+        } catch (error) {
+          refused = error;
+        }
+        assert(
+          (refused as Error)?.message ===
+            'cosmo: comment stream: await it or iterate it before its first event — the rows already emitted are gone',
+          `late use: ${show(refused)}`,
         );
       });
 
