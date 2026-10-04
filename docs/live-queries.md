@@ -229,8 +229,14 @@ to late joiners (an SSE endpoint per request) starts each from `current`, and
 does not have to cache the emission itself.
 
 ```ts
-const snapshot = await recent.latest(); // { data: …[]; count: number }
-const same = recent.current; // the same payload, or undefined before the first
+const thread = client.comment.findMany({
+  where: { postId: 1 },
+  orderBy: { createdAt: 'desc' },
+  pageSize: 20,
+  subscribe: true,
+});
+const snapshot = await thread.latest(); // { data: …[]; count: number }
+const same = thread.current; // the same payload, or undefined before the first
 ```
 
 ## Naming the payload type
@@ -253,9 +259,9 @@ function nextData<S extends Subscription<any, unknown>>(
   );
 }
 
-const first: SubscriptionData<typeof recent> = await recent.latest();
+const first: SubscriptionData<typeof thread> = await thread.latest();
 console.log(first.count);
-const following = nextData(recent); // resolves on the next refresh
+const following = nextData(thread); // resolves on the next refresh
 ```
 
 ## What triggers a refresh

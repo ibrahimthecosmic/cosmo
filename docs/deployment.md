@@ -74,6 +74,8 @@ refuses by name:
 pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.13'
 ```
 
+<!-- docs-check: no-run -->
+
 ```ts
 import process from 'node:process';
 import postgres from 'postgres';

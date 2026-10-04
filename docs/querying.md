@@ -728,6 +728,8 @@ Numeric columns take a plain replacement or an ops object
 (`increment`/`decrement`/`multiply`/`divide`) so the database does the
 arithmetic — no read-modify-write race:
 
+<!-- docs-check: no-run -->
+
 ```ts
 import type { Client, Decimal, ModelEntry, Numeric, PKey } from 'cosmo';
 

@@ -389,9 +389,9 @@ interface Ticket {
 const numbered: UniqueWhere<Ticket> = { workspaceId: 1, number: 7 };
 const slugged: UniqueWhere<Ticket> = { workspaceId: 1, slug: 'ship-it' };
 const alone: UniqueWhere<Ticket> = { slug: 'ship-it' };
+void [numbered, slugged, alone];
 // @ts-expect-error the shared column is half of either group
-const half: UniqueWhere<Ticket> = { workspaceId: 1 };
-void [numbered, slugged, alone, half];
+const _half: UniqueWhere<Ticket> = { workspaceId: 1 };
 ```
 
 ### Nested writes

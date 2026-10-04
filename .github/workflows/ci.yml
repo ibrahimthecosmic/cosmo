@@ -98,6 +98,12 @@ jobs:
         env:
           TZ: America/New_York
 
+      # The guides executed, not only type-checked (B277): each against a
+      # fresh copy of examples/blog's seeded database; a snippet that throws
+      # or hangs fails the job with its guide line.
+      - name: Guides run
+        run: deno task check:docs --run
+
       - name: Postgres logs on failure
         if: failure() && env.PG_NAME != ''
         run: docker logs "$PG_NAME"

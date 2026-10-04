@@ -334,6 +334,8 @@ both the discriminator column and the relation are read — `select`/`include`
 authoring still only reaches the fields every possible target shares, since
 there's no row yet to narrow against:
 
+<!-- docs-check: no-run -->
+
 ```ts
 const row = await wiki.revision.findOne({ include: { Record: true } });
 if (row?.entity === 'Article') row.Record.title; // narrowed to Article

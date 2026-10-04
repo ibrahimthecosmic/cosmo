@@ -147,7 +147,7 @@ with any other version creates nothing and throws.
 ```ts
 await client.post.upsert({
   where: { slug: 'versioned' },
-  ifVersion: 4,
+  ifVersion: 5, // the edit above made it 5
   update: { title: 'v5' },
   create: { authorId: 1, slug: 'versioned', title: 'v1', body: '…' },
 });

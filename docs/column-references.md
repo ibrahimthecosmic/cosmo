@@ -304,6 +304,8 @@ The structured families take references too, each against its own kind of
 column. The blog has no such columns, so these snippets use a small schema of
 their own:
 
+<!-- docs-check: no-run -->
+
 ```ts
 import type {
   Client,
@@ -392,6 +394,8 @@ the operator.
 
 A distance or rank order takes a reference as its operand: the row being
 ordered, through to-one hops, never `$outer` / `$root`.
+
+<!-- docs-check: no-run -->
 
 ```ts
 // Farthest from their depot first; then by how well each matches its own
