@@ -162,6 +162,27 @@ test('two projects on one database (B263, B264)', async (t) => {
             ['a_things', 'b_things', 'users'],
             'A puts it back',
           );
+          // A project's first run records what it wants.
+          await setup(metaA, { project: 'c' });
+          const [{ comment: after }] = await admin`
+            SELECT obj_description(oid, 'pg_publication') AS comment
+            FROM pg_publication WHERE pubname = 'cosmo'`;
+          assertSame(
+            JSON.parse(after)['cosmo.members'].c,
+            [
+              JSON.stringify(['public', 'a_things']),
+              JSON.stringify(['public', 'users']),
+            ],
+            "c's first record",
+          );
+          // No comment at all (a publication from before the record): no
+          // complaint, and the record is written.
+          await admin`COMMENT ON PUBLICATION cosmo IS NULL`;
+          const uncommented = await setup(metaA, { project: 'a' });
+          assert(
+            !uncommented.some((line) => line.includes('did not write')),
+            uncommented.join('\n'),
+          );
           // A comment cosmo did not write is replaced, and said so.
           await admin`COMMENT ON PUBLICATION cosmo IS 'mine'`;
           const replaced = await setup(metaA, { project: 'a' });
@@ -310,7 +331,11 @@ test('two projects on one database (B263, B264)', async (t) => {
             statusA.current && statusA.missing.length === 0,
             'A is current',
           );
-          // A file name another project recorded is refused, named.
+          // Unnamed, a run sees only the untagged rows: none are left.
+          const unnamed = await migrationStatus({ url, dir: dirs.a });
+          assertSame(unnamed.applied, [], 'tagged rows are not unnamed');
+          // A file name another project recorded is refused, named — by
+          // migrate and by baseline.
           writeFileSync(
             join(dirs.b, '20261001000000_a.sql'),
             'SELECT 1;\n',
@@ -326,6 +351,59 @@ test('two projects on one database (B263, B264)', async (t) => {
               '20261001000000_a.sql is recorded in this ledger by project "a"',
             ) === true,
             `clash: ${refused?.message}`,
+          );
+          writeFileSync(
+            join(dir, 'cosmo-b.json'),
+            JSON.stringify({ project: 'b' }),
+          );
+          const baseline = await runCli([
+            'migrate',
+            'baseline',
+            '--url',
+            url,
+            '--dir',
+            dirs.b,
+            '--config',
+            join(dir, 'cosmo-b.json'),
+          ]);
+          assert(
+            baseline.code !== 0 &&
+              baseline.err.includes(
+                'cosmo migrate baseline: 20261001000000_a.sql is recorded in this ledger by project "a"',
+              ),
+            `baseline: ${baseline.code} ${baseline.err}`,
+          );
+          rmSync(join(dirs.b, '20261001000000_a.sql'));
+          // Named, a replaced history's refusal offers the squash alone:
+          // the project's own rows are its own.
+          rmSync(join(dirs.b, '20260901000000_b.sql'));
+          writeFileSync(
+            join(dirs.b, '20260801000000_b_squash.sql'),
+            'CREATE TABLE IF NOT EXISTS b_led (id int);\n',
+          );
+          refused = undefined;
+          try {
+            await migrate({ url, dir: dirs.b, project: 'b' });
+          } catch (error) {
+            refused = error as Error;
+          }
+          assert(
+            refused?.message.includes(
+                  'if it replaces them, add `-- cosmo: squashes 20260901000000_b.sql .. 20260901000000_b.sql`',
+                ) === true && !refused.message.includes('another project'),
+            `named squash hint: ${refused?.message}`,
+          );
+          // `project` is a non-empty string.
+          refused = undefined;
+          try {
+            await migrate({ url, dir: dirs.b, project: '' });
+          } catch (error) {
+            refused = error as Error;
+          }
+          assertSame(
+            refused?.message,
+            'cosmo migrate: `project` must be a non-empty string',
+            'empty project',
           );
           await reset();
         },

@@ -1237,7 +1237,7 @@ function jsonPredicate(
 ): Fragment {
   const { sql } = env.ctx;
   // A document filter nests through here, not through `jsonOpsTerm`.
-  filterDepth(env.ctx, env.model, at);
+  filterDepth(env.ctx, at);
   if (condition === undefined) undefinedFilter(env.ctx, env.model, at);
   /** `doc @> {key: value}` beside an equality on a key directly under the
    * column (B235): under type-exact leaves the two agree on every row
@@ -1452,7 +1452,7 @@ function jsonOpsTerm(
   inheritedAs?: JsonMode,
 ): Term {
   const { sql } = env.ctx;
-  filterDepth(env.ctx, env.model, env.at);
+  filterDepth(env.ctx, env.at);
   const jsonExpr = sql`(${env.expr})::jsonb`;
   // Logical closers restate operators for the same column, so the column's
   // `as` reaches them by inheritance (only the outermost object carries it).
@@ -1660,7 +1660,7 @@ function opsTerm(
   cond: Record<string, unknown>,
 ): Term {
   const { sql } = env.ctx;
-  filterDepth(env.ctx, env.model, env.at);
+  filterDepth(env.ctx, env.at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(cond)) {
     // `args` is a CustomSql column's arguments, read by the caller.
@@ -2362,7 +2362,7 @@ function whereTerm(
   at: Path,
 ): Term {
   if (where === undefined) return undefined;
-  filterDepth(ctx, scope.model.key, at);
+  filterDepth(ctx, at);
   const terms: Term[] = [];
   for (const [key, value] of Object.entries(where)) {
     if (value === undefined) {

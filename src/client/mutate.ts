@@ -824,8 +824,12 @@ function createChain(
   // only populated when meta.i18n exists, so no else branch is needed.)
 
   // Children, connects and through rows referencing the root.
-  for (const [prop, relation, op] of partition.relations) {
-    if (relation.kind === 'belongsTo') continue;
+  // A filter, not a `continue` in the loop: the coverage merge across test
+  // isolates drops one of that loop's ranges.
+  const referencing = partition.relations.filter(([, relation]) =>
+    relation.kind !== 'belongsTo'
+  );
+  for (const [prop, relation, op] of referencing) {
     applyCreateRelationOp(
       ctx,
       chain,

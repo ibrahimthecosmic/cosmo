@@ -270,7 +270,7 @@ function havingTerm(
   at: Path,
   by: ReadonlySet<string>,
 ): Term {
-  filterDepth(ctx, scope.model.key, at);
+  filterDepth(ctx, at);
   // References name a `by` column or an aggregate (specs/column-refs.md
   // "Aggregates and counts").
   const refs: RefSite = { group: groupRefs(ctx, scope, by) };

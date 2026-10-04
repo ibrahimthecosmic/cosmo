@@ -1311,8 +1311,11 @@ export class LiveEngine {
       floor = parseSnapshot(row.snapshot);
       lsn = parseLsn(row.lsn);
     } catch {
-      // Nothing bounds the gap: every query is stale.
-      for (const id of this.byId.keys()) this.markStale(id, null, false);
+      // Nothing bounds the gap: every query is stale. (`forEach`, not a
+      // loop: whether any query is registered when this read fails is
+      // timing, and a loop's zero-iteration branch made the coverage gate
+      // depend on it.)
+      this.byId.forEach((_, id) => this.markStale(id, null, false));
       return;
     }
     for (const state of this.byId.values()) {

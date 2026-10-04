@@ -997,11 +997,13 @@ export function undefinedFilter(
  * either (B136). */
 export const MAX_FILTER_DEPTH = 256;
 
-export function filterDepth(ctx: Ctx, model: string, at: Path): void {
+/** The refusal names the query's root model: a filter compiles inside a
+ * scope, and the first scope sets it. */
+export function filterDepth(ctx: Ctx, at: Path): void {
   if (at.length <= MAX_FILTER_DEPTH) return;
   throw new CosmoError({
     reason: 'invalid-query',
-    message: `cosmo: ${ctx.rootModel ?? model}: \`${
+    message: `cosmo: ${ctx.rootModel!}: \`${
       showPath(at.slice(0, 6))
     }…\` nests deeper than ${MAX_FILTER_DEPTH} keys — flatten it: \`AND\` and \`OR\` take a list of any length, and \`in\` any number of values`,
   });

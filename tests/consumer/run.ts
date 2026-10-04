@@ -177,9 +177,16 @@ for (const [compiler, bin] of Object.entries(COMPILERS)) {
     );
     const ms = Math.round(performance.now() - started);
     const output = `${run.stdout}${run.stderr}`;
-    const errors = output.split('\n').filter((line) =>
-      / error TS\d+:/.test(line)
-    );
+    // Each error with its elaboration (the indented lines after it): a long
+    // parameter type truncates the head line, and TS 7 names the missing
+    // member only below it.
+    const errors: string[] = [];
+    for (const line of output.split('\n')) {
+      if (/ error TS\d+:/.test(line)) errors.push(line);
+      else if (/^\s/.test(line) && errors.length > 0) {
+        errors[errors.length - 1] += `\n${line}`;
+      }
+    }
     const expected = check.errors ?? [];
     let problem: string | undefined;
     const stray = errors.filter((line) =>

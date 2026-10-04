@@ -67,6 +67,7 @@ import type {
   CustomConfig,
   CustomFrom,
   CustomResolver,
+  CustomSql,
   CustomSqlResolver,
   CustomStatics,
   Decimal,
@@ -5658,6 +5659,15 @@ createClient<XsNoneModels>({
   connection: 'postgres://x',
   metadata: obsMetadata,
 });
+// A nullable CustomSql column alone requires it too.
+interface XsSqlOnly {
+  id: PKey<Auto<Numeric<number>>>;
+  label: CustomSql<string> | null;
+}
+createClient<{ sqlOnly: ModelEntry<XsSqlOnly> }>(
+  // @ts-expect-error custom is required: a CustomSql column
+  { connection: 'postgres://x', metadata: obsMetadata },
+);
 // The artifact module types its value with the project's models, and the
 // bare call infers them from it: the same requirement, no generic.
 declare const typedMetadata: CosmoMetadata<Models>;

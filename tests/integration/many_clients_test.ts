@@ -282,28 +282,40 @@ test('many clients in one process (B268–B270, B272, B273)', async (t) => {
             'cosmo: the live note query was destroyed before its first result',
             'destroyed first',
           );
+          // Asked after the destroy: refused at once.
+          refused = undefined;
+          try {
+            await early.latest();
+          } catch (error) {
+            refused = error as Error;
+          }
+          assertSame(
+            refused?.message,
+            'cosmo: latest() on a destroyed live note query with no result',
+            'asked after destroy',
+          );
         } finally {
           await client.$disconnect();
         }
         // An error before the first result rejects it — delivered, so not
-        // also printed as unheard.
-        const broken: Loose = createClient({
-          cache: CACHE_OPTIONS,
-          connection: url,
-          metadata,
-          subscribe: { publication: 'nope' },
-        } as never);
+        // also printed as unheard. The first read itself fails: a setup
+        // error (a missing publication) races the unconditional first
+        // read, which may emit before it.
+        const broken = cached();
         try {
           let refused: Error | undefined;
           const lines = await stderrOf(async () => {
             try {
-              await broken.note.findMany({ subscribe: true }).latest();
+              await broken.note.findMany({
+                where: { $sql: (_col: unknown, sql: Loose) => sql`1 / 0 = 1` },
+                subscribe: true,
+              }).latest();
             } catch (error) {
               refused = error as Error;
             }
           });
           assert(
-            refused?.message.includes('publication "nope"') === true,
+            refused?.message.includes('division by zero') === true,
             `rejected: ${refused?.message}`,
           );
           assertSame(lines, [], 'not printed as unheard');

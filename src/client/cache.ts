@@ -158,7 +158,8 @@ function walk(
     // A function is no leaf value: `$sql: [a, b]` collapsed to `[·]` and was
     // cached, with no shape key to find it by — the compile threw (B277).
     if (
-      structure && object.every((entry) =>
+      structure &&
+      object.every((entry) =>
         isLeaf(entry) && typeof entry !== 'function' &&
         typeof entry !== 'symbol'
       )

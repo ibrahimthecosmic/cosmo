@@ -1088,10 +1088,28 @@ export type ScalarsOption<M extends ModelsCombined> = [
  * model declares a Custom or CustomSql column, so a missing configuration is
  * a compile error at `createClient` — it was optional, and the omission
  * threw `invalid metadata — Custom column … has no resolver configured` at
- * run time. */
-export type CustomOption<M extends ModelsCombined> =
-  [keyof CustomConfig<M>] extends [never] ? { custom?: CustomConfig<M> }
-    : { custom: CustomConfig<M> };
+ * run time. Optional without `strictNullChecks`, where `createClient`'s one
+ * error is the setting's (`RequireStrictNullChecks`, B227). */
+export type CustomOption<M extends ModelsCombined> = undefined extends string
+  ? { custom?: CustomConfig<M> }
+  : [CustomModelKey<M>] extends [never] ? { custom?: CustomConfig<M> }
+  : { custom: CustomConfig<M> };
+
+/** The models with a Custom or CustomSql column: each model's value union,
+ * `Extract`ed for the tags' discriminants. `keyof CustomConfig<M>` ran both
+ * key selectors over every column of every model and doubled
+ * `createClient`'s cost; a mapped type over the columns cost more than this
+ * on every schema, though it meets an enum's labels once each here
+ * (bench/types.ts, B271). */
+type CustomModelKey<M extends ModelsCombined> = {
+  [K in keyof M]: [
+    Extract<
+      M[K]['withRelations'][keyof M[K]['withRelations']],
+      { __custom: true } | { __customSql: true }
+    >,
+  ] extends [never] ? never
+    : K;
+}[keyof M];
 
 // ---------------------- Class statics (specs/class-statics.md) ------------
 

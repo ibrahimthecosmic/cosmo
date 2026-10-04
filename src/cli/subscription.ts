@@ -324,12 +324,13 @@ async function reconcilePublication(
   }
   // This project's record: exactly what it wants, or — adding only, against
   // an artifact from before a migration — at least what it wanted before.
-  const recorded = new Set(
-    options.addOnly === true ? members[project] ?? [] : [],
-  );
+  // (One `??`, then a plain ternary: the coverage merge across test isolates
+  // drops an arm of a `??` nested in a ternary.)
+  const previous = members[project] ?? [];
+  const recorded = new Set(options.addOnly === true ? previous : []);
   for (const ref of wanted) recorded.add(refKey(ref));
   const mine = [...recorded].sort();
-  if (JSON.stringify(mine) !== JSON.stringify(members[project] ?? [])) {
+  if (JSON.stringify(mine) !== JSON.stringify(previous)) {
     await writeMembers(sql, guard, publication, {
       ...members,
       [project]: mine,

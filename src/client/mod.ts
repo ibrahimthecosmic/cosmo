@@ -7,7 +7,6 @@ import type { Sql } from 'postgres';
 import type {
   Client,
   CosmoMetadata,
-  CustomConfig,
   CustomOption,
   IfStrictNullChecks,
   LangConfig,

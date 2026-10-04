@@ -2548,10 +2548,9 @@ interface CursorInput {
 
 /** `{ after: { … } }`: a cursor anchored on values, not on a row. A primary
  * key named `after` takes a plain value, never an object. */
-function isValueCursor(cursor: unknown): cursor is { after: Rec } {
-  if (typeof cursor !== 'object' || cursor === null) return false;
+function isValueCursor(cursor: Rec): boolean {
   const keys = Object.keys(cursor);
-  const after = (cursor as Rec).after;
+  const after = cursor.after;
   return keys.length === 1 && keys[0] === 'after' &&
     typeof after === 'object' && after !== null && !Array.isArray(after) &&
     !(after instanceof Date) && !(after instanceof Uint8Array);
@@ -2647,7 +2646,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
       message: `${at}\`cursor\` must be an object, got ${showValue(cursor)}`,
     });
   }
-  const valued = isValueCursor(cursor);
+  const valued = isValueCursor(cursor as Rec);
   const keys = Object.keys(cursor);
   for (const key of keys) {
     if ((cursor as Rec)[key] === undefined) {
