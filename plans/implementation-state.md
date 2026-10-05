@@ -30,9 +30,9 @@ Kysely, many databases in one process, the docs executed; B263–B278) are built
 and released in v0.15.0. `docs/compatibility.md` is the draft of what 1.0
 promises, held by `tests/unit/surface_test.ts`.
 
-- **Latest release:** v0.15.0 (2026-10-05; B206–B278, rounds ten to
-  fourteen, with B243 and B262). `CHANGELOG.md` is the record; it needs driver
-  fork v3.8.13.
+- **Latest release:** v0.15.0 (2026-10-05; B206–B278, rounds ten to fourteen,
+  with B243 and B262). `CHANGELOG.md` is the record; it needs driver fork
+  v3.8.13.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
   through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
@@ -43,9 +43,9 @@ promises, held by `tests/unit/surface_test.ts`.
 v0.15.0 is tagged and pushed (2026-10-05). In this pass: B261 (the blog's
 partial slug index, the re-pin commit after the tag), B279 (the durable-slot
 step that timed out once under load) and B260 (tenant scopes,
-`specs/tenant-scopes.md`, four stages) toward v0.16.0 — it bumps the artifact
-to format 3. Before 1.0, confirm the policy lines `docs/compatibility.md`
-states on the user's behalf (a support window narrows only in a major).
+`specs/tenant-scopes.md`, four stages) toward v0.16.0 — it bumps the artifact to
+format 3. Before 1.0, confirm the policy lines `docs/compatibility.md` states on
+the user's behalf (a support window narrows only in a major).
 
 ## Cutting a release
 
