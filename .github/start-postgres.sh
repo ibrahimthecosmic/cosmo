@@ -48,7 +48,9 @@ fi
 # bullseye, whose security repo stopped being signed when its LTS ended
 # (2026-08-31): `apt-get update` fails on the expired Release file, so that
 # source is dropped first. The main repo stays — the install upgrades the server
-# package from it. 18 is trixie and needs none of it.
+# package from it. PGDG then moved bullseye off apt.postgresql.org (404 by
+# 2026-10-05) to its archive host, so the pgdg source is pointed there. 18 is
+# trixie and needs none of it.
 #
 # Built once and kept, rather than installed into every container: on the
 # self-hosted runner that saves each job the apt round trip and a server restart.
@@ -59,6 +61,8 @@ recipe="FROM postgis/postgis:$tag
 RUN set -e; . /etc/os-release; \\
   if [ \"\$VERSION_CODENAME\" = bullseye ]; then \\
     sed -i '/bullseye-security/d' /etc/apt/sources.list; \\
+    sed -i 's|apt.postgresql.org|apt-archive.postgresql.org|' \\
+      /etc/apt/sources.list.d/pgdg.list; \\
   fi; \\
   apt-get update -qq; \\
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-$major-pgvector >/dev/null; \\
