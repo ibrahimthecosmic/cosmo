@@ -41,6 +41,10 @@ The fourteenth round (B263–B278) landed 2026-10-05, after the thirteenth
     `$scope` per workspace, which is the worked example `specs/tenant-scopes.md`
     names.
   - **README:** say what replaced the helpers.
+- **Until then:** both examples' artifacts are at format 3 (63e693d), ahead of
+  their `#v0.15.0` pin, which refuses format 3. They run at the commit under
+  test, as CI runs them, and not at the pin. The re-pin puts them back in step,
+  the blog's included, as B226's bump did.
 
 ## Found cutting v0.15.0 (2026-10-05)
 
