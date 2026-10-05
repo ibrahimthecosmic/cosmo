@@ -1562,9 +1562,21 @@ CREATE TABLE sq_c (id int);
             'ALTER TABLE posts ADD COLUMN flag int;',
           );
           lines.length = 0;
-          // Released after the first attempt's 300 ms and its backoff.
-          const releasing = new Promise((resolve) => setTimeout(resolve, 500))
-            .then(() => holder.release());
+          // Released once the first attempt has given up on the lock: a
+          // 500 ms clock started beside `apply` was spent before the ALTER
+          // ran on a loaded runner (v0.15.0's CI), and the lock was free by
+          // then.
+          const releasing = (async () => {
+            for (
+              let i = 0;
+              !lines.some((line) => line.includes('retrying in'));
+              i++
+            ) {
+              assert(i < 600, 'the first attempt gave up on the lock');
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            await holder.release();
+          })();
           const result = await apply(300);
           await releasing;
           assert(
