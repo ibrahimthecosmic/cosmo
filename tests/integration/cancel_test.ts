@@ -527,13 +527,31 @@ test('cancellation: signal on every query', async (t) => {
           });
           let abandoned: Loose;
           let raised: Loose;
-          const started = performance.now();
+          let started = 0;
+          // The deadline passes once the callback waits on something that
+          // is not a statement. A clock started before the call raced the
+          // callback itself: on a loaded runner v0.15.0's CI took longer
+          // than 200 ms to BEGIN, the signal fired before the callback ran,
+          // and `abandoned` was never set. The reason is the one
+          // `AbortSignal.timeout` gives, on every runtime.
+          const deadline = new AbortController();
           try {
             await lone.$transaction(async (tx: Loose) => {
               abandoned = tx;
               await tx.label.create({ data: { name: 'b237' } });
+              started = performance.now();
+              setTimeout(
+                () =>
+                  deadline.abort(
+                    new DOMException(
+                      'The operation was aborted due to timeout',
+                      'TimeoutError',
+                    ),
+                  ),
+                200,
+              );
               await new Promise(() => {}); // an HTTP call that never answers
-            }, { signal: AbortSignal.timeout(200) });
+            }, { signal: deadline.signal });
           } catch (error) {
             raised = error;
           }
