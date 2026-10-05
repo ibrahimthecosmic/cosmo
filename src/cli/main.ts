@@ -15,6 +15,7 @@ import {
   DEFAULT_MIGRATIONS_DIR,
   DEFAULT_MIGRATIONS_TABLE,
   loadConfig,
+  replicaTenantKey,
   resolveEnvRef,
   resolvePath,
   UsageError,
@@ -256,6 +257,7 @@ export async function main(args: string[]): Promise<number> {
           // Undefaulted on purpose: the artifact records the name the
           // project chose, or nothing at all (backlog B48).
           publication: values.publication ?? config.publication,
+          tenantKey: config.tenantKey,
           log: console.log,
           warn: console.error,
         });
@@ -410,7 +412,7 @@ export async function main(args: string[]): Promise<number> {
           narrow: values.narrow === true,
           allTables: values['all-tables'] === true,
           replicaIdentityFull: values['replica-identity-full'] ?? [],
-          tenantKey: values['tenant-key'] ?? config.subscription?.tenantKey,
+          tenantKey: values['tenant-key'] ?? replicaTenantKey(config),
           dropSlot: values['drop-slot'],
           project: config.project,
           prune: values.prune === true,
@@ -697,6 +699,7 @@ function pullOptions(
     exclude: [config.migrations?.table ?? DEFAULT_MIGRATIONS_TABLE],
     excludePatterns: config.pull?.exclude ?? [],
     importSource: values.import ?? config.import ?? 'cosmo',
+    tenantKey: config.tenantKey,
     log: console.log,
     warn: console.error,
   };
@@ -802,7 +805,7 @@ class HandOff {
     // each adds, and a check would send the developer to `generate` —
     // baking the gap into the artifact (backlog B86). Name the order that
     // closes it.
-    const tenantKey = config.subscription?.tenantKey;
+    const tenantKey = replicaTenantKey(config);
     const pending = tenantKey === undefined
       ? []
       : await pendingTenantKey(url, tenantKey);
@@ -837,6 +840,7 @@ class HandOff {
         // without it re-derives a different JSON and calls a current
         // artifact stale (backlog B84).
         publication: this.publication,
+        tenantKey: config.tenantKey,
         log: console.log,
         warn: console.error,
       });

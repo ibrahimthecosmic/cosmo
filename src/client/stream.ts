@@ -82,6 +82,8 @@ async function matchedKeys(
     withDeleted: query.withDeleted,
     onlyDeleted: kind === 'restore' ? true : query.onlyDeleted,
     lock: { mode: 'update', skipLocked: lock.skipLocked, nowait: lock.nowait },
+    // The client's tenancy (specs/tenant-scopes.md): the pick is scoped.
+    $scope: query.$scope,
   };
   const compiled = compileThrough(
     core.cache,
@@ -107,6 +109,9 @@ function rowQuery(query: Rec, kind: StreamKind, item: Rec): Rec {
     omit: query.omit,
     include: query.include,
     lang: query.lang,
+    // Every row statement compiles under the stream's tenancy
+    // (specs/tenant-scopes.md).
+    $scope: query.$scope,
   };
   if (kind === 'create') {
     return { ...projection, data: item, skipDuplicates: query.skipDuplicates };

@@ -48,6 +48,9 @@ export interface PullOptions {
   /** `pull.exclude` (B220): `name` or `schema.name`, `*` globs. */
   excludePatterns: string[];
   importSource: string;
+  /** `cosmo.json#tenantKey` (specs/tenant-scopes.md): the column `pull`
+   * tags `Tenant<…>`. */
+  tenantKey?: string;
   log: (line: string) => void;
   warn: (line: string) => void;
 }
@@ -127,7 +130,15 @@ export async function pull(options: PullOptions): Promise<void> {
       ? allTypes
       : allTypes.filter((type) => options.schemas.includes(type.schema));
 
-    const emitted = emitPull(tables, types, options.importSource);
+    const emitted = emitPull(
+      tables,
+      types,
+      options.importSource,
+      options.tenantKey,
+    );
+    for (const line of emitted.tenantReports) {
+      options.warn(`cosmo pull: ${line}`);
+    }
     if (Object.keys(extensions).length > 0) {
       emitted.cache.extensions = extensions;
     }

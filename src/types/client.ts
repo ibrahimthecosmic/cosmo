@@ -19,6 +19,8 @@ import type {
   RelationTag,
   ScalarPart,
   StripModelTags,
+  TenantKey,
+  TenantTag,
   Unwrap,
   UnwrapModel,
   ViewTag,
@@ -1103,13 +1105,21 @@ export type CustomOption<M extends ModelsCombined> = undefined extends string
  * (bench/types.ts, B271). */
 type CustomModelKey<M extends ModelsCombined> = {
   [K in keyof M]: [
-    Extract<
-      M[K]['withRelations'][keyof M[K]['withRelations']],
-      { __custom: true } | { __customSql: true }
-    >,
+    Extract<ClientTagged<M, K>, { __custom: true } | { __customSql: true }>,
   ] extends [never] ? never
     : K;
 }[keyof M];
+
+/** The columns of model `K` whose tags shape the client itself — Custom and
+ * CustomSql (`custom` required) and Tenant (the root client's members): one
+ * `Extract` over the model's value union, shared by `CustomModelKey` and
+ * `TenantModelKey`, which each ask it again over its few members. Two
+ * passes over every column cost a schema without tenancy 8 % more at
+ * `createClient` (bench/types.ts, B260). */
+type ClientTagged<M extends ModelsCombined, K extends keyof M> = Extract<
+  M[K]['withRelations'][keyof M[K]['withRelations']],
+  { __custom: true } | { __customSql: true } | TenantTag
+>;
 
 // ---------------------- Class statics (specs/class-statics.md) ------------
 
@@ -1303,11 +1313,87 @@ export type Savepoint = {
 export type TransactionClient<
   M extends ModelsCombined,
   L extends LangConfig = DefaultLangConfig,
-> = BaseClient<M, L, true> & {
+  Mode extends Tenancy = 'root',
+> = TenancyClient<M, L, true, Mode> & {
   $commit: () => Promise<void>;
   $rollback: () => Promise<void>;
   $savepoint: (name?: string) => Promise<Savepoint>;
 };
+
+// ---------------------- Tenant scopes (specs/tenant-scopes.md) ----------
+
+/** Which client a model client belongs to: the root one, which refuses the
+ * tenant-scoped models; a `$scope(…)` one, which filters and stamps them;
+ * or `$unscoped`, which reaches every tenant's rows. A schema without a
+ * `Tenant` column has only the root client, and it is today's. */
+export type Tenancy = 'root' | 'scoped' | 'unscoped';
+
+/** The registered keys whose model carries a `Tenant` column, from the
+ * columns `ClientTagged` already found — a `TenantKey` per model mapped
+ * every column of every model and cost a schema without tenancy 10 % more
+ * at `createClient` (bench/types.ts, B260). */
+type TenantModelKey<M extends ModelsCombined> = {
+  [K in keyof M]: [Extract<ClientTagged<M, K>, TenantTag>] extends [never]
+    ? never
+    : K;
+}[keyof M];
+
+/** The tenant column's property and value type, from the tagged models —
+ * one column name per schema, so they agree (`generate` refuses a
+ * disagreement). */
+type TenantPropOf<M extends ModelsCombined> = {
+  [K in TenantModelKey<M>]: TenantKey<M[K]['withRelations']>;
+}[TenantModelKey<M>];
+
+type TenantValueOf<M extends ModelsCombined> = {
+  [K in TenantModelKey<M>]: NonNullable<
+    Unwrap<
+      M[K]['withRelations'][
+        TenantKey<M[K]['withRelations']> & keyof M[K]['withRelations']
+      ]
+    >
+  >;
+}[TenantModelKey<M>];
+
+/** `db.$scope`'s argument: the tenant column's one value. */
+export type ScopeValue<M extends ModelsCombined> = {
+  [P in TenantPropOf<M> & PropertyKey]: TenantValueOf<M>;
+};
+
+/** The models of one client flavor, with `$execute`: every model, except on
+ * the root client of a schema with tenant-scoped models, which leaves them
+ * out and offers `$scope` / `$unscoped` instead. */
+export type TenancyClient<
+  M extends ModelsCombined,
+  L extends LangConfig = DefaultLangConfig,
+  InTx extends boolean = false,
+  Mode extends Tenancy = 'root',
+> = Mode extends 'root'
+  ? [TenantModelKey<M>] extends [never] ? BaseClient<M, L, InTx>
+  :
+    & Omit<BaseClient<M, L, InTx>, TenantModelKey<M>>
+    & {
+      /** A client whose tenant-scoped models read and write one tenant's
+       * rows: `where <tenant column> = value` on every statement that
+       * reaches one, the column stamped on every create. Client-side, not
+       * enforced by the database (specs/tenant-scopes.md). */
+      $scope(
+        value: ScopeValue<M>,
+      ): InTx extends true ? TenancyClient<M, L, true, 'scoped'>
+        : ScopedClient<M, L>;
+      /** Every model, no tenant filter: cron jobs, admin tools, a login
+       * lookup that has no tenant yet. */
+      $unscoped: InTx extends true ? TenancyClient<M, L, true, 'unscoped'>
+        : Client<M, L, 'unscoped'>;
+    }
+  : BaseClient<M, L, InTx>;
+
+/** What `db.$scope(value)` returns: every model, each tenant-scoped one
+ * filtered and stamped by the value; its transactions are scoped too. */
+export type ScopedClient<
+  M extends ModelsCombined,
+  L extends LangConfig = DefaultLangConfig,
+> = TenancyClient<M, L, false, 'scoped'> & TransactionMembers<M, L, 'scoped'>;
 
 // cosmo's types need `strictNullChecks` (B227). Without it `undefined` is
 // assignable to everything, so the overloads keyed on `stream?: true` /
@@ -1331,12 +1417,13 @@ export type IfStrictNullChecks<T> = undefined extends string ? any : T;
 // manual form as the catch-all. A plain Promise in the ops array does not
 // fall through to the options overload — the weak-type rule refuses an array
 // against the all-optional options object (probed; specs/transactions.md).
-export type Client<
+type TransactionMembers<
   M extends ModelsCombined,
-  L extends LangConfig = DefaultLangConfig,
-> = BaseClient<M, L> & {
+  L extends LangConfig,
+  Mode extends Tenancy,
+> = {
   $transaction<R>(
-    fn: (client: BaseClient<M, L, true>) => Promise<R>,
+    fn: (client: TenancyClient<M, L, true, Mode>) => Promise<R>,
     options?: TransactionOptions & { retry?: RetryKnob },
   ): Promise<R>;
   // The variadic [...P] keeps per-element inference: [qNumber, qString]
@@ -1350,7 +1437,21 @@ export type Client<
     ops: [...P],
     options?: TransactionOptions,
   ): Promise<{ -readonly [K in keyof P]: Awaited<P[K]> }>;
-  $transaction(options?: TransactionOptions): Promise<TransactionClient<M, L>>;
+  $transaction(
+    options?: TransactionOptions,
+  ): Promise<TransactionClient<M, L, Mode>>;
+  /** The same models, dispatching on the primary (specs/read-replicas.md):
+   * read-your-writes after a mutation. Identical to the client itself when
+   * no replicas are configured. */
+  $primary: Mode extends 'scoped' ? ScopedClient<M, L>
+    : TenancyClient<M, L, false, Mode>;
+};
+
+export type Client<
+  M extends ModelsCombined,
+  L extends LangConfig = DefaultLangConfig,
+  Mode extends Tenancy = 'root',
+> = TenancyClient<M, L, false, Mode> & TransactionMembers<M, L, Mode> & {
   /** End what cosmo created (specs/client-lifecycle.md): every live
    * subscription (each emits `destroy`), the engine's replication consumer,
    * and — when `connection` was a URL — the pool. A caller-supplied `Sql` is
@@ -1364,10 +1465,6 @@ export type Client<
    * stream cannot see — a restore from a backup, a migration run out of
    * band. A no-op when `cache.reads` was not configured. */
   $cache: { clear(): void };
-  /** The same models, dispatching on the primary (specs/read-replicas.md):
-   * read-your-writes after a mutation. Identical to the client itself when
-   * no replicas are configured. */
-  $primary: BaseClient<M, L>;
   /** Compare the metadata artifact against the database's catalog once, on
    * demand (specs/metadata.md "Schema verification"): resolves when every
    * table and column the artifact declares is there and has the type and

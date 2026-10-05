@@ -602,6 +602,19 @@ export function extractLiveEquality(
     if (predicates === null) return;
     conjuncts.set(key, [...(conjuncts.get(key) ?? []), ...predicates]);
   };
+  // A tenant scope's equality on every tagged table the statement reads
+  // (specs/tenant-scopes.md "Caches, live queries"): a level-3 key, so a
+  // write in another tenant never routes here.
+  const scope = query.$scope;
+  const tenant = (target: RuntimeModel): EqPredicate[] | null => {
+    const prop = target.meta.tenant;
+    if (prop === undefined || typeof scope !== 'object' || scope === null) {
+      return null;
+    }
+    const column = columnOf(target, prop);
+    const keys = keysOf(column, Object.values(scope as Rec), types);
+    return keys === undefined ? null : [{ column: column.column, keys }];
+  };
 
   const walk = (
     level: RuntimeModel,
@@ -637,6 +650,7 @@ export function extractLiveEquality(
           );
         }
         add(keyOf(target), armConjunct(target, relation.arm, types));
+        add(keyOf(target), tenant(target));
         refer(keyOf(target));
         walk(target, sub, undefined);
         continue;
@@ -660,6 +674,7 @@ export function extractLiveEquality(
         const arms = relation.throughArms;
         add(keyOf(through), armConjunct(through, arms?.near, types));
         add(keyOf(through), armConjunct(through, arms?.far, types));
+        add(keyOf(through), tenant(through));
       } else {
         if (rootPins !== undefined) {
           add(
@@ -674,6 +689,7 @@ export function extractLiveEquality(
         keyOf(target),
         extractEquality(target, sub.where as Rec | undefined, schema),
       );
+      add(keyOf(target), tenant(target));
       walk(target, sub, undefined);
     }
   };
@@ -682,6 +698,7 @@ export function extractLiveEquality(
   const rootPins = pinnedValues(model, query.where as Rec | undefined, types);
   refer(rootKey);
   add(rootKey, predicatesOf(rootPins, types));
+  add(rootKey, tenant(model));
   walk(model, query, rootPins);
 
   const result = new Map<string, EqPredicate[] | null>();

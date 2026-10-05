@@ -21,7 +21,7 @@ import {
   type Scope,
   showPath,
   showValue,
-  softDeletePredicate,
+  visibilityPredicate,
 } from './context.ts';
 import { comparable } from './qualify.ts';
 import { REF_KEYS, type RefKey, refKeyOf } from './ref-shape.ts';
@@ -428,7 +428,7 @@ function hop(
     ? colRef(ctx, target, prop)
     : hop(ctx, target, rest, prop);
   const preds = [joined];
-  const soft = softDeletePredicate(ctx, target, {});
+  const soft = visibilityPredicate(ctx, target, {});
   if (soft !== undefined) preds.push(soft);
   const i18n = i18nLateral(ctx, target);
   const source = i18n === undefined ? from : sql`${from} ${i18n}`;

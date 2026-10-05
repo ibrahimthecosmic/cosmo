@@ -17,6 +17,7 @@ import type { Region } from './footprint.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel, type RuntimeSchema } from './schema.ts';
 import { ident } from './names.ts';
+import { filterCast } from './qualify.ts';
 
 // Re-exported: every closed key set on the query surface imports it from
 // here; it lives in a leaf module so `schema.ts#columnOf` can use it too.
@@ -78,6 +79,19 @@ export interface Ctx {
    * rewrite that is equivalent only in two-valued logic — FALSE where the
    * plain predicate is NULL — holds outside every negation alone (B235). */
   negated?: number;
+  /** Which client compiles (specs/tenant-scopes.md): a tenant scope's
+   * column and value, `'unscoped'`, or — unset — the root client, which
+   * refuses every tenant-scoped model a statement reaches. Read off the
+   * query's reserved `$scope` member (execute.ts#ctxFor), so the scope is
+   * part of the statement cache's shape and its value a parameter. */
+  tenant?: TenantScope | 'unscoped';
+}
+
+/** A tenant scope as the compiler binds it: the tenant property (the
+ * `$scope` member's key) and its value. */
+export interface TenantScope {
+  prop: string;
+  value: unknown;
 }
 
 export interface Scope {
@@ -337,6 +351,7 @@ export function newScope(
       recordAllColumns(ctx.footprint, base.schema, base.table, ctx.neutral);
     }
   }
+  tenantOf(ctx, model);
   const scope: Scope = { model, alias: nextAlias(ctx, 't') };
   if (model.meta.i18n !== undefined) {
     scope.i18n = { alias: `${scope.alias}_i18n`, used: false };
@@ -624,19 +639,64 @@ function shadowPick(ctx: Ctx, scope: Scope, item: Fragment): Fragment {
   } as s where ${join} order by ${rank} limit 1`;
 }
 
-/** Soft-delete visibility (specs/soft-delete.md): the implicit filter, its
- * `withDeleted`/`onlyDeleted` overrides, or nothing on untagged models. */
-export function softDeletePredicate(
+/** The tenant scope a statement reaching `model` binds, or undefined when
+ * it binds none — an untagged model, or `$unscoped`. The root client
+ * reaching a tagged model is refused here, before any SQL
+ * (specs/tenant-scopes.md "Runtime"): `newScope` asks for every model a
+ * compile reads, and the write sites for every table they write. */
+export function tenantOf(
+  ctx: Ctx,
+  model: RuntimeModel,
+): TenantScope | undefined {
+  const prop = model.meta.tenant;
+  if (prop === undefined || ctx.tenant === 'unscoped') return undefined;
+  if (ctx.tenant !== undefined) return ctx.tenant;
+  const column = model.meta.columns[prop].column;
+  const via = ctx.rootModel === undefined || ctx.rootModel === model.key
+    ? 'the root client does not reach it'
+    : `this statement on ${ctx.rootModel} reaches it on the root client`;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message:
+      `cosmo: ${model.key} is tenant-scoped (${column}): ${via} — use db.$scope({ ${prop} }) for one tenant's rows, or db.$unscoped for every tenant's (specs/tenant-scopes.md)`,
+  });
+}
+
+/** `<scope>.<tenant column> = $n` under a tenant scope, or undefined. The
+ * value is a parameter at the reserved `['$scope', prop]` path, so every
+ * tenant shares the statement text; it was checked against the column's
+ * family when the scope was made (model-client.ts#scopeValue). */
+export function tenantPredicate(
+  ctx: Ctx,
+  scope: Scope,
+): Fragment | undefined {
+  const tenant = tenantOf(ctx, scope.model);
+  if (tenant === undefined) return undefined;
+  const prop = scope.model.meta.tenant!;
+  const column = scope.model.meta.columns[prop];
+  return ctx.sql`${colRef(ctx, scope, prop)} = ${
+    param(ctx, ['$scope', tenant.prop], tenant.value)
+  }::${ctx.sql.unsafe(filterCast(ctx, column))}`;
+}
+
+/** Which rows of `scope` a statement sees: soft delete's implicit filter
+ * (specs/soft-delete.md) — lifted by `withDeleted`, inverted by
+ * `onlyDeleted` — and the tenant scope's equality
+ * (specs/tenant-scopes.md), which no flag lifts. Undefined when neither
+ * applies. */
+export function visibilityPredicate(
   ctx: Ctx,
   scope: Scope,
   flags: Record<string, unknown>,
 ): Fragment | undefined {
+  const tenant = tenantPredicate(ctx, scope);
   const deletedAt = scope.model.meta.deletedAt;
-  if (deletedAt === undefined || flags.withDeleted === true) return undefined;
+  if (deletedAt === undefined || flags.withDeleted === true) return tenant;
   const column = colRef(ctx, scope, deletedAt);
-  return flags.onlyDeleted === true
+  const soft = flags.onlyDeleted === true
     ? ctx.sql`${column} is not null`
     : ctx.sql`${column} is null`;
+  return tenant === undefined ? soft : ctx.sql`${soft} and ${tenant}`;
 }
 
 /** `<scope>.<disc> in (…)`: the rows of one arm of a polymorphic relation
@@ -719,11 +779,18 @@ export function relationJoin(
     }`,
     joined: withArm(
       ctx,
-      joinFragments(ctx, near, ' and '),
+      joinFragments(ctx, [...near, ...tenantOn(ctx, through)], ' and '),
       through,
       relation.throughArms?.near,
     ),
   };
+}
+
+/** A join table's tenant predicate, as a list to spread: a through hop's
+ * join rows are one tenant's too (specs/tenant-scopes.md). */
+function tenantOn(ctx: Ctx, through: Scope): Fragment[] {
+  const predicate = tenantPredicate(ctx, through);
+  return predicate === undefined ? [] : [predicate];
 }
 
 /** Widest fragment `joinFragments` builds in one tag call. */

@@ -1,8 +1,13 @@
 # Tenant scopes — `Tenant<T>`, `$scope`, `$unscoped`
 
-Status: **specified 2026-10-03, not built** (backlog B260). The four shaping
-decisions are the user's (2026-10-03, "Decisions"); the rest are defaults this
-spec chose, each with its reason, open to the build session's review.
+Status: **built 2026-10-05** (backlog B260; guide: `docs/tenancy.md`). The four
+shaping decisions are the user's (2026-10-03, "Decisions"); the rest are
+defaults this spec chose, each with its reason. Where the build departed from
+the text below, the text was corrected in place: the share-group claim (tenants
+share the statement-cache entry, not a live share group), the nested create
+under a parent created in the same statement (the in-statement guard refuses it,
+not a check before SQL), and `examples/tasks`' migration (deferred to a re-pin
+item after the next tag, as B261 was).
 
 ## Overview
 
@@ -48,7 +53,9 @@ per read, and one statement text shared by every tenant.
   `disconnect`, `connectOrCreate`, `update`, `delete`), `$raw`'s composed
   `where`.
 - **One statement text per shape.** The scope value is a parameter, so tenants
-  share statement-cache entries, prepared statements and live share groups.
+  share statement-cache entries and prepared statements (a number's cache marker
+  keeps the values 0 and 1 and the negatives apart, so those tenants hold an
+  entry each).
 - **Live queries stay exact.** The scope is an equality on a column: a level-3
   key in the trie, and old-side visible under the `tenantKey` replica identity
   `subscription-setup` already provisions.
@@ -230,7 +237,8 @@ with `ctx.tenant` set.
   the parent key equals the scope — raised the way the cardinality guard is
   (`specs/mutations.md`), as an `invalid-query` naming the scope. A nested
   create under a parent created in the same statement (a new workspace with
-  tasks) is refused before SQL: a new tenant root is created unscoped.
+  tasks) meets the same guard, so it fails unless the new key happens to be the
+  scope's: a new tenant root is created through `$unscoped`.
 - **Connects** (`connect`, `set`, `connectOrCreate`'s lookup) look the target up
   through the predicate: another tenant's row is not found.
 - **Upsert on a unique without the tenant column** (a global `email`): the
@@ -256,11 +264,13 @@ with `ctx.tenant` set.
   any write does.
 - **Live queries**: the predicate is a `colRef` equality, so the footprint pins
   the tenant column (a level-3 key), and the matcher evaluates it exactly.
-  Subscriptions of different tenants differ only by a parameter, so they share a
-  group and its superset refresh (`subscription-membership.md`). Under the
-  `tenantKey` replica identity an update's old image carries the column, so a
-  write in tenant A never marks tenant B's results. Self-write images
-  (`subscription-selfwrite.md`) are full rows and route the same.
+  Subscriptions of different tenants share the compiled statement but not a
+  share group: a share key includes the query's values
+  (`subscription-membership.md`), so each tenant's group refreshes on its own
+  tenant's writes only. Under the `tenantKey` replica identity an update's old
+  image carries the column, so a write in tenant A never marks tenant B's
+  results. Self-write images (`subscription-selfwrite.md`) are full rows and
+  route the same.
 - **Relay** (`relay-matching.md`): the footprint travels as it is; nothing
   relay-side changes.
 

@@ -47,6 +47,7 @@ import type {
   ScalarListTag,
   ScalarPart,
   SingleUniqueKey,
+  TenantKey,
   TimeTag,
   TsVectorKey,
   TsVectorTag,
@@ -822,9 +823,26 @@ export type WhereCondition<
 // required and non-null (a NULL never identifies one row), every other key
 // `never`-blocked because generic inference through the client skips
 // excess-property freshness (same caveat as CreateQuery.skipDuplicates).
-type UniqueBranch<Model, Keys extends keyof Model> =
-  & { [Key in Keys]-?: NonNullable<Unwrap<Model[Key]>> }
-  & { [Key in Exclude<keyof Model, Keys>]?: NotInUniqueWhere };
+//
+// On a tenant-scoped model (specs/tenant-scopes.md) the tenant key is
+// optional in every branch: a scoped client supplies it, so `{ number }`
+// selects through the compound `(workspace_id, number)`. One type for every
+// client — `$unscoped` checks at runtime that a branch unique only with the
+// tenant column names it.
+type UniqueBranch<Model, Keys extends keyof Model> = [TenantKey<Model>] extends
+  [never] ?
+    & { [Key in Keys]-?: NonNullable<Unwrap<Model[Key]>> }
+    & { [Key in Exclude<keyof Model, Keys>]?: NotInUniqueWhere }
+  :
+    & {
+      [Key in Exclude<Keys, TenantKey<Model>>]-?: NonNullable<
+        Unwrap<Model[Key]>
+      >;
+    }
+    & { [Key in TenantKey<Model>]?: NonNullable<Unwrap<Model[Key]>> }
+    & {
+      [Key in Exclude<keyof Model, Keys | TenantKey<Model>>]?: NotInUniqueWhere;
+    };
 
 type NotInUniqueWhere = Refused<
   'not in this unique where: it names one unique selector (the primary key, a unique column or a whole unique group) and nothing else'
@@ -1208,6 +1226,7 @@ export type CreatePayload<
     | FKeyKey<Model>
     | DeletedAtKey<Model>
     | GeneratedKey<Model>
+    | TenantKey<Model>
     | TsVectorKey<Model>
     | UpdatedAtKey<Model>
     | VersionKey<Model>
@@ -1236,6 +1255,9 @@ export type CreatePayload<
     >
   >
   & Partial<UnwrapModel<FKeyPart<Model>>>
+  // The tenant column (specs/tenant-scopes.md): a scoped client stamps it,
+  // `$unscoped` requires it at runtime.
+  & { [Key in TenantKey<Model>]?: Unwrap<Model[Key]> }
   & Unwritable<Model>
   & {
     [Key in keyof _RelPart]?: _RelPart[Key] extends infer X | undefined
@@ -1427,6 +1449,7 @@ export type UpdatePayload<
       | CustomSqlKey<Model>
       | DeletedAtKey<Model>
       | GeneratedKey<Model>
+      | TenantKey<Model>
       | TsVectorKey<Model>
       | UpdatedAtKey<Model>
       | VersionKey<Model>
@@ -1434,6 +1457,12 @@ export type UpdatePayload<
   >,
 > =
   & Unwritable<Model>
+  // Rows never move between tenants through cosmo (specs/tenant-scopes.md).
+  & {
+    [Key in TenantKey<Model>]?: Refused<
+      'not writable: the tenant column — rows never move between tenants through cosmo; $execute does it'
+    >;
+  }
   & {
     // Structured-family update ops (specs/mutation-payloads.md): lists get
     // push/remove/set, Json gets shape-derived jsonb_set patches. These

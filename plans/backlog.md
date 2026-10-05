@@ -20,28 +20,27 @@ The fourteenth round (B263–B278) landed 2026-10-05, after the thirteenth
 (B225–B232) and the tenth (B208–B224); all are archived in
 `plans/history/backlog-landed.md`.
 
-## Filed while building the thirteenth round (2026-10-02)
+## Filed while building B260 (2026-10-05)
 
-### B260 — tenant scopes: a default `where` per model, stamped on create
+### B280 — `examples/tasks` moves to `$scope` at the re-pin after B260's tag
 
-- **Where from:** B258's decision (2026-10-02): tenancy stays by hand for now,
-  and the "scopes" alternative the RLS brainstorm (2026-09-27, kept closed)
-  floated gets a spec of its own.
-- **What a user hits:** a multi-tenant app writes the tenant `where` at every
-  call site; `examples/tasks/src/tenancy.ts` concentrates it in bound helpers,
-  and one forgotten call site reads another tenant's rows.
-- **Candidate:** a client-side scope per model — a `where` ANDed into every read
-  and write, a column stamped on every create (like soft delete's visibility and
-  `UpdatedAt`'s stamp) — with exact live matching and no transaction per read,
-  but not enforced by the database. Open questions for the spec: how a scope is
-  bound (a scoped client, `db.$scope({ workspaceId })`), its interaction with
-  relations into unscoped models, `$raw`, the read cache key, and the self-write
-  images.
-- **Specified (2026-10-03):** `specs/tenant-scopes.md`, with the user's four
-  decisions: a `Tenant<…>` tag `pull` writes from `cosmo.json#tenantKey`; the
-  root client refuses tagged models (`$unscoped` is the escape); direct column
-  only (`generate` warns about a child without it); one value per scope. Next:
-  the four-stage build in the spec's "Build plan", in a fresh session.
+- **Where from:** stage 4 of B260's build plan. The user decided on 2026-10-05
+  to defer it to a re-pin item, as B261 was.
+- **Why not now:** the example installs cosmo `#v0.15.0`, which has no `Tenant`
+  tag, no `tenantKey` and no `$scope`. Its CI would fail on a migrated example
+  until a tag carries B260.
+- **Fix:** do it in the re-pin commit after that tag:
+  - **Config:** in `cosmo.json`, move `subscription.tenantKey` to a top-level
+    `tenantKey: "workspace_id"`.
+  - **Migration:** add `workspace_id` to `comments` and `task_labels`. Backfill
+    it from `tasks`, then make it NOT NULL with a foreign key; B260's `generate`
+    warns about both tables until this lands.
+  - **Regenerate:** run `cosmo pull` and `cosmo generate`.
+  - **Code:** replace `src/tenancy.ts`'s bound helpers with `db.$scope(...)` in
+    `server.ts` and `drive.ts`. `seed.ts` writes through `$unscoped` or a
+    `$scope` per workspace, which is the worked example `specs/tenant-scopes.md`
+    names.
+  - **README:** say what replaced the helpers.
 
 ## Found cutting v0.15.0 (2026-10-05)
 

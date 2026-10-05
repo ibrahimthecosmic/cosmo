@@ -128,6 +128,8 @@ test('config: wrongly-typed keys error by name', async () => {
     [{ subscription: 'org_id' }, '"subscription"'],
     [{ subscription: null }, '"subscription"'],
     [{ subscription: { tenantKey: 5 } }, '"subscription.tenantKey"'],
+    [{ tenantKey: 5 }, '"tenantKey"'],
+    [{ tenantKey: '' }, '"tenantKey"'],
     [{ pull: ['x'] }, '"pull"'],
     [{ pull: { exclude: 'x' } }, '"pull.exclude"'],
     [{ pull: { exclude: [''] } }, '"pull.exclude"'],
@@ -155,6 +157,31 @@ test('config: wrongly-typed keys error by name', async () => {
     assert(result.code === 2, `exit code for ${JSON.stringify(config)}`);
     assertContains(result.err, `invalid value for ${needle}`);
   }
+  rmSync(dir, { recursive: true });
+});
+
+test('config: tenantKey implies subscription.tenantKey, and a second column is refused (B260)', async () => {
+  const dir = makeProjectDir();
+  const path = writeConfig(dir, {
+    tenantKey: 'workspace_id',
+    subscription: { tenantKey: 'org_id' },
+  });
+  const result = await runCli(['pull'], { cwd: dir });
+  assert(result.code === 2, 'exit code');
+  assertContains(
+    result.err,
+    `cosmo: ${path}: tenantKey "workspace_id" and subscription.tenantKey "org_id" name different columns — tenantKey implies subscription.tenantKey; keep one`,
+  );
+  // The same column twice is the same scope.
+  writeConfig(dir, {
+    tenantKey: 'workspace_id',
+    subscription: { tenantKey: 'workspace_id' },
+  });
+  const same = await runCli(['pull'], { cwd: dir });
+  assert(
+    !same.err.includes('name different columns'),
+    `same column: ${same.err}`,
+  );
   rmSync(dir, { recursive: true });
 });
 

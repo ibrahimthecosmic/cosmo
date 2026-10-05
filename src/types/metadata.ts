@@ -127,6 +127,10 @@ export type ModelMeta = {
   partitionKey?: readonly string[];
   /** The soft-delete property key, when `DeletedAt` is tagged. */
   deletedAt?: string;
+  /** The tenant column's property key, when `Tenant` is tagged
+   * (specs/tenant-scopes.md): the root client refuses the model, and a
+   * `$scope` client filters and stamps it. */
+  tenant?: string;
   /** The cosmo-maintained timestamp key, when `UpdatedAt` is tagged
    * (specs/timestamps-versions.md). */
   updatedAt?: string;
@@ -179,7 +183,7 @@ export type CosmoMetadata<M = unknown> = {
    * runtime reads a range of formats and refuses the rest by name — an older
    * one when a fix needs the artifact regenerated, a newer one rather than
    * dropping members it does not know. */
-  version: 2;
+  version: 2 | 3;
   /** The cosmo version whose `generate` wrote the artifact, for the skew
    * message. `generate --check` does not compare it: a newer cosmo that
    * writes the same format finds the artifact current. */
@@ -192,6 +196,10 @@ export type CosmoMetadata<M = unknown> = {
    * project never configured one, and the client's own default ('cosmo')
    * stands. */
   publication?: string;
+  /** The tenant column (`cosmo.json#tenantKey`, specs/tenant-scopes.md):
+   * its database name and the property every tagged model gives it. Absent
+   * when no model is tagged. Format 3. */
+  tenantKey?: { column: string; prop: string };
   /** Keyed by model key — the `Models` registration key. */
   models: Readonly<Record<string, ModelMeta>>;
   /** Native enums + domains, keyed by the name `decode: 'enum:<name>'` uses. */

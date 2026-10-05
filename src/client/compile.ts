@@ -28,10 +28,11 @@ import {
   scopeFrom,
   showPath,
   showValue,
-  softDeletePredicate,
+  tenantPredicate,
   undefinedFilter,
   unorderable,
   userFragment,
+  visibilityPredicate,
 } from './context.ts';
 import {
   columnOf,
@@ -910,7 +911,7 @@ function relationLateral(
   );
   target.outer = scope;
   const preds: Fragment[] = [joined];
-  const softDelete = softDeletePredicate(ctx, target, rows);
+  const softDelete = visibilityPredicate(ctx, target, rows);
   if (softDelete !== undefined) preds.push(softDelete);
   const where = compileWhere(ctx, target, rows.where as Rec | undefined, [
     ...at,
@@ -1445,7 +1446,7 @@ function buildToOneLateral(
     ? projection.items
     : [extraPair, ...projection.items];
   const preds: Fragment[] = [joined];
-  const softDelete = softDeletePredicate(ctx, target, query);
+  const softDelete = visibilityPredicate(ctx, target, query);
   if (softDelete !== undefined) preds.push(softDelete);
   const i18n = i18nLateral(ctx, target);
   const source = joinFragments(
@@ -1787,7 +1788,7 @@ export function buildOrder(
         );
         // A soft-deleted target is absent, as it is to a filter
         // (`{ Author: null }`) and to an include: it orders as NULL (B113).
-        const softDelete = softDeletePredicate(ctx, target, {});
+        const softDelete = visibilityPredicate(ctx, target, {});
         const where = softDelete === undefined
           ? joined
           : sql`${joined} and ${softDelete}`;
@@ -2074,7 +2075,7 @@ function levelParts(
   const order = buildOrder(ctx, scope, query.orderBy, [...at, 'orderBy']);
   ctx.neutral = neutral;
   const preds = [...basePreds];
-  const softDelete = softDeletePredicate(ctx, scope, query);
+  const softDelete = visibilityPredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
   const where = compileWhere(ctx, scope, query.where, [...at, 'where']);
   if (where !== undefined) preds.push(where);
@@ -2368,6 +2369,10 @@ function cursorAnchorExpr(
       refused: 'a cursor names its anchor row by value',
     })
   );
+  // Another tenant's row is no anchor: missing, so the page is empty
+  // (specs/tenant-scopes.md "Edge cases").
+  const tenant = tenantPredicate(ctx, anchor);
+  if (tenant !== undefined) preds.push(tenant);
   const i18n = i18nLateral(ctx, anchor);
   const source = i18n === undefined
     ? scopeFrom(ctx, anchor)
@@ -2504,7 +2509,7 @@ function cursorOffset(
       refused: 'a cursor names its anchor row by value',
     })
   );
-  const softDelete = softDeletePredicate(ctx, anchor, query);
+  const softDelete = visibilityPredicate(ctx, anchor, query);
   if (softDelete !== undefined) preds.push(softDelete);
   const where = compileWhere(
     ctx,
@@ -2839,7 +2844,7 @@ export function compileCount(
   const { sql } = ctx;
   const scope = newScope(ctx, model);
   const preds: Fragment[] = [];
-  const softDelete = softDeletePredicate(ctx, scope, query);
+  const softDelete = visibilityPredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
   const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
     'where',
@@ -3309,7 +3314,7 @@ export function compileLiveCursor(
   // state (specs/pagination.md edge cases).
   const probeScope = newScope(ctx, model);
   const probePreds: Fragment[] = [];
-  const probeSoftDelete = softDeletePredicate(ctx, probeScope, query);
+  const probeSoftDelete = visibilityPredicate(ctx, probeScope, query);
   if (probeSoftDelete !== undefined) probePreds.push(probeSoftDelete);
   const probeWhere = compileWhere(
     ctx,

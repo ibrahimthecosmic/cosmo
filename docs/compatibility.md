@@ -188,6 +188,8 @@ ScalarListOperators
 ScalarsConfig
 ScalarsOption
 SchemaDifference
+ScopeValue
+ScopedClient
 SeedClientOptions
 SeedModule
 Select
@@ -200,6 +202,10 @@ Subscription
 SubscriptionData
 SubscriptionEvents
 SubscriptionQuery
+Tenancy
+TenancyClient
+Tenant
+TenantKey
 Time
 TimeOperators
 TransactionClient
@@ -381,6 +387,7 @@ Strict
 StripModelTags
 SubscribeKnob
 Tag
+TenantTag
 TimeTag
 TopScope
 TranslatableKey
@@ -454,7 +461,7 @@ kind of value) stays refused.
 
 The commands, their flags and positionals, `cosmo --version`, the `cosmo.json`
 keys (`url`, `models.base`, `models.entry`, `metadata`, `classes`, `seed`,
-`publication`, `subscription.tenantKey`, `import`, `pull.exclude`,
+`publication`, `tenantKey`, `subscription.tenantKey`, `import`, `pull.exclude`,
 `migrations.dir`, `migrations.table`, `migrations.lockTimeout`, the `relay`
 block), and the exit codes, which scripts branch on
 ([specs/cli.md "Exit codes"](../specs/cli.md)):

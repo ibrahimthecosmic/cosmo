@@ -434,7 +434,9 @@ const GATES: {
       // instead of unwrapping every scalar. B271 — 93.3K (2026-10-05):
       // `custom` is required when a model has a Custom column, which asks
       // every model's value union for the tags (184K when it asked
-      // `keyof CustomConfig<M>`).
+      // `keyof CustomConfig<M>`). B260 — 96.9K (2026-10-05): the same
+      // union asked for the Tenant tag too, in one shared `Extract`
+      // (100.4K as a second pass; 110.8K as a `TenantKey` per model).
       'createClient': 100_000,
       // B73 — 346K before the closure learned to skip an empty start;
       // B74 — 34K before the table index replaced the structural scan.
@@ -516,7 +518,8 @@ const GATES: {
     // 44.7K once it asked the tag directly (B199, 2026-10-01); 53.3K with
     // B271's custom test (2026-10-05), which `Extract`s over each model's
     // value union and so meets every label once — a per-column mapped type
-    // avoids the labels but costs more on every schema.
+    // avoids the labels but costs more on every schema; 55.2K with B260's
+    // Tenant tag in the same `Extract` (2026-10-05).
     schema: { tables: 100, translated: 0, enums: 100 },
     ceilings: { 'createClient': 58_000 },
   },
