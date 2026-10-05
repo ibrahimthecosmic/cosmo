@@ -43,12 +43,9 @@ and released in v0.15.0. Tenant scopes (B260) are built since, on `main`.
 
 Nothing in flight. Unreleased on `main`, toward v0.16.0 (not cut): B260, tenant
 scopes (`specs/tenant-scopes.md`, `docs/tenancy.md`), which bumps the artifact
-to format 3. Open items:
-
-- B280, `examples/tasks` on `$scope`, due in the re-pin commit after the tag
-  that carries B260;
-- B281, a replica test that failed once on Node in CI; its next failure will say
-  why.
+to format 3. The one open item is B280, `examples/tasks` on `$scope`, due in the
+re-pin commit after the tag that carries B260 (the user is holding v0.16.0 for
+now).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major).
