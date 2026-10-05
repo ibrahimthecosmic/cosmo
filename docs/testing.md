@@ -308,5 +308,12 @@ extracted as if it were correct):
 
 ```sh
 cosmo generate --check
-node --test tests/
+node --test --test-force-exit tests/
 ```
+
+`--test-force-exit` ends each file's process once its tests are done. A test
+that fails before its `$disconnect()` leaves the pool open, and without the flag
+`node --test` waits on it until the CI job times out. Its own report, including
+the failure, is printed only when the run ends, so the job shows no error at
+all. A `try { … } finally { await db.$disconnect() }` per test does the same,
+file by file.
