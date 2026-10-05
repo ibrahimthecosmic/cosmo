@@ -122,7 +122,11 @@ type CosmoMetadata = {
   generatedBy: string; // the cosmo version whose generate wrote it
   sourceHash: string; // hash over the model source files generate read
   publication?: string; // cosmo.json#publication, for createClient
-  tenantKey?: { column: string; prop: string }; // cosmo.json#tenantKey, when a model is tagged Tenant
+  tenantKey?: {
+    column: string;
+    prop: string;
+    root?: { model: string; prop: string };
+  }; // cosmo.json#tenantKey, when a model is tagged Tenant
   models: Record<string, ModelMeta>; // keyed by model (interface) name
   enums: Record<string, EnumMeta>; // native enums + domains
 };
@@ -149,7 +153,10 @@ type CosmoMetadata = {
 - `tenantKey` (format 3, B260) names the tenant column and the property `$scope`
   takes, present when some model carries a `Tenant` column (`tenant-scopes.md`).
   Its presence is what gives the root client `$scope` and `$unscoped` and takes
-  the tagged models off it.
+  the tagged models off it. `root` (B284) names the tenant root, the untagged
+  model the tenant columns reference by foreign key and its referenced property;
+  a scoped client addresses that model's writes by the scope. It is optional
+  within format 3, an addition before any release carried format 3.
 
 ### Format version
 

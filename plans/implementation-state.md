@@ -27,9 +27,10 @@ contract, extension workloads, the 3am incident; B233–B242), the thirteenth (a
 patterns under races, porting from Drizzle, bulk data, Postgres beyond plain
 tables; B244–B259) and the fourteenth (randomized differential, porting from
 Kysely, many databases in one process, the docs executed; B263–B278) are built
-and released in v0.15.0. Tenant scopes (B260) are built since, on `main`.
-`docs/compatibility.md` is the draft of what 1.0 promises, held by
-`tests/unit/surface_test.ts`.
+and released in v0.15.0. Tenant scopes (B260) and the fifteenth round (tenant
+scopes attacked, job queues, the hot path under a profiler; B282–B289) are built
+since, on `main`. `docs/compatibility.md` is the draft of what 1.0 promises,
+held by `tests/unit/surface_test.ts`.
 
 - **Latest release:** v0.15.0 (2026-10-05; B206–B278, rounds ten to fourteen,
   with B243 and B262). `CHANGELOG.md` is the record; it needs driver fork
@@ -43,9 +44,11 @@ and released in v0.15.0. Tenant scopes (B260) are built since, on `main`.
 
 Nothing in flight. Unreleased on `main`, toward v0.16.0 (not cut): B260, tenant
 scopes (`specs/tenant-scopes.md`, `docs/tenancy.md`), which bumps the artifact
-to format 3. The one open item is B280, `examples/tasks` on `$scope`, due in the
-re-pin commit after the tag that carries B260 (the user is holding v0.16.0 for
-now).
+to format 3, and the fifteenth round, B282–B289 (`CHANGELOG.md` "Unreleased").
+The one open item is B280, `examples/tasks` on `$scope`, due in the re-pin
+commit after the tag that carries B260 (the user is holding v0.16.0 for now).
+When the backlog is otherwise empty, the next step is another assessment round
+(`plans/history/backlog-landed.md` headings list the lenses already run).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major).

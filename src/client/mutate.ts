@@ -26,6 +26,7 @@ import {
   PARAM_CEILING,
   params,
   type Path,
+  rootPredicate,
   type Scope,
   scopeFrom,
   shadowRead,
@@ -40,18 +41,29 @@ import {
   withArm,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
-import { arrayLiteral, compileFieldCondition, compileWhere } from './where.ts';
+import {
+  arrayLiteral,
+  columnValue,
+  compileFieldCondition,
+  compileWhere,
+} from './where.ts';
 import {
   buildLevelCore,
   buildOrder,
   lockWait,
   orderSuffix,
 } from './compile.ts';
-import { batchColumn, updateValue, writeValue } from './payload.ts';
+import {
+  batchColumn,
+  isNowOp,
+  nowExpr,
+  updateValue,
+  writeValue,
+} from './payload.ts';
 import { filterCast, paramCast } from './qualify.ts';
 import { checkRelationOp, joinArms, type Verb } from './relation-ops.ts';
-import { isNaiveTimestamp, type RowPlan } from './decode.ts';
-import { typesOf } from './footprint.ts';
+import type { RowPlan } from './decode.ts';
+import { scopeReaches } from './tenancy.ts';
 import { ident } from './names.ts';
 
 type Rec = Record<string, unknown>;
@@ -404,11 +416,7 @@ function requireLang(ctx: Ctx, model: RuntimeModel): never {
  * four or five hours in the past (B212) — so it gets `now()` at UTC, and a
  * `date` the UTC day. */
 function nowFor(ctx: Ctx, model: RuntimeModel, prop: string): Fragment {
-  const { sql } = ctx;
-  const type = typesOf(ctx.schema)(columnOf(model, prop));
-  if (isNaiveTimestamp(type)) return sql`(now() at time zone 'UTC')`;
-  if (type === 'date') return sql`(now() at time zone 'UTC')::date`;
-  return sql`now()`;
+  return nowExpr(ctx, columnOf(model, prop));
 }
 
 /** Insert values for the cosmo-maintained columns
@@ -479,9 +487,97 @@ function tenantGuard(
   scope: Fragment,
   label: string,
 ): Fragment {
+  return raiseUnless(ctx, ctx.sql`${value} = ${scope}`, `tenant:${label}`);
+}
+
+/** True when `holds`; otherwise the statement raises the `cosmo:<marker>`
+ * (execute.ts#markerError) and writes nothing. */
+function raiseUnless(ctx: Ctx, holds: Fragment, marker: string): Fragment {
   const { sql } = ctx;
-  const marker = sql.unsafe(`'cosmo:tenant:${label.replaceAll("'", "''")}'`);
-  return sql`(case when ${value} = ${scope} then true else ((select ${marker}::text)::int)::boolean end)`;
+  const text = sql.unsafe(`'cosmo:${marker.replaceAll("'", "''")}'`);
+  return sql`(case when ${holds} then true else ((select ${text}::text)::int)::boolean end)`;
+}
+
+/** The references a scoped write takes as plain columns (B283): a foreign
+ * key written as a scalar into a column whose `belongsTo` targets a tagged
+ * model must not name another tenant's row — `connect` looks its target up
+ * through the scope, and the column is the same reference spelled without
+ * the lookup. One guard per such relation the write touches, true unless
+ * the row the columns name is another tenant's; a missing row is left to
+ * the foreign key, as on any client.
+ *
+ * `written` is the props the payload sets as scalars; `valueOf` a prop's
+ * value as the written row will hold it (the payload's, a stamp, or the
+ * row's own for an update), undefined when the compile cannot say — a
+ * create's column left to its default, whose relation is then not
+ * guarded. */
+function referenceGuards(
+  ctx: Ctx,
+  model: RuntimeModel,
+  written: readonly string[],
+  valueOf: (prop: string) => Fragment | undefined,
+): Fragment[] {
+  if (typeof ctx.tenant !== 'object' || written.length === 0) return [];
+  const { sql } = ctx;
+  const guards: Fragment[] = [];
+  for (const relation of Object.values(model.meta.relations)) {
+    if (relation.kind !== 'belongsTo') continue;
+    const disc = relation.discriminator;
+    const locals = relation.pairs.map(([local]) => local);
+    const touched = locals.some((local) =>
+      local !== model.meta.tenant && written.includes(local)
+    ) || (disc !== undefined && written.includes(disc.column));
+    if (!touched) {
+      continue;
+    }
+    const targets: [string | undefined, string][] = disc === undefined
+      ? [[undefined, relation.target]]
+      : Object.entries(disc.map);
+    for (const [discValue, targetKey] of targets) {
+      const target = modelOf(ctx, targetKey);
+      const tenant = tenantOf(ctx, target);
+      if (tenant === undefined) {
+        continue;
+      }
+      const values = relation.pairs.map(([local]) =>
+        valueOf(local)
+      );
+      const discAt = disc === undefined ? undefined : valueOf(disc.column);
+      if (values.includes(undefined) || (disc !== undefined && !discAt)) {
+        continue;
+      }
+      const alias = nextAlias(ctx, 'r');
+      const conds = relation.pairs.map(([, targetProp], index) =>
+        sql`${ident(sql, alias)}.${
+          ident(sql, columnOf(target, targetProp).column)
+        } = ${values[index]!}`
+      );
+      if (discAt !== undefined) {
+        conds.push(
+          sql`${discAt} = ${constant(discValue)}`,
+        );
+      }
+      conds.push(
+        sql`${ident(sql, alias)}.${
+          ident(sql, columnOf(target, target.meta.tenant!).column)
+        } <> ${scopeOperand(ctx, target, tenant)}`,
+      );
+      guards.push(
+        raiseUnless(
+          ctx,
+          sql`not exists (select 1 from ${
+            tableRef(ctx, target.meta.schema, target.meta.table)
+          } as ${ident(sql, alias)} where ${
+            joinFragments(ctx, conds, ' and ')
+          })`,
+          `tenant-ref:${model.key}.${
+            locals.filter((local) => local !== model.meta.tenant).join(', ')
+          }:${target.key}`,
+        ),
+      );
+    }
+  }
+  return guards;
 }
 
 /** A create on `$unscoped` that does not name its tenant: nothing stamps
@@ -892,6 +988,17 @@ function createChain(
   });
 
   stampTenant(ctx, model, columns, values, guards, at);
+  guards.push(
+    ...referenceGuards(
+      ctx,
+      model,
+      partition.scalars.map(([prop]) => prop),
+      (prop) => {
+        const index = columns.indexOf(columnOf(model, prop).column);
+        return index === -1 ? undefined : values[index];
+      },
+    ),
+  );
   for (const [column, value] of ownedInserts(ctx, model)) {
     columns.push(column);
     values.push(value);
@@ -1089,7 +1196,10 @@ function armHint(relation: RuntimeRelation): string | undefined {
 /** The refusal a connect's must-match check adds under a tenant scope
  * (specs/tenant-scopes.md): another tenant's row is not found. */
 function tenantHint(ctx: Ctx, target: RuntimeModel): string | undefined {
-  return tenantOf(ctx, target) === undefined ? undefined : "another tenant's";
+  return tenantOf(ctx, target) !== undefined ||
+      (typeof ctx.tenant === 'object' && scopeReaches(ctx.schema, target))
+    ? "another tenant's"
+    : undefined;
 }
 
 /** A direct child's stamp: its one arm, when the relation has one. */
@@ -1713,6 +1823,9 @@ function mutateRows(
       const soft = visibilityPredicate(ctx, scope, options.flags);
       if (soft !== undefined) preds.push(soft);
     }
+    // The tenant root's writes are the scope's own row (B284).
+    const root = rootPredicate(ctx, scope);
+    if (root !== undefined) preds.push(root);
     const where = compileWhere(
       ctx,
       scope,
@@ -1824,6 +1937,34 @@ function mutateRows(
     }) in (select ${
       joinFragments(ctx, key.map((column) => sql`${ident(sql, column)}`), ', ')
     } from ${ident(sql, sel)})`;
+  // The scalar assignments, built once: the SET carries them, and a scoped
+  // write's reference guards (B283) read them as the row will hold them —
+  // an unwritten column as the row holds it now.
+  const assigned = new Map<string, Fragment>();
+  for (const [prop, value] of partition.scalars) {
+    const column = columnOf(model, prop);
+    assigned.set(
+      prop,
+      updateValue(
+        ctx,
+        column,
+        sql`${ident(sql, alias)}.${ident(sql, column.column)}`,
+        value,
+        [...dataAt, prop],
+        { scope: row, model: model.key },
+      ),
+    );
+  }
+  guards.push(
+    ...referenceGuards(
+      ctx,
+      model,
+      [...assigned.keys()],
+      (prop) =>
+        assigned.get(prop) ??
+          sql`${ident(sql, alias)}.${ident(sql, columnOf(model, prop).column)}`,
+    ),
+  );
   // A connect the write depends on gates the write itself, not the
   // addressing: an upsert whose update-branch connect missed still took the
   // update branch, and reports the miss (B122).
@@ -1869,19 +2010,9 @@ function mutateRows(
           : sql`${column} = null`,
       );
     }
-    for (const [prop, value] of partition.scalars) {
-      const column = columnOf(model, prop);
+    for (const [prop, value] of assigned) {
       sets.push(
-        sql`${ident(sql, column.column)} = ${
-          updateValue(
-            ctx,
-            column,
-            sql`${ident(sql, alias)}.${ident(sql, column.column)}`,
-            value,
-            [...dataAt, prop],
-            { scope: row, model: model.key },
-          )
-        }`,
+        sql`${ident(sql, columnOf(model, prop).column)} = ${value}`,
       );
     }
     for (const [column, value] of fkSets) {
@@ -1998,6 +2129,7 @@ function mutateRows(
       chain,
       `${model.key}.${prop}`,
       out,
+      target,
       (parent) =>
         ctx.sql`exists (select 1 from ${ident(sql, nested.sel)} as __s where ${
           pairsEqual(ctx, target, '__s', model, parent, pairs)
@@ -2052,9 +2184,13 @@ function mustReach(
   chain: Chain,
   label: string,
   parentCte: string,
+  target: RuntimeModel,
   reach: (parent: string) => Fragment,
 ): void {
   const { sql } = ctx;
+  // Under a scope the miss may be another tenant's row, and says so as
+  // every other scoped miss does (B289).
+  const hint = tenantHint(ctx, target);
   pushCheck(
     chain,
     {
@@ -2064,6 +2200,7 @@ function mustReach(
       label,
       alias: `__chk${chain.checks.length}`,
       flag: true,
+      ...(hint === undefined ? {} : { hint }),
     },
     sql`exists (select 1 from ${ident(sql, parentCte)} as __p where not ${
       reach('__p')
@@ -2281,6 +2418,7 @@ function applyUpdateRelationOp(
           chain,
           label,
           parentCte,
+          target,
           (parent) =>
             sql`exists (select 1 from ${ident(sql, nested.sel)} as __s where ${
               pairsEqual(ctx, target, '__s', model, parent, link.pairs)
@@ -2542,7 +2680,7 @@ function applyUpdateRelationOp(
     if (!isScoped) {
       // A hasOneThrough `update` must reach its row (B128): one of the
       // matched targets is joined to the parent row.
-      mustReach(ctx, chain, label, parentCte, (parent) => {
+      mustReach(ctx, chain, label, parentCte, target, (parent) => {
         const joinScope = newScope(ctx, through, false);
         const joined = withJoinArms(
           pairsEqual(
@@ -3212,6 +3350,9 @@ function perRow(model: RuntimeModel, element: Rec): boolean {
     if (column.decode === 'geometry' || column.decode === 'geography') {
       return true;
     }
+    // The database clock is an expression, not a text the batch's array can
+    // carry (B286).
+    if (isNowOp(column, value)) return true;
     columns++;
   }
   return columns === 0;
@@ -3307,7 +3448,7 @@ function batchInsert(
   });
   // The tenant column (specs/tenant-scopes.md): stamped, or each row's
   // value guarded against the scope's.
-  let guard = sql``;
+  const guards: Fragment[] = [];
   const prop = model.meta.tenant;
   if (prop !== undefined) {
     const tenant = tenantOf(ctx, model);
@@ -3320,12 +3461,24 @@ function batchInsert(
         columns.push(sql`${ident(sql, columnOf(model, prop).column)}`);
         values.push(scope);
       } else {
-        guard = sql` where ${
-          tenantGuard(ctx, values[position], scope, `${model.key}.${prop}`)
-        }`;
+        guards.push(
+          tenantGuard(ctx, values[position], scope, `${model.key}.${prop}`),
+        );
       }
     }
   }
+  guards.push(
+    ...referenceGuards(ctx, model, props, (written) => {
+      const position = props.indexOf(written);
+      if (position !== -1) return values[position];
+      return written === prop && tenantOf(ctx, model) !== undefined
+        ? values[props.length]
+        : undefined;
+    }),
+  );
+  const guard = guards.length === 0
+    ? sql``
+    : sql` where ${joinFragments(ctx, guards, ' and ')}`;
   for (const [column, value] of ownedInserts(ctx, model)) {
     columns.push(sql`${ident(sql, column)}`);
     values.push(value);
@@ -3451,6 +3604,9 @@ function upsertClause(
       } = ${scopeOperand(ctx, model, tenant)}`,
     );
   }
+  // A conflict on the tenant root updates the scope's own row only (B284).
+  const root = rootPredicate(ctx, { model, alias: UPSERT_ALIAS });
+  if (root !== undefined) conditions.push(root);
   const visible = allOf(ctx, conditions);
   return sql` on conflict (${columns})${
     live ? sql` where ${deletedAt} is null` : sql``
@@ -3681,23 +3837,36 @@ export function compileCreateRows(
     [],
     sql`(${numbered}) as ${ident(sql, scope.alias)}`,
   );
-  const { items, images } = imageColumns(ctx, chain, true);
-  const statement = assemble(
-    ctx,
-    chain,
-    sql`select q.*${
-      items.length === 0 ? sql`` : sql`, ${joinFragments(ctx, items, ', ')}`
-    } from (${core.query}) as q`,
-  );
   return {
-    statement,
+    ...closeRows(ctx, chain, core),
+    order: groups.flatMap((set) => set.indices),
+  };
+}
+
+/** Close a row-returning bulk write (`createMany`'s and the streams'
+ * slices): the read-back's rows, each carrying the chain's self-write image
+ * columns. */
+function closeRows(
+  ctx: Ctx,
+  chain: Chain,
+  core: { query: Fragment; plan: RowPlan },
+): CompiledMutation {
+  const { sql } = ctx;
+  const { items, images } = imageColumns(ctx, chain, true);
+  return {
+    statement: assemble(
+      ctx,
+      chain,
+      sql`select q.*${
+        items.length === 0 ? sql`` : sql`, ${joinFragments(ctx, items, ', ')}`
+      } from (${core.query}) as q`,
+    ),
     plan: core.plan,
     checks: chain.checks,
     images,
     cap: ctx.selfWrite?.cap ?? 0,
     tables: [...chain.writes.keys()],
     races: chain.races,
-    order: groups.flatMap((set) => set.indices),
   };
 }
 
@@ -3762,6 +3931,110 @@ export function compileRestoreMany(
     chain,
     ctx.sql`(select count(*) from ${ident(ctx.sql, mutation.out)})`,
   );
+}
+
+// ---------------------- a stream's slice (B285) ----------------------
+
+/** The slice form of an update / delete / restore stream (B285,
+ * specs/mutations.md "Execution contract"): the rows of `query.keys` — the
+ * stream's pick, by primary key — written by one statement and read back
+ * through the stream's projection, the key props always among them so the
+ * caller can pair each row with its key (`injected` names the ones the
+ * projection left out). `batched` is false when the write carries a check
+ * a row-by-row statement reports per row (a nested connect, a to-one
+ * update): the caller then runs the slice row by row. Never cached — the
+ * key list is the shape. */
+export function compileStreamRows(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+  kind: 'update' | 'delete' | 'restore',
+): CompiledMutation & { batched: boolean; injected: string[] } {
+  const { sql } = ctx;
+  const keys = query.keys as Rec[];
+  const key = model.meta.primaryKey;
+  const chain = newChain();
+  const hard = model.meta.deletedAt === undefined || query.force === true;
+  const mutation = mutateRows(ctx, chain, model, {
+    extra: (scope) => {
+      const columns = key.map((prop) => colRef(ctx, scope, prop));
+      const rows = keys.map((row, index) =>
+        sql`(${
+          joinFragments(
+            ctx,
+            key.map((prop) =>
+              columnValue(ctx, model, prop, row[prop], ['keys', index, prop])
+            ),
+            ', ',
+          )
+        })`
+      );
+      return [
+        sql`(${joinFragments(ctx, columns, ', ')}) in (${
+          joinFragments(ctx, rows, ', ')
+        })`,
+      ];
+    },
+    // The rows were picked under the stream's visibility already: address
+    // them regardless of it, as the row-by-row statement does.
+    flags: kind === 'restore' ? {} : { withDeleted: true },
+    action: kind === 'update'
+      ? { kind: 'update', data: query.data as Rec, at: ['data'] }
+      : kind === 'delete'
+      ? { kind: hard ? 'hardDelete' : 'softDelete' }
+      : { kind: 'restore' },
+    label: `${model.key}.${kind}Many`,
+  });
+  addOverlaps(ctx, chain);
+  buildOverrides(ctx, chain);
+  const scope = newScope(ctx, model);
+  const level: Rec = {
+    select: query.select,
+    omit: query.omit,
+    include: query.include,
+    withDeleted: true,
+  };
+  const injected = withKey(model, level);
+  const core = buildLevelCore(
+    ctx,
+    scope,
+    level,
+    'native',
+    [],
+    sql`(select ${physicalColumns(ctx, model)} from ${
+      ident(sql, mutation.out)
+    }) as ${ident(sql, scope.alias)}`,
+  );
+  return {
+    ...closeRows(ctx, chain, core),
+    batched: chain.checks.length === 0,
+    injected,
+  };
+}
+
+/** The primary key's props into a read-back's projection, when its `select`
+ * or `omit` leaves them out; returns the ones it put there. */
+function withKey(model: RuntimeModel, level: Rec): string[] {
+  const injected: string[] = [];
+  const select = level.select as Rec | undefined;
+  const omit = level.omit as Rec | undefined;
+  for (const prop of model.meta.primaryKey) {
+    if (select !== undefined ? select[prop] !== true : omit?.[prop] === true) {
+      injected.push(prop);
+    }
+  }
+  if (injected.length === 0) return injected;
+  if (select !== undefined) {
+    level.select = {
+      ...select,
+      ...Object.fromEntries(injected.map((prop) => [prop, true])),
+    };
+  } else {
+    const kept = { ...omit };
+    for (const prop of injected) delete kept[prop];
+    level.omit = kept;
+  }
+  return injected;
 }
 
 // ---------------------- translation management (specs/i18n.md) ------------

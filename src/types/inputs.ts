@@ -1216,6 +1216,19 @@ type Unwritable<Model> = {
     : Refused<'not writable: Postgres computes this column'>;
 };
 
+/** The database clock as a date/timestamp column's payload value (B286,
+ * specs/mutation-payloads.md "The database clock"): `now()` on the server,
+ * optionally offset by `plusMs` milliseconds — one clock for a claim's stamp
+ * and the reclaim that compares against it, whatever each worker host's
+ * clock says. */
+export type DbNow = { now: true | { plusMs: number } };
+
+/** A create payload's columns with `DbNow` beside every date-family
+ * value. */
+type WithNow<T> = {
+  [K in keyof T]: [NonNullable<T[K]>] extends [Date] ? T[K] | DbNow : T[K];
+};
+
 export type CreatePayload<
   Model,
   _RelPart = RelationPart<Model>,
@@ -1240,17 +1253,21 @@ export type CreatePayload<
   // Nullable columns are optional too (audit 2026-07 §4 point 5): omitting one
   // means implicit NULL, matching Prisma's optional-nullable convention —
   // split out of the required half the same way Auto/FKey already are below.
-  & UnwrapModel<Omit<_ScalarPart, NullableKey<Model>>>
+  & WithNow<UnwrapModel<Omit<_ScalarPart, NullableKey<Model>>>>
   & Partial<
-    UnwrapModel<Pick<_ScalarPart, NullableKey<Model> & keyof _ScalarPart>>
+    WithNow<
+      UnwrapModel<Pick<_ScalarPart, NullableKey<Model> & keyof _ScalarPart>>
+    >
   >
   // UpdatedAt / Version build Auto in, so they would resurface through the
   // Auto half — cosmo owns them (specs/timestamps-versions.md).
   & Partial<
-    UnwrapModel<
-      Omit<
-        AutoPart<Model>,
-        UpdatedAtKey<Model> | VersionKey<Model> | GeneratedKey<Model>
+    WithNow<
+      UnwrapModel<
+        Omit<
+          AutoPart<Model>,
+          UpdatedAtKey<Model> | VersionKey<Model> | GeneratedKey<Model>
+        >
       >
     >
   >
@@ -1508,6 +1525,7 @@ export type UpdatePayload<
                 multiply?: X | ColumnDataRef<Model, Key>;
                 divide?: X | ColumnDataRef<Model, Key>;
               }
+            : X extends Date ? X | DbNow
             : X)
           | ColumnDataRef<Model, Key>
           | Extract<_ScalarPart[Key], null>

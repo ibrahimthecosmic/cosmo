@@ -127,6 +127,10 @@ await scoped.task.findMany({ where: { title: { contains: 'invoice' } } });
 db.$scope({ workspaceId: '7' });
 ```
 
+The value is checked against the column when the scoped client is made: one
+value of its type, within its range (`2 ** 31` for an `integer` key is refused
+there, not by Postgres at the first query).
+
 Call `$scope` once per request. It costs what opening a `$transaction` client
 costs (a model client per model, no statement), and the scoped client shares the
 root's pool, statement cache and live engine, so it has no `$disconnect` or
@@ -148,8 +152,8 @@ Every place a statement reaches a tagged model gets the equality: the root read,
 nested includes, relation filters, `_count` and relation aggregates, order hops,
 cursor anchors. Untagged models are read as they are, so a scoped
 `workspace.findMany({ include: { Tasks: true } })` returns every workspace, each
-with only the scope's tasks. To read just the tenant's own workspace, ask for it
-by key:
+with only the scope's tasks (a workspace switcher reads them all). To read just
+the tenant's own workspace, ask for it by key:
 
 <!-- docs-check: no-run -->
 
@@ -198,10 +202,54 @@ await scoped.task.create({ data: { number: 5, title: 'x', workspaceId: 9 } });
 ```
 
 The same check covers a tenant value that comes from somewhere the compile
-cannot see: a nested create under another tenant's parent
-(`workspace.update({ where: { id: 9 }, data: { Tasks: { create } } })`), or
-under a workspace created in the same statement. Create a new tenant root with
-its first rows through `$unscoped`.
+cannot see, such as a nested create under a workspace created in the same
+statement. Create a new tenant root with its first rows through `$unscoped`.
+
+**References are checked like connects.** A foreign key written as a plain
+column (`taskId`, `labelId`) names a row as surely as `connect` does, so a
+scoped client checks it the same way. When the referenced model is tenant-scoped
+and the row the value names belongs to another tenant, the statement raises and
+writes nothing. This covers `create`, `createMany`, `update`, `updateMany`,
+`upsert` and `onConflict` updates. A key that names no row at all is left to the
+foreign key, so it fails as `ForeignKeyError`, as on any client:
+
+<!-- docs-check: skip -->
+
+```
+cosmo: comment.create: comment.taskId names another tenant's task — a scoped client writes references into its own tenant only (connect looks the row up through the scope); nothing was written (specs/tenant-scopes.md)
+```
+
+The check is the client's. To make the database itself refuse a cross-tenant
+reference, from `$execute` and other tools too, put the tenant column in the
+foreign key:
+`foreign key (workspace_id, task_id) references tasks
+(workspace_id, id)`, with
+a `unique (workspace_id, id)` on `tasks`. `cosmo generate` warns about each
+tenant table whose foreign key into another tenant table leaves the column out:
+
+<!-- docs-check: skip -->
+
+```
+cosmo generate: taskLabel.Label: the foreign key (label_id) → labels leaves out workspace_id, so the database accepts a reference to another tenant's label (a scoped client refuses one; $execute does not) — key it (workspace_id, label_id) → labels (workspace_id, id) (docs/tenancy.md)
+```
+
+**The tenant root's writes are the scope's own row.** `cosmo generate` records
+the table the tenant columns reference by foreign key (`workspaces`) as the
+tenant root. A scoped client reads every workspace, but it addresses `update`,
+`delete`, `upsert`, the bulk verbs, `onConflict` updates and nested writes that
+reach the root by `id = <the scope>`. Renaming another tenant's workspace is
+then a `NotFoundError`, and deleting it, which would cascade to all of that
+tenant's rows, is one too. A `create` addresses no row and is allowed. When the
+tenant columns reference several tables, no root is recorded and `generate` says
+so.
+
+<!-- docs-check: no-run -->
+
+```ts
+await scoped.workspace.update({ where: { id: 7 }, data: { name: 'Acme' } });
+// NotFoundError: workspace.update matched no row (… or another tenant's)
+await scoped.workspace.delete({ where: { id: 9 } });
+```
 
 **The tenant column is never updated.** Rows do not move between tenants through
 cosmo: an update payload has no tenant column, and a relation write that would
@@ -289,7 +337,8 @@ held apart.
 
 ## What a scope does not cover
 
-- **`$execute`** is the driver's tagged template: unscoped.
+- **`$execute`** is the driver's tagged template: unscoped. A reference it
+  writes is the database's to refuse, through the composite foreign key above.
 - **A `$raw` source** is your SQL: cosmo scopes the rows it returns like a
   `where`, but other tagged tables it reads are read unscoped.
 - **`$sql` fragments** run inside the scoped statement, but a subquery a

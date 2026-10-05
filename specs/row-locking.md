@@ -169,11 +169,13 @@ select (select count(*) from "w1") as n
 - `stream: true` on the bulk verbs runs the same pick as a statement of its own,
   first in the stream's transaction (`stream.ts#matchedKeys`: the `where`, the
   `orderBy` and `limit`, `for update` with the wait policy), then writes the
-  picked rows one by one by key. The rows stay locked until the stream commits,
-  so a streamed claim reports exactly the rows it took, and concurrent streamed
-  claimants take disjoint rows. Without `limit` or `lock` the pick still locks
-  (B208: it used to be an unlocked `findMany` of `where` alone, so `limit`,
-  `orderBy` and `lock` were dropped and every claimant wrote every row).
+  picked rows by key, a slice of up to 1,000 per statement (B285 — a 10-row
+  claim is two statements; `mutations.md` "Execution contract"). The rows stay
+  locked until the stream commits, so a streamed claim reports exactly the rows
+  it took, and concurrent streamed claimants take disjoint rows. Without `limit`
+  or `lock` the pick still locks (B208: it used to be an unlocked `findMany` of
+  `where` alone, so `limit`, `orderBy` and `lock` were dropped and every
+  claimant wrote every row).
 - The CTE is referenced twice (the action and the count), so Postgres
   materializes it once: the pick happens exactly once per statement.
 

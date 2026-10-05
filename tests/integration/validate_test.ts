@@ -206,6 +206,20 @@ test('validators: a parsed payload is a payload', async (t) => {
           assertSame(updated.tags, ['a', 'b', 'c'], 'push');
           assertSame(updated.settings.theme, 'light', 'patch');
           assertSame(updated.tiny, 9, 'increment');
+          // The database clock is the server code's to write (B286).
+          const clocked = v.payment.update.safeParse({
+            localTs: { now: true },
+          });
+          assert(!clocked.ok, 'refused');
+          assertSame(
+            clocked.issues.map((issue: Loose) => issue.code),
+            ['type'],
+            'a type issue',
+          );
+          assert(
+            clocked.issues[0].message.includes('not the database clock'),
+            clocked.issues[0].message,
+          );
         });
 
         // What the validator refuses, Postgres refuses too — each case run

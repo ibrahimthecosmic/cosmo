@@ -165,7 +165,9 @@ issue rather than a silent no-op. A
 [column reference](column-references.md#writes) (`{ $ref: 'createdAt' }`) is a
 `type` issue in any value or op position: a payload that arrived must not choose
 which column a value is copied from — it could copy a hidden column into a
-visible one.
+visible one. The [database clock](querying.md#the-database-clock)
+(`{ now: true }`) is a `type` issue too: which clock stamps a row is the server
+code's choice, so write it after validating, not from the body.
 
 ### Nested writes recurse
 

@@ -15,12 +15,20 @@
 //     look shaky (B45); it is not.
 //   - The "hash" groups are that hash against the serialize-then-fold it
 //     replaced.
+//   - The "read" group is what an awaited read pays after the driver: a
+//     200-row decode and the resolver post-pass over it (B288 — the props
+//     walked once per plan, and no post-pass walk when nothing resolves).
 //
 // The plans are real: each comes from compiling a corpus shape, so the row
 // shapes are the ones the statements beside them actually return.
 import { ctx, model, queryNamed, rng } from './util.ts';
 import { compileFindMany } from '../src/client/compile.ts';
-import { copyShared, decodeRow, type RowPlan } from '../src/client/decode.ts';
+import {
+  copyShared,
+  decodeRow,
+  type RowPlan,
+  runCustoms,
+} from '../src/client/decode.ts';
 import { payloadHash } from '../src/client/subscription.ts';
 import { canonical, hashCanonical } from '../src/client/share.ts';
 
@@ -103,6 +111,27 @@ for (const name of SHAPES) {
     baseline: name === 'bare',
   }, () => {
     decodeRow(plan, raw);
+  });
+}
+
+// ---------------------- a page, decoded and post-passed (B288) ----------
+//
+// The whole of what `findMany` runs over a 200-row result: `decodeRow` per
+// row, then `runCustoms` once over the page. B288 found the two walking
+// `Object.entries(plan.props)` once per row each, on plans with nothing to
+// resolve; the props are now built once per plan and the post-pass returns
+// before walking a plan that needs none.
+
+for (const name of ['bare', 'include-2']) {
+  const plan = planFor(name);
+  const next = rng();
+  const raws = Array.from({ length: 200 }, () => rawRow(plan, next));
+  Deno.bench({
+    name: `${name}, 200 rows`,
+    group: 'read',
+    baseline: name === 'bare',
+  }, async () => {
+    await runCustoms(plan, raws.map((raw) => decodeRow(plan, raw)));
   });
 }
 

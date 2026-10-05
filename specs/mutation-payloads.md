@@ -222,6 +222,51 @@ client.user.create({ data: { /* … */ tags: { push: 'a' } } }); // ops are upda
 | Nullable columns        | `null` stays a sibling of the ops object                    | Setting a nullable column to NULL is a replacement, not an op; `Extract<…, null>` carries it through the new branches.                                    |
 | `patch`-named Shape key | Rejected outright (`Json<T>` collapses to `never`)          | A Shape's own `patch` key collides with the op-form discriminant. Blocking the name at authoring time beats a runtime guessing rule.                      |
 
+## The database clock (B286)
+
+A date-family column (`date`, `timestamp`, `timestamptz`, a domain over one)
+takes the server's clock as its value in a create or an update payload — and so
+in `createMany`, `upsert`, the bulk verbs and the claim form:
+
+```ts
+client.job.updateMany({
+  where: { status: 'queued' },
+  data: { status: 'running', lockedAt: { now: true } },
+  limit: 10,
+  lock: { skipLocked: true },
+});
+client.job.update({
+  where: { id },
+  data: { runAt: { now: { plusMs: 30_000 } }, attempts: { increment: 1 } },
+});
+```
+
+- **What it compiles to**: `now()` for `timestamptz`; the UTC wall clock for a
+  naive `timestamp` (`now() at time zone 'UTC'`, B107/B212); the UTC day for a
+  `date` — the same expression cosmo's own stamps write (`UpdatedAt`,
+  `DeletedAt`; `payload.ts#nowExpr`). `plusMs` is a bound parameter,
+  `$n::float8 * interval '1 millisecond'`, added before the conversion; it may
+  be negative.
+- **Why**: a visibility timeout compares a claim's stamp with the clock at
+  reclaim time (`lockedAt < now() - interval '30 seconds'`). The reclaim can
+  read the database's clock (`where.$sql`); before this the claim could only
+  write a worker host's `new Date()`, and a host 40 s behind had its fresh
+  claims reclaimed at once — two workers ran the job.
+- **Spelling**: `{ now: true }` or `{ now: { plusMs: number } }` — milliseconds,
+  the unit every other duration in the API uses; a string interval would be a
+  second vocabulary. `true` is shape (the statement cache keeps the leaf
+  literal); `plusMs` is a value, checked finite on every execution.
+- **Types**: `DbNow` beside `Date` on every date-family column of
+  `CreatePayload` and `UpdatePayload`; nowhere else.
+- **Refused**: any other key, `now: false`, a non-finite `plusMs` — an
+  `invalid-query` naming the path. On a column of another family the object is
+  that family's own refusal (an unknown op, or the scalar-container rule below).
+  A validator refuses it (`validators.md`): the clock is the server code's to
+  choose, as a reference's source is, not a request body's.
+- **`createMany`**: an element carrying `{ now }` takes the per-row path — the
+  batch path ships each column as one `text[]`, which holds values, not
+  expressions.
+
 ## Edge cases
 
 - **`push` on a NULL list column**: `array_cat(NULL, …)` is NULL in Postgres;

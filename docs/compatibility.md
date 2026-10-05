@@ -94,6 +94,7 @@ CustomSqlResolver
 DatabaseErrorOptions
 DateOperators
 DateRange
+DbNow
 Decimal
 DecimalOperators
 DecodeFamily

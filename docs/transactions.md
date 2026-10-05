@@ -377,7 +377,8 @@ claimed;
 client.comment.deleteMany({ where: {}, orderBy: { id: 'asc' } });
 ```
 
-See [`specs/row-locking.md`](../specs/row-locking.md) for the exact rules.
+See [`specs/row-locking.md`](../specs/row-locking.md) for the exact rules, and
+[Queues and background work](queues.md) for a worker built from them.
 
 ## Cancelling one
 

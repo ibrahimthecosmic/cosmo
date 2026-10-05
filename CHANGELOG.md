@@ -3,12 +3,18 @@
 ## Unreleased
 
 Tenant scopes (B260), the multi-tenant filter moved from every call site into
-the client.
+the client; then the fifteenth assessment's findings (B282–B289): tenant scopes
+attacked, job queues and background work, and the hot path under a profiler.
 
 **Upgrading:** re-run `cosmo generate`. The artifact is format 3, which this
 cosmo writes and a format-2 artifact still reads; a cosmo before this release
 refuses a format-3 artifact by name, so deploy the runtime with the artifact.
-Nothing else changes unless you set `cosmo.json#tenantKey`.
+Nothing else changes unless you set `cosmo.json#tenantKey`. An awaited read with
+a limit and an include compiles to a new statement text (window first, B282),
+and an `updateMany` / `deleteMany` / `restore` stream writes a slice of up to
+1,000 rows per statement (B285): a trigger or cascade one row of a slice fires
+that removes another row of the same slice now runs after both were written, as
+it does under the counting form.
 
 ### Added
 
@@ -27,6 +33,46 @@ Nothing else changes unless you set `cosmo.json#tenantKey`.
   tenant-scoped one without the column. The types `Tenant`, `TenantKey`,
   `ScopedClient`, `ScopeValue`, `Tenancy` and `TenancyClient`; `Client` takes
   the tenancy as an optional third parameter.
+- **The database clock in a payload** (B286). A date or timestamp column takes
+  `{ now: true }` or `{ now: { plusMs } }` in any create or update payload, the
+  claim form and `createMany` included, so a claim's stamp and the reclaim that
+  compares it read one clock. Type `DbNow`. A validator refuses it as it does a
+  column reference.
+- **A guide to queues and background work** (B287,
+  [docs/queues.md](docs/queues.md)): the claim, short claims, retries with
+  backoff, reclaiming on the database clock, deadlocks, advisory locks (and the
+  session-lock-on-a-pool trap), LISTEN/NOTIFY wake-ups, draining.
+
+### Fixed
+
+- **A scalar foreign key could write a cross-tenant reference** (B283). A scoped
+  client refused `connect` to another tenant's row but accepted the same
+  reference as a column (`comment.create({ data: { taskId } })`). Every scoped
+  write that sets such a column now raises when the row it names is another
+  tenant's, and `cosmo generate` warns about a tenant table's foreign key into
+  another that leaves the tenant column out, the composite key under which
+  Postgres refuses it on every path.
+- **The tenant root was writable from every scope** (B284).
+  `db.$scope({ workspaceId: 1 }).workspace.delete({ where: { id: 2 } })` deleted
+  tenant 2's workspace and, by cascade, all of its rows. `generate` records the
+  table the tenant columns reference as the root (`tenantKey.root`), and a
+  scoped client addresses its writes by the scope; its reads stay open and a
+  create is allowed.
+- **An awaited page with an include built the include for every matching row**
+  (B282). Under an order no index provides, a 20-row page of 2,000 took 53 ms;
+  the page is now chosen first, as the live window already was (B233): 0.6 ms.
+- **A streamed `updateMany` / `deleteMany` ran a statement per row** (B285): a
+  10-job claim that says which jobs it took was eleven statements. The rows are
+  now written a slice per statement with B256's savepointed fallback, so a
+  failure's index stays exact: 8 workers over 2,000 jobs went from 474–911 ms to
+  about 370 ms.
+- **Decode walked every row's props twice when nothing resolved** (B288): a
+  200-row `findMany` ran at 1.78× the raw driver; the props are built once per
+  plan and the post-pass skips a plan with nothing to do.
+- **`$scope` edges** (B289): a value past the key column's range (`2 ** 31` for
+  an `integer`) is refused by `$scope`, not by Postgres at the first query; an
+  inherited key is not read; a nested to-one update that misses another tenant's
+  row says "or another tenant's" like every other scoped miss.
 
 ## v0.15.0 — 2026-10-05
 

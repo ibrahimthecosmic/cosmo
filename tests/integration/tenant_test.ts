@@ -352,6 +352,17 @@ test('tenant scopes (B260)', async (t) => {
               artifact.tenantKey.prop === 'workspaceId',
             'the artifact names the column',
           );
+          // B283: a tagged table's key into another leaves the tenant out.
+          assertContains(
+            ok.err,
+            "cosmo generate: taskLabel.Label: the foreign key (label_id) → labels leaves out workspace_id, so the database accepts a reference to another tenant's label (a scoped client refuses one; $execute does not) — key it (workspace_id, label_id) → labels (workspace_id, id) (docs/tenancy.md)",
+          );
+          // B284: the one table the tenant columns reference is the root.
+          assertSame(
+            artifact.tenantKey.root,
+            { model: 'workspace', prop: 'id' },
+            'the tenant root',
+          );
           assert(artifact.models.task.tenant === 'workspaceId', 'task tagged');
           assert(artifact.models.comment.tenant === undefined, 'comment not');
         },
@@ -615,11 +626,23 @@ test('tenant scopes (B260)', async (t) => {
             guard,
             "task.create: task.workspaceId is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written",
           );
+          // Another tenant's root is not addressed at all (B284); a root
+          // created in the same statement is not the scope's either.
+          await missing(
+            () =>
+              a.workspace.update({
+                where: { id: 2 },
+                data: {
+                  Tasks: { create: { data: [{ number: 9, title: 'x' }] } },
+                },
+              }),
+            'nested create under B',
+          );
           guard = '';
           try {
-            await a.workspace.update({
-              where: { id: 2 },
+            await a.workspace.create({
               data: {
+                name: 'new',
                 Tasks: { create: { data: [{ number: 9, title: 'x' }] } },
               },
             });
@@ -628,7 +651,7 @@ test('tenant scopes (B260)', async (t) => {
           }
           assertContains(
             guard,
-            "workspace.update: task.workspaceId is not the scope's tenant",
+            "workspace.create: task.workspaceId is not the scope's tenant",
           );
           guard = '';
           try {
@@ -679,6 +702,150 @@ test('tenant scopes (B260)', async (t) => {
             named = (error as Error).message;
           }
           assertContains(named, 'is unique only with workspaceId');
+          // B283: a reference written as a column is looked up through the
+          // scope, as `connect` is — on every verb that writes the column.
+          const [aTask] = await a.task.findMany({ where: { number: 1 } });
+          const [aComment] = await raw.comment.findMany({
+            where: { taskId: aTask.id },
+          });
+          const [bComment] = await raw.comment.findMany({
+            where: { taskId: bTask.id },
+          });
+          const crossRef = async (
+            run: () => Promise<unknown>,
+            message: string,
+          ) => {
+            let refused = '';
+            try {
+              await run();
+            } catch (error) {
+              refused = (error as Error).message;
+            }
+            assertContains(refused, message);
+          };
+          await crossRef(
+            () => a.comment.create({ data: { body: 'x', taskId: bTask.id } }),
+            "comment.create: comment.taskId names another tenant's task — a scoped client writes references into its own tenant only",
+          );
+          await crossRef(
+            () =>
+              a.comment.update({
+                where: { id: aComment.id },
+                data: { taskId: bTask.id },
+              }),
+            "comment.update: comment.taskId names another tenant's task",
+          );
+          await crossRef(
+            () =>
+              a.comment.updateMany({
+                where: { id: aComment.id },
+                data: { taskId: bTask.id },
+              }),
+            "comment.updateMany: comment.taskId names another tenant's task",
+          );
+          await crossRef(
+            () =>
+              a.taskLabel.create({
+                data: { taskId: aTask.id, labelId: bLabel.id },
+              }),
+            "taskLabel.labelId names another tenant's label",
+          );
+          await crossRef(
+            () =>
+              a.taskLabel.createMany({
+                data: [{ taskId: aTask.id, labelId: bLabel.id }],
+              }),
+            "taskLabel.createMany: taskLabel.labelId names another tenant's label",
+          );
+          await crossRef(
+            () =>
+              a.comment.upsert({
+                where: { id: aComment.id },
+                update: { taskId: bTask.id },
+                create: { body: 'x', taskId: bTask.id },
+              }),
+            "comment.taskId names another tenant's task",
+          );
+          const crossed = await admin`
+            select count(*)::int as n from comments c join tasks t on t.id = c.task_id
+            where t.workspace_id = 2 and c.body <> 'b says'`;
+          assert(crossed[0].n === 0, 'no reference crossed');
+          assert(
+            (await admin`select task_id from comments where id = ${aComment.id}`)[
+              0
+            ]
+              .task_id === aTask.id,
+            'the comment kept its task',
+          );
+          // The scope's own row passes; a missing one is the foreign key's.
+          const own = await a.comment.create({
+            data: { body: 'own', taskId: aTask.id },
+          });
+          let missingKey = '';
+          try {
+            await a.comment.create({ data: { body: 'x', taskId: 999_999 } });
+          } catch (error) {
+            missingKey = (error as Error).constructor.name;
+          }
+          assert(
+            missingKey === 'ForeignKeyError',
+            `missing: ${missingKey}`,
+          );
+          await raw.comment.delete({ where: { id: own.id } });
+          // B289: a nested to-one update that misses another tenant's row
+          // says so, as every scoped miss does.
+          await crossRef(
+            () =>
+              a.comment.update({
+                where: { id: bComment.id },
+                data: { Task: { title: 'x' } },
+              }),
+            "matched no row (missing, soft-deleted, or another tenant's)",
+          );
+          // B284: the tenant root's writes are the scope's own row; its
+          // reads stay open.
+          await missing(
+            () =>
+              a.workspace.update({ where: { id: 2 }, data: { name: 'pwned' } }),
+            'root update',
+          );
+          await missing(
+            () => a.workspace.delete({ where: { id: 2 } }),
+            'root delete',
+          );
+          assert(
+            (await a.workspace.updateMany({
+              where: {},
+              data: { name: 'one' },
+            })) === 1,
+            'root updateMany: the scope only',
+          );
+          assert(
+            (await a.workspace.createMany({
+              data: [{ id: 2, name: 'pwned' }],
+              onConflict: { target: ['id'], update: ['name'] },
+            })) === 0,
+            'root conflict update: skipped',
+          );
+          assert(
+            (await a.workspace.deleteMany({ where: { id: 2 } })) === 0,
+            'root deleteMany',
+          );
+          const names = await admin`select name from workspaces order by id`;
+          assertSame(
+            names.map((row: Loose) => row.name),
+            ['one', 'two'],
+            'B untouched',
+          );
+          assert((await a.workspace.findMany()).length === 2, 'reads open');
+          const renamed = await a.workspace.update({
+            where: { id: 1 },
+            data: { name: 'one' },
+          });
+          assert(renamed.name === 'one', 'its own row');
+          // A create addresses no row: allowed (the user's decision).
+          const third = await a.workspace.create({ data: { name: 'three' } });
+          await raw.workspace.delete({ where: { id: third.id } });
           // Streams claim inside the scope.
           const streamed = [];
           for await (

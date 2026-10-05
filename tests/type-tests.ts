@@ -70,6 +70,7 @@ import type {
   CustomSql,
   CustomSqlResolver,
   CustomStatics,
+  DbNow,
   Decimal,
   DeletedAt,
   Delta,
@@ -8005,3 +8006,45 @@ declare const tenPlain: Client<{ workspace: ModelEntry<TenWorkspace> }>;
 // @ts-expect-error no $scope without tenancy
 void tenPlain.$scope;
 void tenPlain.workspace.findMany();
+
+// ---------------------- the database clock (B286) ----------------------
+// `{ now: true }` / `{ now: { plusMs } }` beside a Date on every date-family
+// column a payload writes — create (required, optional and Auto halves) and
+// update — and nowhere else.
+void client.comment.update({
+  where: { id: 1 },
+  data: { createdAt: { now: true } },
+});
+void client.comment.updateMany({
+  where: {},
+  data: { createdAt: { now: { plusMs: -30_000 } } },
+});
+void client.comment.create({
+  data: {
+    userId: 1,
+    articleId: 1,
+    content: 'c',
+    createdAt: { now: { plusMs: 5_000 } },
+  },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error `now` is true or { plusMs }, never false
+  data: { createdAt: { now: false } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error the offset is milliseconds: plusMs, a number
+  data: { createdAt: { now: { plusMs: '30 seconds' } } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error a text column has no database clock
+  data: { content: { now: true } },
+});
+type _now1 = Expect<
+  Eq<
+    CreatePayload<Models['comment']['withRelations']>['createdAt'],
+    Date | DbNow | undefined
+  >
+>;

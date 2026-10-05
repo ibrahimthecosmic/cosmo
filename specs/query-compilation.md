@@ -138,6 +138,19 @@ JSON, one lateral per relation property, recursively:
   uses the driver's native parsers; only nested rows ride JSON, with the decode
   plan from metadata (`decode` families) rehydrating types the JSON transport
   flattens (dates, bigints, decimals, bytes).
+- **A bounded root with laterals is chosen first** (B282): when an awaited
+  read's root level has a limit (`pageSize`, `offset`, a cursor's `take`,
+  `findOne`'s `limit 1`) and a lateral (an include, `_count`, relation
+  aggregates, the i18n fallback), it compiles as
+  `select <projection> from (select <root>.*, <order keys> from <root> where …
+  order by … limit …) as <root> <laterals> order by <order keys>`
+  (`compile.ts#windowFirst`, the live window's shape from B233). The laterals
+  then run once per page row: built the other way round, Postgres ran them for
+  every matching row under the sort and the limit discarded all but a page — 53
+  ms against 1.85 ms for 20 rows of 2,000 — whenever the order was not
+  index-provided. A level without a limit or a lateral keeps the single-level
+  text, and so does a `lock`ed read (its `for update of <root>` names the table)
+  and a `distinct` level (already two layers).
 
 Query-level machinery composes into the same single statement:
 

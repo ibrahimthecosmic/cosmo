@@ -22,6 +22,7 @@ import {
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 import type { Check, CompiledMutation, ImageColumn } from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
+import { scopeReaches } from './tenancy.ts';
 import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
 import { type Counters, poolMetrics } from './metrics.ts';
@@ -650,6 +651,11 @@ const MARKER = /invalid input syntax for type integer: "cosmo:check:([^"]*)"/;
 const TENANT_MARKER =
   /invalid input syntax for type integer: "cosmo:tenant:([^"]*)"/;
 
+/** A reference guard's marker (B283):
+ * `cosmo:tenant-ref:<model>.<props>:<target model>`. */
+const REFERENCE_MARKER =
+  /invalid input syntax for type integer: "cosmo:tenant-ref:([^"]*):([^":]*)"/;
+
 /** Map a raised check marker back to its error; undefined for anything
  * else, which takes the ordinary mapping. */
 function markerError(
@@ -671,6 +677,17 @@ function markerError(
         message: `cosmo: ${op.model}.${op.verb}: ${
           tenant[1]
         } is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written (specs/tenant-scopes.md)`,
+      });
+    }
+    const reference = REFERENCE_MARKER.exec(wire.message);
+    if (reference !== null) {
+      return new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${op.model}.${op.verb}: ${
+          reference[1]
+        } names another tenant's ${
+          reference[2]
+        } — a scoped client writes references into its own tenant only (connect looks the row up through the scope); nothing was written (specs/tenant-scopes.md)`,
       });
     }
     if (compiled.raising !== true) return undefined;
@@ -722,7 +739,7 @@ export async function executeSingular(
       op,
       ifVersion,
       typeof core.tenant === 'object' &&
-        core.schema.models[op.model].meta.tenant !== undefined,
+        scopeReaches(core.schema, core.schema.models[op.model]),
     ),
   );
   const row = rows[0];
@@ -836,13 +853,14 @@ export function raceError(op: Op, error: Error): Error {
 export const RACE_ATTEMPTS = 3;
 
 export function notFound(
+  schema: RuntimeSchema,
   model: RuntimeModel,
   verb: string,
   scoped: boolean,
 ): never {
   throw new NotFoundError({
     message: `cosmo: ${model.key}.${verb} matched no row (${
-      missReason(scoped && model.meta.tenant !== undefined)
+      missReason(scoped && scopeReaches(schema, model))
     })`,
     model: model.key,
     verb,

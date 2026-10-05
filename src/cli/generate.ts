@@ -74,6 +74,96 @@ function tenantColumn(
     : { column: found.column, prop: found.prop };
 }
 
+/** The tenant root (B284): the one untagged model the tagged models'
+ * tenant columns reference by foreign key — `workspaces` for
+ * `tasks.workspace_id → workspaces.id`. A scoped client addresses the root's
+ * writes by the scope (its reads stay open), so a forgotten `where` on the
+ * one table every tenant hangs off cannot rename or cascade-delete another
+ * tenant. Undefined when no tenant column has a foreign key; said, and
+ * undefined, when they reference several tables — no one table is the
+ * tenant then. */
+function tenantRoot(
+  models: Record<string, ModelMeta>,
+  warn: (line: string) => void,
+): { model: string; prop: string } | undefined {
+  const found = new Map<string, { model: string; prop: string }>();
+  for (const model of Object.values(models)) {
+    if (model.tenant === undefined) continue;
+    for (const relation of Object.values(model.relations)) {
+      // Extraction resolved every relation's target: it is a model here.
+      if (
+        relation.kind !== 'belongsTo' || relation.discriminator !== undefined ||
+        relation.pairs.length !== 1 || relation.pairs[0][0] !== model.tenant ||
+        models[relation.target].tenant !== undefined
+      ) continue;
+      const root = { model: relation.target, prop: relation.pairs[0][1] };
+      found.set(`${root.model}.${root.prop}`, root);
+    }
+  }
+  if (found.size > 1) {
+    warn(
+      `cosmo generate: the tenant columns reference ${
+        [...found.keys()].sort().join(', ')
+      } — no one table is the tenant root, so a scoped client leaves their writes unaddressed by the scope (docs/tenancy.md)`,
+    );
+    return undefined;
+  }
+  return found.values().next().value;
+}
+
+/** The artifact's `tenantKey`: the column (`tenantColumn`) and, when the
+ * tenant columns reference one table, its root (`tenantRoot`). */
+export function tenantKeyOf(
+  models: Record<string, ModelMeta>,
+  configured: string | undefined,
+  warn: (line: string) => void,
+): CosmoMetadata['tenantKey'] {
+  const column = tenantColumn(models, configured);
+  if (column === undefined) return undefined;
+  const root = tenantRoot(models, warn);
+  return root === undefined ? column : { ...column, root };
+}
+
+/** A tagged model's foreign key into another tagged model that leaves the
+ * tenant column out (B283): Postgres holds the reference to some row of the
+ * target, not to one of the same tenant. A scoped client refuses another
+ * tenant's row at runtime; the composite key is what makes the database
+ * refuse it on every path, `$execute` included. */
+function crossTenantKeys(models: Record<string, ModelMeta>): string[] {
+  const lines: string[] = [];
+  for (const [key, model] of Object.entries(models)) {
+    if (model.tenant === undefined) continue;
+    const tenantColumn = model.columns[model.tenant].column;
+    for (const [prop, relation] of Object.entries(model.relations)) {
+      // A polymorphic key is no database foreign key at all, so there is no
+      // composite key to advise; the runtime guard still covers its arms.
+      const target = models[relation.target];
+      if (
+        relation.kind !== 'belongsTo' || relation.discriminator !== undefined ||
+        relation.pairs.some(([local]) => local === model.tenant) ||
+        target.tenant === undefined
+      ) continue;
+      const locals = relation.pairs.map(([local]) =>
+        model.columns[local].column
+      );
+      const remote = relation.pairs.map(([, far]) =>
+        target.columns[far].column
+      );
+      const targetTenant = target.columns[target.tenant].column;
+      lines.push(
+        `cosmo generate: ${key}.${prop}: the foreign key (${
+          locals.join(', ')
+        }) → ${target.table} leaves out ${tenantColumn}, so the database accepts a reference to another tenant's ${relation.target} (a scoped client refuses one; $execute does not) — key it (${tenantColumn}, ${
+          locals.join(', ')
+        }) → ${target.table} (${targetTenant}, ${
+          remote.join(', ')
+        }) (docs/tenancy.md)`,
+      );
+    }
+  }
+  return lines;
+}
+
 /** An untagged model that belongs to a tagged one reads every tenant's rows
  * by its own key from a scoped client (specs/tenant-scopes.md "Non-goals":
  * no scope through a parent) — said, not refused. */
@@ -124,8 +214,9 @@ export function generate(options: GenerateOptions): number {
   );
   reportUnregistered(unregistered, cache, options.warn);
   for (const line of warnings) options.warn(line);
-  const tenantKey = tenantColumn(models, options.tenantKey);
+  const tenantKey = tenantKeyOf(models, options.tenantKey, options.warn);
   for (const line of unscopedChildren(models)) options.warn(line);
+  for (const line of crossTenantKeys(models)) options.warn(line);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = {
     version: ARTIFACT_FORMAT as CosmoMetadata['version'],
