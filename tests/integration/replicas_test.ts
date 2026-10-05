@@ -440,228 +440,238 @@ test('read replicas: a live refresh runs on a node proven caught up', async (t) 
       const nodeSql = postgres(url, { prepare: false });
       const deadSql = postgres(url, { prepare: false });
       await deadSql.end(); // every statement on it is CONNECTION_ENDED
-      const control: { mode: NodeMode } = { mode: 'ok' };
-      const events: QueryEvent[] = [];
-      const client: Loose = createClient({
-        cache: CACHE_OPTIONS,
-        connection: {
-          primary: url,
-          replicas: [standby(nodeSql, deadSql, control)],
-          lsnTimeout: 500,
-          lsnInterval: 5,
-          // Re-admit at once: each step below wants the node pickable, and
-          // the cooldown itself is covered by the down-node suite above.
-          cooldown: 1,
-        },
-        metadata,
-        defaultLang: 'en',
-        custom: CUSTOM as Loose,
-        subscribe: { throttle: 20, selfWrite: false },
-        onQuery: (event) => void events.push(event),
-      });
-      const writer = postgres(url, { prepare: false });
-      const liveOn = () => events.filter((e) => e.live).map((e) => e.replica);
-
-      // Two identical live queries share one execution: the leader's
-      // statement answers the rider too, so the barrier it waits on is the
-      // strictest of the two (specs/read-replicas.md "Live refreshes").
-      const seen: Loose[] = [];
-      const first = client.label.findMany({
-        orderBy: { id: 'asc' },
-        subscribe: true,
-      });
-      const second = client.label.findMany({
-        orderBy: { id: 'asc' },
-        subscribe: true,
-      });
-      first.on('data', (payload: Loose) => seen.push(payload));
-      const ready = async (sub: Loose) =>
-        await new Promise<void>((resolve, reject) => {
-          sub.on('data', () => resolve());
-          sub.on('error', reject);
+      // A failure anywhere below still closes what the test opened: left
+      // open, the clients and connections held `node --test`'s process past
+      // a failure in CI, and hid its message (B281).
+      const opened: (() => unknown)[] = [() => nodeSql.end()];
+      try {
+        const control: { mode: NodeMode } = { mode: 'ok' };
+        const events: QueryEvent[] = [];
+        const client: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: {
+            primary: url,
+            replicas: [standby(nodeSql, deadSql, control)],
+            lsnTimeout: 500,
+            lsnInterval: 5,
+            // Re-admit at once: each step below wants the node pickable, and
+            // the cooldown itself is covered by the down-node suite above.
+            cooldown: 1,
+          },
+          metadata,
+          defaultLang: 'en',
+          custom: CUSTOM as Loose,
+          subscribe: { throttle: 20, selfWrite: false },
+          onQuery: (event) => void events.push(event),
         });
-      await Promise.all([ready(first), ready(second)]);
-      const admin = postgres(url, { prepare: false });
-      await untilStreaming(admin);
-      // The first stream start's floor (B194) marks both registrations; a
-      // commit between their read and the start (an autoanalyze of the
-      // seeded tables, say) leaves a snapshot that does not cover it, and
-      // the re-read is one more live statement — settle it before counting.
-      // The marks land together and their refresh waits out a throttle
-      // window, so a 5 ms poll sees them before anything answers them:
-      // every mark not deduped is then answered by a refresh or a ride.
-      for (let i = 0; client.$metrics().live.marks < 2; i++) {
-        assert(i < 400, 'the stream start marked both registrations');
-        await sleep(5);
-      }
-      const atFloor = client.$metrics().live;
-      const owed = 2 - atFloor.deduped;
-      const answered = () => {
-        const m = client.$metrics().live;
-        return m.refreshes + m.rides - atFloor.refreshes - atFloor.rides >=
-            owed && liveOn().length === m.refreshes;
-      };
-      for (let i = 0; !answered(); i++) {
-        assert(i < 400, 'the floor marks were answered');
-        await sleep(5);
-      }
+        opened.push(() => client.$disconnect());
+        const writer = postgres(url, { prepare: false });
+        opened.push(() => writer.end());
+        const liveOn = () => events.filter((e) => e.live).map((e) => e.replica);
 
-      await t.step('the refresh is served by the replica', async () => {
-        events.length = 0;
-        seen.length = 0;
-        await writer`insert into labels (name) values ('on-the-standby')`;
-        for (let i = 0; i < 200 && seen.length === 0; i++) await sleep(25);
-        assert(seen.length > 0, 'the subscription refreshed');
-        const rows = (seen[seen.length - 1] as { data: Loose[] }).data;
-        assert(
-          rows.some((row: Loose) => row.name === 'on-the-standby'),
-          'with the new row: the node was proven to hold it first',
-        );
-        assertSame(liveOn(), [0], 'one statement, on the replica');
-        const metrics = client.$metrics().replicas;
-        assert(metrics.lsnWaits > 0, 'it waited for the barrier');
-        assertSame(metrics.lsnFallbacks, 0, 'and never fell back');
-        assert(client.$metrics().live.rides > 0, 'the rider rode along');
-      });
+        // Two identical live queries share one execution: the leader's
+        // statement answers the rider too, so the barrier it waits on is the
+        // strictest of the two (specs/read-replicas.md "Live refreshes").
+        const seen: Loose[] = [];
+        const first = client.label.findMany({
+          orderBy: { id: 'asc' },
+          subscribe: true,
+        });
+        const second = client.label.findMany({
+          orderBy: { id: 'asc' },
+          subscribe: true,
+        });
+        first.on('data', (payload: Loose) => seen.push(payload));
+        const ready = async (sub: Loose) =>
+          await new Promise<void>((resolve, reject) => {
+            sub.on('data', () => resolve());
+            sub.on('error', reject);
+          });
+        await Promise.all([ready(first), ready(second)]);
+        const admin = postgres(url, { prepare: false });
+        opened.push(() => admin.end());
+        await untilStreaming(admin);
+        // The first stream start's floor (B194) marks both registrations; a
+        // commit between their read and the start (an autoanalyze of the
+        // seeded tables, say) leaves a snapshot that does not cover it, and
+        // the re-read is one more live statement — settle it before counting.
+        // The marks land together and their refresh waits out a throttle
+        // window, so a 5 ms poll sees them before anything answers them:
+        // every mark not deduped is then answered by a refresh or a ride.
+        for (let i = 0; client.$metrics().live.marks < 2; i++) {
+          assert(i < 400, 'the stream start marked both registrations');
+          await sleep(5);
+        }
+        const atFloor = client.$metrics().live;
+        const owed = 2 - atFloor.deduped;
+        const answered = () => {
+          const m = client.$metrics().live;
+          return m.refreshes + m.rides - atFloor.refreshes - atFloor.rides >=
+              owed && liveOn().length === m.refreshes;
+        };
+        for (let i = 0; !answered(); i++) {
+          assert(i < 400, 'the floor marks were answered');
+          await sleep(5);
+        }
 
-      await t.step(
-        'a refresh that loses the node retries the primary',
-        async () => {
+        await t.step('the refresh is served by the replica', async () => {
           events.length = 0;
           seen.length = 0;
-          control.mode = 'dead';
-          await writer`insert into labels (name) values ('after-the-loss')`;
+          await writer`insert into labels (name) values ('on-the-standby')`;
           for (let i = 0; i < 200 && seen.length === 0; i++) await sleep(25);
-          assert(seen.length > 0, 'the refresh still delivered');
+          assert(seen.length > 0, 'the subscription refreshed');
           const rows = (seen[seen.length - 1] as { data: Loose[] }).data;
           assert(
-            rows.some((row: Loose) => row.name === 'after-the-loss'),
-            'the retry on the primary answered the same question',
+            rows.some((row: Loose) => row.name === 'on-the-standby'),
+            'with the new row: the node was proven to hold it first',
           );
-          assertSame(
-            liveOn(),
-            [0, null],
-            'the replica statement failed, the primary one answered',
-          );
-          assertSame(
-            client.$metrics().replicas.failovers,
-            1,
-            'counted as a failover',
-          );
-        },
-      );
+          assertSame(liveOn(), [0], 'one statement, on the replica');
+          const metrics = client.$metrics().replicas;
+          assert(metrics.lsnWaits > 0, 'it waited for the barrier');
+          assertSame(metrics.lsnFallbacks, 0, 'and never fell back');
+          assert(client.$metrics().live.rides > 0, 'the rider rode along');
+        });
 
-      await t.step(
-        'a server error on the node reaches the subscription',
-        async () => {
-          // 42P01 is the same answer on every node, so this is not a
-          // failover: it surfaces as the subscription's `error`.
-          events.length = 0;
-          control.mode = 'broken';
-          const failures: Error[] = [];
-          first.on('error', (error: Error) => failures.push(error));
-          const before = client.$metrics().replicas.failovers;
-          await writer`insert into labels (name) values ('broken-node')`;
-          for (let i = 0; i < 200 && failures.length === 0; i++) {
-            await sleep(25);
-          }
-          assert(failures.length > 0, 'the refresh failed to the subscriber');
-          assertSame(
-            (failures[0] as Loose).code,
-            '42P01',
-            'the server’s own answer, not a transport loss',
-          );
-          assertSame(
-            client.$metrics().replicas.failovers,
-            before,
-            'and never retried on the primary',
-          );
-          control.mode = 'ok';
-        },
-      );
+        await t.step(
+          'a refresh that loses the node retries the primary',
+          async () => {
+            events.length = 0;
+            seen.length = 0;
+            control.mode = 'dead';
+            await writer`insert into labels (name) values ('after-the-loss')`;
+            for (let i = 0; i < 200 && seen.length === 0; i++) await sleep(25);
+            assert(seen.length > 0, 'the refresh still delivered');
+            const rows = (seen[seen.length - 1] as { data: Loose[] }).data;
+            assert(
+              rows.some((row: Loose) => row.name === 'after-the-loss'),
+              'the retry on the primary answered the same question',
+            );
+            assertSame(
+              liveOn(),
+              [0, null],
+              'the replica statement failed, the primary one answered',
+            );
+            assertSame(
+              client.$metrics().replicas.failovers,
+              1,
+              'counted as a failover',
+            );
+          },
+        );
 
-      first.destroy();
-      second.destroy();
-      await client.$disconnect();
+        await t.step(
+          'a server error on the node reaches the subscription',
+          async () => {
+            // 42P01 is the same answer on every node, so this is not a
+            // failover: it surfaces as the subscription's `error`.
+            events.length = 0;
+            control.mode = 'broken';
+            const failures: Error[] = [];
+            first.on('error', (error: Error) => failures.push(error));
+            const before = client.$metrics().replicas.failovers;
+            await writer`insert into labels (name) values ('broken-node')`;
+            for (let i = 0; i < 200 && failures.length === 0; i++) {
+              await sleep(25);
+            }
+            assert(failures.length > 0, 'the refresh failed to the subscriber');
+            assertSame(
+              (failures[0] as Loose).code,
+              '42P01',
+              'the server’s own answer, not a transport loss',
+            );
+            assertSame(
+              client.$metrics().replicas.failovers,
+              before,
+              'and never retried on the primary',
+            );
+            control.mode = 'ok';
+          },
+        );
 
-      await t.step(
-        'a leader destroyed while it waits for the node sends nothing',
-        async () => {
-          // A fresh node, so the barrier is polled again: the leader is
-          // destroyed during that wait (specs/subscriptions.md "A
-          // subscription destroyed while its refresh waits or runs"). Its
-          // statement is never issued, and the rider it took along goes back
-          // to its own window rather than losing the change.
-          const probe: { mode: NodeMode; onPoll?: () => void } = {
-            mode: 'ok',
-          };
-          const fresh: Loose = createClient({
-            cache: CACHE_OPTIONS,
-            connection: {
-              primary: url,
-              replicas: [standby(nodeSql, deadSql, probe)],
-              lsnTimeout: 500,
-              lsnInterval: 5,
-            },
-            metadata,
-            defaultLang: 'en',
-            custom: CUSTOM as Loose,
-            subscribe: { throttle: 20, selfWrite: false },
-          });
-          const leader = fresh.label.findMany({
-            orderBy: { id: 'asc' },
-            subscribe: true,
-          });
-          const rider = fresh.label.findMany({
-            orderBy: { id: 'asc' },
-            subscribe: true,
-          });
-          const failures: Error[] = [];
-          for (const sub of [leader, rider]) {
-            sub.on('error', (error: Error) => failures.push(error));
-          }
-          const riderSeen: Loose[] = [];
-          rider.on('data', (payload: Loose) => riderSeen.push(payload));
-          await Promise.all([ready(leader), ready(rider)]);
-          await untilStreaming(admin);
-          const before = { ...fresh.$metrics().live };
-          probe.onPoll = () => {
-            probe.onPoll = undefined;
-            leader.destroy();
-          };
-          riderSeen.length = 0;
-          await writer`insert into labels (name) values ('leader-gone')`;
-          for (let i = 0; i < 200; i++) {
+        first.destroy();
+        second.destroy();
+        await client.$disconnect();
+
+        await t.step(
+          'a leader destroyed while it waits for the node sends nothing',
+          async () => {
+            // A fresh node, so the barrier is polled again: the leader is
+            // destroyed during that wait (specs/subscriptions.md "A
+            // subscription destroyed while its refresh waits or runs"). Its
+            // statement is never issued, and the rider it took along goes back
+            // to its own window rather than losing the change.
+            const probe: { mode: NodeMode; onPoll?: () => void } = {
+              mode: 'ok',
+            };
+            const fresh: Loose = createClient({
+              cache: CACHE_OPTIONS,
+              connection: {
+                primary: url,
+                replicas: [standby(nodeSql, deadSql, probe)],
+                lsnTimeout: 500,
+                lsnInterval: 5,
+              },
+              metadata,
+              defaultLang: 'en',
+              custom: CUSTOM as Loose,
+              subscribe: { throttle: 20, selfWrite: false },
+            });
+            opened.push(() => fresh.$disconnect());
+            const leader = fresh.label.findMany({
+              orderBy: { id: 'asc' },
+              subscribe: true,
+            });
+            const rider = fresh.label.findMany({
+              orderBy: { id: 'asc' },
+              subscribe: true,
+            });
+            const failures: Error[] = [];
+            for (const sub of [leader, rider]) {
+              sub.on('error', (error: Error) => failures.push(error));
+            }
+            const riderSeen: Loose[] = [];
+            rider.on('data', (payload: Loose) => riderSeen.push(payload));
+            await Promise.all([ready(leader), ready(rider)]);
+            await untilStreaming(admin);
+            const before = { ...fresh.$metrics().live };
+            probe.onPoll = () => {
+              probe.onPoll = undefined;
+              leader.destroy();
+            };
+            riderSeen.length = 0;
+            await writer`insert into labels (name) values ('leader-gone')`;
+            for (let i = 0; i < 200; i++) {
+              const rows = riderSeen.at(-1)?.data as Loose[] | undefined;
+              if (rows?.some((row: Loose) => row.name === 'leader-gone')) break;
+              await sleep(25);
+            }
             const rows = riderSeen.at(-1)?.data as Loose[] | undefined;
-            if (rows?.some((row: Loose) => row.name === 'leader-gone')) break;
-            await sleep(25);
-          }
-          const rows = riderSeen.at(-1)?.data as Loose[] | undefined;
-          assert(
-            rows?.some((row: Loose) => row.name === 'leader-gone') === true,
-            'the rider refreshed on its own',
-          );
-          const after = fresh.$metrics().live;
-          assert(
-            probe.onPoll === undefined,
-            'the leader was destroyed mid-wait',
-          );
-          assertSame(
-            after.refreshes - before.refreshes,
-            1,
-            'the rider’s own statement only',
-          );
-          assertSame(after.refreshErrors, before.refreshErrors, 'no error');
-          assertSame(failures, [], 'nothing reached a subscriber');
-          rider.destroy();
-          await fresh.$disconnect();
-        },
-      );
-
-      await writer.end();
-      await admin.end();
-      await nodeSql.end();
-      rmSync(dir, { recursive: true, force: true });
+            assert(
+              rows?.some((row: Loose) => row.name === 'leader-gone') === true,
+              'the rider refreshed on its own',
+            );
+            const after = fresh.$metrics().live;
+            assert(
+              probe.onPoll === undefined,
+              'the leader was destroyed mid-wait',
+            );
+            assertSame(
+              after.refreshes - before.refreshes,
+              1,
+              'the rider’s own statement only',
+            );
+            assertSame(after.refreshErrors, before.refreshErrors, 'no error');
+            assertSame(failures, [], 'nothing reached a subscriber');
+            rider.destroy();
+            await fresh.$disconnect();
+          },
+        );
+      } finally {
+        for (const close of opened.reverse()) {
+          await Promise.resolve().then(close).catch(() => {});
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
     },
   );
 });
