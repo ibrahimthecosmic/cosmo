@@ -138,12 +138,15 @@ jobs:
 
       # `node --test` over the same files, type-stripping the source directly
       # (src/ is erasable-syntax-only; tsc pins that with erasableSyntaxOnly).
+      # `--test-force-exit` (package.json): a failed test that leaves a pool or
+      # a replication stream open no longer holds its file's process until the
+      # job's timeout, which also swallowed the failure's message (B281).
       - name: Test on Node
         run: pnpm test
 
       # See the Deno job (backlog B107).
       - name: Naive timestamps outside UTC
-        run: node --test --test-concurrency=1 --test-timeout=300000 tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts tests/integration/server_settings_test.ts
+        run: node --test --test-concurrency=1 --test-timeout=300000 --test-force-exit tests/unit/naive_ts_test.ts tests/integration/naive_ts_test.ts tests/integration/server_settings_test.ts
         env:
           TZ: America/New_York
 

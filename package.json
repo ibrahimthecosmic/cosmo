@@ -28,7 +28,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
-    "test": "COSMO_SHADOW_CACHE=1 node --test --test-concurrency=1 --test-timeout=300000 'tests/unit/*_test.ts' 'tests/integration/*_test.ts'",
+    "test": "COSMO_SHADOW_CACHE=1 node --test --test-concurrency=1 --test-timeout=300000 --test-force-exit 'tests/unit/*_test.ts' 'tests/integration/*_test.ts'",
     "test:workers": "WRANGLER_SEND_METRICS=false node tests/workers/run.ts",
     "test:consumer": "node tests/consumer/run.ts",
     "prepare": "pnpm run build"
