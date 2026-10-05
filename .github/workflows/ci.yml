@@ -176,8 +176,10 @@ jobs:
       # Only the e2e half needs Postgres, and it is covered on Deno and Node.
       # The raw-interpolation gate type-checks six compiler modules through the
       # TypeScript API, ~6 s on a shared runner — past Bun's 5 s per-test default.
+      # The type-text test runs the checker over a whole client (~8 s idle, 34 s
+      # on khidmat beside two other jobs on 2026-10-05), so the cap is 120 s.
       - name: Unit suite on Bun
-        run: bun test --timeout 30000 tests/unit/
+        run: bun test --timeout 120000 tests/unit/
 
   workers:
     name: client under workerd
