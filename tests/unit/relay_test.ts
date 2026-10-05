@@ -601,23 +601,29 @@ test('relay: advance moves the head without a transaction', async () => {
 });
 
 test('relay: a quiet connection gets a heartbeat position (B197)', async () => {
-  const { relay } = await make({ heartbeatMs: 30, positionDelayMs: 10_000 });
+  // The heartbeat is long against the 10 ms between the busy connection's
+  // frames: at 30 ms, a loaded CI runner (Node, 2026-10-05) once took that
+  // long between two of them and a beat fell in the gap.
+  const { relay } = await make({ heartbeatMs: 150, positionDelayMs: 10_000 });
   const a = hello(relay, ['public.posts']);
-  assertEq(a.socket.of('ready')[0].heartbeat, 30, 'ready announces it');
-  await sleep(100);
+  assertEq(a.socket.of('ready')[0].heartbeat, 150, 'ready announces it');
+  await sleep(500);
   const beats = a.socket.of('position').length;
   assert(beats >= 2, `positions while nothing happens (${beats})`);
   // A busy connection carries no extra frames: each frame resets the clock.
+  // The frames span more than one heartbeat, or nothing was proven.
   const b = hello(relay, ['public.posts']);
-  for (let i = 0; i < 6; i++) {
+  const busy = performance.now();
+  for (let i = 0; i < 30; i++) {
     await commit(relay, `0/${(0x200 + i).toString(16)}`, [insert(posts, i)]);
     await sleep(10);
   }
+  assert(performance.now() - busy > 150, 'the frames outlast a heartbeat');
   assertEq(b.socket.of('position'), [], 'none between frames 10 ms apart');
   // Gone: its heartbeat stops with it.
   a.handlers.closed();
   const before = a.socket.sent.length;
-  await sleep(80);
+  await sleep(200);
   assertEq(a.socket.sent.length, before, 'a closed connection hears nothing');
   relay.close();
 });

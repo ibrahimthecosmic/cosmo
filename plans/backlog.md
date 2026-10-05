@@ -77,6 +77,12 @@ The fourteenth round (B263–B278) landed 2026-10-05, after the thirteenth
   reason `AbortSignal.timeout` gives, and the lock is released once the first
   attempt logs its retry. Both files pass on Deno and Node, and on Node beside
   one busy loop per core.
+- **One more on main's CI (run 37275516335, `0b001df`):** `relay_test`'s B197
+  heartbeat test. Its busy connection's frames were 10 ms apart against a 30 ms
+  heartbeat, and the runner once took 30 ms between two of them, so a beat fell
+  in the gap. The heartbeat is now 150 ms, and the 30 frames are asserted to
+  outlast it. The test passes on Deno, Node and Bun, and 5 runs out of 5 on Node
+  beside two busy loops per core.
 - **Candidate:** when it recurs, read the step and assertion, then apply B151's
   recipe (`plans/history/backlog-landed.md`). Each wait in the test is a 2 s or
   5 s poll, so a refresh slowed by the runner's load is the first suspect. Also
