@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.15.0 — 2026-10-05
+
+The tenth to fourteenth assessments, B206–B278 (with B243 and B262). These need
+the driver fork's v3.8.13. Every artifact needs one `cosmo pull` and one
+`cosmo generate`; each round's upgrading note below says what else changes.
 
 The tenth assessment's findings (B208–B224). It followed one project through
 eleven migrations, with a build from before each change still running. It pulled

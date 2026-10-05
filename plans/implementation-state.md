@@ -27,18 +27,12 @@ contract, extension workloads, the 3am incident; B233–B242), the thirteenth (a
 patterns under races, porting from Drizzle, bulk data, Postgres beyond plain
 tables; B244–B259) and the fourteenth (randomized differential, porting from
 Kysely, many databases in one process, the docs executed; B263–B278) are built
-and merged, unreleased. `docs/compatibility.md` is the draft of what 1.0
+and released in v0.15.0. `docs/compatibility.md` is the draft of what 1.0
 promises, held by `tests/unit/surface_test.ts`.
 
-- **Latest release:** v0.14.0 (2026-10-01; B151–B205, rounds five to nine).
-  `CHANGELOG.md` is the record.
-- **Unreleased on `main`:** B206 and B207 (two test timing assumptions), and the
-  tenth to fourteenth rounds, B208–B278 (with B243 and B262; B260, B261 and B279
-  open), toward **v0.15.0** (B210, B213, B218, B226, B230, B231, B234, B235,
-  B236, B237, B239, B250, B251, B252, B263, B267, B271 and B278 change
-  behaviour; `CHANGELOG.md` carries their upgrading notes, and every artifact
-  needs one `cosmo pull` + `cosmo generate`). It needs driver fork v3.8.13,
-  which is pushed and tagged.
+- **Latest release:** v0.15.0 (2026-10-05; B206–B278, rounds ten to
+  fourteen, with B243 and B262). `CHANGELOG.md` is the record; it needs driver
+  fork v3.8.13.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
   through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
@@ -46,32 +40,11 @@ promises, held by `tests/unit/surface_test.ts`.
 
 ## In flight
 
-Rounds ten to fourteen (B208–B278, with B243 and B262) are **merged into the
-local `main`** — **not pushed**; the user reviews and pushes. Round 14 merged
-2026-10-05. Gate at the merge: `test:coverage` (850 tests, 77 files 100%),
-`pnpm test` 1673/1673, `check`, `build`, `check:docs` (307 snippets) and
-`check:docs --run` (33 of 33 guides), `bench:types` (`createClient` ceilings
-raised for B271 to 100K and 58K), Bun 725/725, `test:workers`, the consumer
-compilers (TypeScript 5.9 + 7), upstream-Deno 2.9.7 lint + fmt clean. Open: B279
-(a durable-slot e2e step that timed out once under load), B260 (tenant scopes —
-**specified**, `specs/tenant-scopes.md`, with the user's decisions; built in a
-fresh session) and B261 (the blog's partial slug index, at the v0.15.0 re-pin).
-After the push: pg-matrix, then v0.15.0. The round probes stay until the push:
-`probe/round10/`, `probe/round12/` (`cosmo_probe_r12_{plans,ext,spec}`),
-`probe/round13/` (`cosmo_probe_r13_{app,drz,drz2,bulk,pg}`) and `probe/round14/`
-(`cosmo_probe_r14_{diff,ky,ma,mb,docs}`).
-
-## Next
-
-Push `main`, then cut v0.15.0 (below; run `pg-matrix` first — round 14's new e2e
-files, `shared_database_test.ts` and `many_clients_test.ts`, have run on 18
-only). The re-pin commit after the tag carries B261. After the push, drop
-`probe/round10/`, `probe/round12/`, `probe/round13/` and `probe/round14/` with
-their scratch databases (`cosmo_probe_r10_{evo,sq,prisma}`,
-`cosmo_probe_r12_{plans,ext,spec}`, `cosmo_probe_r13_{app,drz,drz2,bulk,pg}`,
-`cosmo_probe_r14_{diff,ky,ma,mb,docs}`). Then B260's four-stage build
-(`specs/tenant-scopes.md` "Build plan"), toward v0.16.0 (it bumps the artifact
-to format 3). Before 1.0, confirm the policy lines `docs/compatibility.md`
+v0.15.0 is tagged and pushed (2026-10-05). In this pass: B261 (the blog's
+partial slug index, the re-pin commit after the tag), B279 (the durable-slot
+step that timed out once under load) and B260 (tenant scopes,
+`specs/tenant-scopes.md`, four stages) toward v0.16.0 — it bumps the artifact
+to format 3. Before 1.0, confirm the policy lines `docs/compatibility.md`
 states on the user's behalf (a support window narrows only in a major).
 
 ## Cutting a release
@@ -117,7 +90,7 @@ states on the user's behalf (a support window narrows only in a major).
   errors.
 - **Node** ≥ 26 (`node --test` over `.ts` with default type stripping).
   `pnpm test` needs the same Postgres and `deno` on PATH (emitted-code checks).
-- **Bun** for the unit suite: `bun test --timeout 30000 tests/unit/`.
+- **Bun** for the unit suite: `bun test --timeout 120000 tests/unit/`.
 - Deno and Node runs share the `cosmo_e2e_*` names, and so do two agents on one
   container — run gates one after another, never side by side.
 - CI runs mostly on `khidmat`, a self-hosted machine (the header of
