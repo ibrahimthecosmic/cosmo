@@ -44,9 +44,9 @@ cause attached.
   starts on the first live query; there is nothing to warm that a first query
   does not.
 - **No reuse after `$disconnect`.** A disconnected client is finished; make a
-  new one. Plain queries on a URL client fail with the driver's own
-  `CONNECTION_ENDED` — not wrapped: it is not one of the SQLSTATE classes
-  `errors.md` maps, so it passes through like every other driver error.
+  new one. Plain queries on a URL client fail with a `ConnectionError` whose
+  `code` is the driver's `CONNECTION_ENDED` (`errors.md`, B298; it passed
+  through as the driver's own error before).
 - **No suppression of the first error.** An outage still degrades liveness
   (results lag until the stream is back), so it is still reported — once.
 
@@ -174,16 +174,16 @@ rejection that ends a server process for a condition it can recover from.
 
 ## Decisions
 
-| Decision          | Choice                                             | Why                                                                                                       |
-| ----------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| Name              | `$disconnect(options?)`                            | The `$` prefix is the client's non-model namespace; `durable-slots.md` already referred to it.            |
-| Ownership         | End what cosmo created, never the caller's         | A caller's instance may serve their own queries and subscribers; the URL form is the only one cosmo owns. |
-| Instance stream   | Unsubscribe, do not end                            | The fork's stream belongs to the instance; ending it would break the caller's later `subscribe`.          |
-| Durable slot      | Kept                                               | Durability is the point; removal is an operator action (`--drop-slot`).                                   |
-| After disconnect  | New live queries throw; plain queries pass through | One loud cosmo rule where cosmo is the actor; the driver's `CONNECTION_ENDED` where the pool is.          |
-| `timeout`         | Milliseconds, forwarded to `end({ timeout })`      | Every cosmo knob is milliseconds; a hung statement must not hang shutdown.                                |
-| Errors per outage | Exactly one, cosmo-worded, `cause` attached        | Two raw driver messages per blip is noise; zero hides degraded liveness; the cause keeps the diagnosis.   |
-| Recovery signal   | `data`, no new event kind                          | The emit contract is closed (`subscriptions.md`); a refresh is what recovery means.                       |
+| Decision          | Choice                                        | Why                                                                                                       |
+| ----------------- | --------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Name              | `$disconnect(options?)`                       | The `$` prefix is the client's non-model namespace; `durable-slots.md` already referred to it.            |
+| Ownership         | End what cosmo created, never the caller's    | A caller's instance may serve their own queries and subscribers; the URL form is the only one cosmo owns. |
+| Instance stream   | Unsubscribe, do not end                       | The fork's stream belongs to the instance; ending it would break the caller's later `subscribe`.          |
+| Durable slot      | Kept                                          | Durability is the point; removal is an operator action (`--drop-slot`).                                   |
+| After disconnect  | New live queries throw; plain queries reject  | One loud cosmo rule where cosmo is the actor; a `ConnectionError` (`CONNECTION_ENDED`) where the pool is. |
+| `timeout`         | Milliseconds, forwarded to `end({ timeout })` | Every cosmo knob is milliseconds; a hung statement must not hang shutdown.                                |
+| Errors per outage | Exactly one, cosmo-worded, `cause` attached   | Two raw driver messages per blip is noise; zero hides degraded liveness; the cause keeps the diagnosis.   |
+| Recovery signal   | `data`, no new event kind                     | The emit contract is closed (`subscriptions.md`); a refresh is what recovery means.                       |
 
 ## Edge cases
 
@@ -247,8 +247,8 @@ rejection that ends a server process for a condition it can recover from.
   next `subscribe()`.
 - **`metadata.md`**: `createClient` samples may show the shutdown line; no
   artifact change.
-- **`errors.md`**: the pass-through rule for unmapped driver errors covers
-  `CONNECTION_ENDED` after disconnect.
+- **`errors.md`**: `CONNECTION_ENDED` after disconnect is a `ConnectionError`
+  (B298); it was the pass-through rule's until then.
 
 ## Out of scope
 
@@ -269,13 +269,13 @@ rejection that ends a server process for a condition it can recover from.
   step 1 — the `LiveContext` is the natural home).
 - Acceptance (e2e, `lifecycle_test.ts`): URL client — subscriptions emit
   `destroy`, a durable slot stays in `pg_replication_slots` and goes inactive, a
-  plain query afterwards fails with the driver's `CONNECTION_ENDED`, a live
-  query afterwards throws the cosmo error, a second `$disconnect` is a no-op,
-  `timeout` is accepted; instance client — after `$disconnect` the caller's pool
-  still answers a plain query and the slot stays active until the caller's
-  `sql.end()`; `$disconnect` before any live query. One error per outage: the
-  existing walsender-kill steps (live and durable suites) assert exactly one
-  `error` per subscription, the cosmo wording, and the driver error as `cause`.
-  Coverage gate unchanged.
+  plain query afterwards fails with `CONNECTION_ENDED` (a `ConnectionError`
+  since B298), a live query afterwards throws the cosmo error, a second
+  `$disconnect` is a no-op, `timeout` is accepted; instance client — after
+  `$disconnect` the caller's pool still answers a plain query and the slot stays
+  active until the caller's `sql.end()`; `$disconnect` before any live query.
+  One error per outage: the existing walsender-kill steps (live and durable
+  suites) assert exactly one `error` per subscription, the cosmo wording, and
+  the driver error as `cause`. Coverage gate unchanged.
 - Node smoke: a script that subscribes, disconnects, and returns from its top
   level exits on its own — no `process.exit`.

@@ -109,6 +109,37 @@ same text. Two additions:
 `docs/observability.md` "Tracing a statement to its code" carries the EXPLAIN
 recipe over an event's `sql` and `params`.
 
+### Async context and call sites (B292, B298; decided 2026-10-06)
+
+Tracing (OpenTelemetry's Node context manager), request loggers and "current
+user / tenant" helpers read the request from `AsyncLocalStorage`. The contract:
+
+- **A direct call's hook event and error** run in the caller's context: the
+  statement is awaited inside the caller's async chain. A mapped error is built
+  there (`runStatement`), so its stack carries the caller's frame.
+- **Live work runs in the client's context.** The replication stream starts on
+  the first subscription and outlives it; it is started in the async context of
+  the `createClient` call (captured by `AsyncLocalStorage.snapshot()`,
+  `src/runtime/async-context.ts#captureContext`, a pass-through where the
+  runtime has none). Every refresh a change schedules — one this client's own
+  write caused included — enters that context, so its hook event is the
+  client's, never the request's that subscribed first (which, before, parented
+  every refresh in a trace and kept that request's context alive for the
+  stream's lifetime). A refresh the subscriber asks for (the initial run,
+  `reload()`, `patch()`, page navigation) runs in the asker's.
+- **A subscription's listeners run in its subscriber's context**: every event it
+  emits (`data`, `delta`, `patch`, `loading`, `error`, `destroy`) enters the
+  context the subscription was created in, whichever context the refresh behind
+  it ran in. The subscription keeps that context reachable while it lives.
+- **A connection failure is a `ConnectionError`** (`errors.md` "Connection
+  failures"), built at the call: the driver's socket error has only `node:net`
+  frames, and grouped every outage as one issue with no call site.
+- **`$transaction` keeps its caller.** The callback runs inside the driver's
+  `BEGIN`, so an error's async chain leads back to the driver; the callback and
+  batch forms append the frames of the code that called `$transaction` to a
+  failure's stack (captured at entry, rendered only on a failure, once per error
+  object). A non-`Error` rejection is left alone.
+
 ### `toSQL()`
 
 `QueryPromise<R>` gains

@@ -526,6 +526,29 @@ export class TransactionAbortedError extends DatabaseError {
   }
 }
 
+/** A statement that got no answer because its connection did not (B298):
+ * the socket or DNS failed (`ECONNREFUSED`, `ENOTFOUND`, `ECONNRESET`, …),
+ * the driver lost or ended its connection (`CONNECTION_CLOSED`,
+ * `CONNECTION_ENDED`, `CONNECT_TIMEOUT`), or the server said the node is
+ * going (SQLSTATE class 08, `57P01`–`57P03`). `code` is the errno, the
+ * driver's code or the SQLSTATE the driver's error carried, and `cause` is
+ * that error. Raised where the caller awaited the statement, so its stack
+ * names the call site — the driver's own error has only socket frames — and
+ * its message names the model and verb. Not retryable as such: whether a
+ * write that lost its connection committed is unknown. */
+export class ConnectionError extends DatabaseError {
+  override name = 'ConnectionError';
+  constructor(options: DatabaseErrorOptions & { code: string }) {
+    super({
+      ...options,
+      message: options.message ??
+        `cosmo: ${
+          options.model ?? 'the database'
+        }: the connection failed (${options.code})`,
+    });
+  }
+}
+
 /** SQLSTATE 55000 on a materialized view created `WITH NO DATA` and never
  * refreshed: the model's own `$refresh()` is the fix, so the message names
  * it (B118). Any other 55000 (object not in prerequisite state) passes

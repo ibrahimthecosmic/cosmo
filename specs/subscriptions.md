@@ -766,6 +766,9 @@ alone, as a unique selector.
   this spec induces; both go through the probe → fix → pin loop.
 - Internal walker/scheduler structure (timer wheel vs. sorted deadlines, refresh
   queue) is unconstrained; only the pacing contract is.
+- Async context (B292): the stream and every refresh a change schedules run in
+  the `createClient` call's async context, and each subscription's events in the
+  context it was created in (`observability.md` "Async context and call sites").
 - Delta emissions add no statement and no round trip: the diff is computed from
   the payload the finish just produced and the keys captured before `runCustoms`
   stripped the injected ones. `src/client/subscription.ts` owns it

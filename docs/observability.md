@@ -154,6 +154,26 @@ over every matching row ahead of a `Limit` (no index in the order's columns and
 directions), and `loops=` in the thousands on a lateral (an include running per
 row of a set larger than the page).
 
+## Request context, traces and stacks
+
+Tracing and request-scoped logging read the current request from
+`AsyncLocalStorage` (OpenTelemetry's Node context manager does). cosmo keeps
+each piece of work in the context it belongs to:
+
+- A query's hook event and its error belong to the code that awaited it, and the
+  error's stack names that code — a connection failure too, as a
+  `ConnectionError` ([errors](errors.md)), where the driver's own error had only
+  socket frames.
+- A live query's refreshes are the client's work: they run in the context of the
+  `createClient` call, not in that of whichever request subscribed first.
+- A subscription's listeners run in the context it was created in: a `data`
+  listener that asks "who is the current user?" gets the subscriber.
+- A failure inside `$transaction` carries the frames of the code that called
+  `$transaction`, beside the callback's own.
+
+Create the client at startup, outside any request, and its refreshes start no
+span of any request's.
+
 ## Server notices
 
 Postgres sends `NOTICE` and `WARNING` messages alongside results:

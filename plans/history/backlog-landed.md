@@ -9,6 +9,432 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Randomized writes, a team on one schema, observability in production (assessment 2026-10-06, sixteenth round; landed 2026-10-06)
+
+Three lenses, run inline against the `cosmo-postgis` container (PG 18). Probes
+are in `probe/round16/` (git-excluded). The scratch databases are
+`cosmo_probe_r16_writes` and `cosmo_probe_r16_team_{a,b,ci}`.
+
+- **Randomized writes.** Round 14's differential, aimed at the write compiler
+  (`probe/round16/writes/run.ts` + `ref.ts`).
+  - **Schema:** six tables covering every relation kind: a nullable and a NOT
+    NULL `HasMany`, a `HasOne`, nullable and required `BelongsTo`s, and a
+    many-to-many with a join column.
+  - **Generator:** a seeded PRNG builds `create` / `update` / `upsert` /
+    `delete` / `createMany` / `updateMany` / `deleteMany` calls. They carry
+    nested `create`, `connect`, connect-or-create, `set`, `disconnect`, `update`
+    and `delete`; scalar ops; and relation filters. The bulk verbs also run as
+    `stream: true`, with and without `continueOnError`.
+  - **Reference:** an in-memory interpreter of the documented semantics: filter
+    ops see the pre-call snapshot, two ops on one row refuse, and FK actions
+    apply.
+  - **Checks on every call:**
+    - the database state equals the reference;
+    - the returned row and its includes equal the reference;
+    - a call that throws leaves the database untouched;
+    - the error class matches.
+
+  About 4,000 calls over 17 seeds.
+
+  - **Held:** single-statement atomicity (no failed call changed state outside
+    B290's leaks), every scalar op, relation filters with `some` / `every` /
+    `none`, FK cascades and set-null, counts, stream rows and `continueOnError`
+    survivors.
+  - **The yield:** the conditional halves of a payload (B290), through-relation
+    ops on one join row (B291), and two intake gaps (B295, B296).
+- **A team on one schema.** A scratch git repo: `main` holds `users`. Branch B
+  (`tags` + `users.bio`, migration timestamped 09:00) and branch A (`posts`,
+  12:00) each migrate their own dev database and register their model. A merges
+  first.
+  - **Held:**
+    - Resolving by regeneration works: `migrate`'s pull and `generate` overwrite
+      the conflicted files, markers and all.
+    - A fresh CI database applies the merged history in order.
+    - CI's `migrate` then `generate --check` catches a hand-resolved base file.
+  - **The yield:** the late merge (B293), one dev database across branches
+    (B294) and what the docs leave unsaid (B297).
+- **Observability in production.** `onQuery` under `AsyncLocalStorage` (the
+  mechanism OpenTelemetry's Node context manager uses) on Node and Deno. Also
+  error stacks as Sentry sees them, the hook's price, and a throwing hook.
+  - **Held:**
+    - The hook runs in the awaiting caller's context: plain reads, errors, three
+      concurrent requests on a pool of one, both `$transaction` forms, and
+      streams.
+    - A hook (none, no-op, 1% sampled, or reading every field) adds nothing
+      measurable to a ~0.5 ms query.
+    - A throwing hook becomes the live query's `error` event, and refreshes
+      continue.
+    - A direct call's mapped error keeps the caller's frame through cosmo's
+      async chain.
+    - `replica` and `client` are on every event.
+  - **The yield:** live work runs in the first subscriber's context (B292), and
+    two lost call sites (B298).
+
+### B290 — a create that does not run still runs the writes nested under it (landed 2026-10-06)
+
+- **Where from:** the randomized-writes lens. The first seed found an `upsert`
+  that took its update branch and still inserted the labels nested under its
+  `create` branch. Isolated cases are in `probe/round16/writes/upsert.ts`,
+  `guards.ts`, `guards2.ts` and `coc.ts`.
+- **What a user hits:** a payload has conditional halves:
+  - `upsert`'s `update` / `create`;
+  - connect-or-create's `create`, which runs only when the connect misses;
+  - a `skipDuplicates` row, which may be skipped.
+
+  Some writes nested under a half that does not run happen anyway (verified on
+  PG 18):
+  - **`upsert`, the update branch taken.** The create branch still runs:
+    - its through `create`'s far rows (`label` rows, no join row);
+    - its through connect-or-create's creates;
+    - a `BelongsTo` `create` two levels down, under a `HasMany` `create`
+      (`Comments.create.data[0].Post.create` inserts the post).
+  - **`upsert`, the create branch taken.** The update branch still runs:
+    - its through `create`;
+    - a `BelongsTo` or through connect-or-create whose connect misses, which
+      inserts its row.
+  - **Connect-or-create whose connect hits** (`HasMany` or `BelongsTo`):
+    - the skipped create's nested through `create` inserts its far rows;
+    - the skipped create's nested `connect` is still checked. A missing target
+      throws `NotFoundError` and rolls back a call that should have succeeded.
+  - **`skipDuplicates`** (nested `HasMany` `create`, and `createMany`): a
+    skipped row's nested through far rows are inserted. Under `createMany`, a
+    `BelongsTo` parent it created is kept, because a parent is inserted before
+    the child that conflicts.
+  - **Held:** `HasMany` / `HasOne` creates and a depth-1 `BelongsTo` create
+    under an untaken branch, and a top-level through connect-or-create that
+    hits.
+
+  The orphans are silent: no error, and the returned row looks right. With
+  unique columns in the far rows, a later legitimate create can fail on a row
+  nobody meant to write.
+- **Why (likely):** `createChain` takes `guards` (the condition its insert runs
+  under), but the guard reaches only the chain's own insert and some of its
+  direct children. A through relation's far row is created by its own
+  `createChain` call (`mutate.ts`, the through `create` / `connectThrough`
+  paths) that is passed `onConflictNothing` but never the parent's guards. A
+  nested `connect`'s must-match check is raised in the close regardless of
+  whether its parent row was written.
+- **Candidate fix:** thread the enclosing guard through every nested write and
+  check a chain builds. Whatever a create's children do (a far-row insert, a
+  join insert, a parent `BelongsTo` create, a must-match check) runs under "the
+  parent row was written": `exists (select 1 from <parent cte>)`, or the
+  parent's guard conjoined. For `skipDuplicates`, a child under a skippable row
+  can key off the row's `RETURNING` (empty when skipped). A `BelongsTo` parent
+  created _before_ its skippable child is the one shape a single statement
+  cannot condition. Either refuse `BelongsTo` `create` under `skipDuplicates`
+  (connect-or-create says the same thing without the orphan), or document the
+  orphan.
+  - **Pins:** each shape above in `write_integrity_test.ts`, plus run.ts's
+    generator promoted to an e2e randomized suite over the probe schema (round
+    14's read differential did the same).
+- **Decision for the user:** under `skipDuplicates`, refuse a `BelongsTo`
+  `create`, or keep the parent and say so.
+- **Landed (2026-10-06):** `mutate.ts#createChain` computes the gate a row's
+  insert runs under (its guards, and a row in every parent CTE it copies keys
+  from) and hands it to the writes made before the insert: a `BelongsTo`
+  parent's create, and `resolveConnect`, which gates its must-match check and
+  its connect-or-create's create on it. The children of a create that copy no
+  key from it — a through relation's far rows (create, connect-or-create) — are
+  guarded by `exists (select 1 from <root>)`, on the create and the update side
+  (`applyUpdateRelationOp`'s `written`); the update side's `BelongsTo` connect
+  is resolved after `sel` now, under a row in it. `compileUpsert`'s create-side
+  `gateChecks` went (the gate covers it). Decision (user, 2026-10-06): refuse a
+  `BelongsTo` `create` under `skipDuplicates` (`createChain` refuses it,
+  pointing at connect-or-create). Pins: `write_differential_test.ts`, five steps
+  over every shape above, and the differential itself promoted from
+  `probe/round16/writes/run.ts` (8 seeds × 150 calls, 13 s;
+  `write_differential_ref.ts` is the reference model) with the generator's three
+  `KNOWN` workarounds gone. Found on the way, and fixed: an `upsert`'s two
+  branches paired as overlapping writes (writes carry a `branch`; a connect's
+  pick holds rows only where its parent CTE has one), which the differential hit
+  once its upsert generated full nested payloads on both branches. One SQL pin
+  moved (a through `set`'s check is gated on its parent row), and two
+  overlap-pick pins. 70 seeds × 250 calls of the probe agree.
+
+### B291 — through-relation ops that reach one join row give the plan's answer (landed 2026-10-06)
+
+- **Where from:** the randomized-writes lens, seed 14. Isolated in
+  `probe/round16/writes/setdisc.ts`.
+- **What a user hits:** on a many-to-many (`post_label` with a `pinned` column),
+  two ops of one payload reaching the same join row neither refuse nor follow
+  the documented order (set, disconnect, connect, create, update, delete):
+  - `set: [l1, l2], disconnect: { id: 1 }` keeps l1, but its join row was
+    deleted and re-inserted: **`pinned: true` silently becomes the default**.
+  - `set: [], connect: [l1]` leaves **no** members. The documented order says
+    `[l1]`.
+  - `connect: [l1]` with `disconnect` or `delete` of l1 removes it, with no
+    refusal.
+
+  The same pairs on a `HasMany` refuse with "`Comments.set` and
+  `Comments.disconnect` both reach comment id 1" (B123).
+- **Why:** B123's overlap check compares the rows two write CTEs _meant_ to
+  reach, and excepts inserts ("a statement cannot see its own inserts"). A
+  through `set` / `connect` is an `insert … on conflict do nothing` into the
+  join table. Against an existing row it is a write to that row in all but name,
+  and whether it lands depends on whether the sibling delete ran first.
+- **Candidate fix:** treat a join-table `insert … on conflict do nothing` whose
+  key already exists in the pre-call snapshot as reaching that row for B123.
+  Then `set` keeping l1 beside a `disconnect` of l1 refuses, as on `HasMany`.
+  `set: [] + connect` is the one combination with an obvious meaning; either
+  refuse it too (simplest, consistent) or compile `set`'s detach to spare the
+  `connect` list. The `pinned` reset goes away with the refusal.
+- **Decision for the user:** refuse every overlapping pair (recommended), or
+  give `set` + `connect` the documented order.
+- **Landed (2026-10-06):** decision (user): refuse every overlapping pair. A
+  through `set` / `connect` join insert records its write with a label and a
+  pick — the existing join rows from this parent to the resolved target
+  (`insertJoinRow`'s `reach`) — and `addOverlaps` pairs such a link only with a
+  delete (`disconnect`, `delete`, `set`'s detach): beside an update of the link
+  it changes nothing, and two links never conflict. `set`'s detach and its links
+  share a group (disjoint by construction). Pins: `write_differential_test.ts`
+  "B291" (the four pairs refuse and write nothing; `set` beside a join update
+  runs; a link of an unlinked row beside a disconnect of another runs).
+
+### B292 — live refreshes and every subscriber's listeners run in the first subscriber's async context (landed 2026-10-06)
+
+- **Where from:** the observability lens (`probe/round16/obs/ctx.ts`, `ctx3.ts`;
+  Node 26 and Deno, `AsyncLocalStorage`).
+- **What a user hits:** OpenTelemetry's Node context manager, pino's request
+  loggers, nestjs-cls and hand-rolled "current user / current tenant" helpers
+  all read the request from `AsyncLocalStorage`. With three subscriptions
+  started in three requests (userA on `post`, userB on `author`, userC on
+  `comment`):
+  - A change on any table refreshes in **userA's** context. The `onQuery` event,
+    the `data` listener of userB's and userC's subscriptions, and every later
+    refresh, hours later, all run there.
+  - In a trace, every live refresh is a child of userA's long-finished request
+    span. In logs, it carries userA's request id.
+  - Code that asks "who is the current user/tenant?" inside a `data` listener
+    gets userA, a cross-tenant confusion when the app relies on that answer.
+  - The stream keeps userA's context object reachable for its lifetime.
+
+  A refresh caused by this client's own write runs in the writer's context
+  instead (the self-write path), so it lands in the writer's trace. That is
+  defensible as "caused by", but it is not the subscriber's.
+- **Why:** the live engine starts the replication stream lazily, on the first
+  subscription, inside that caller's context. Every callback the stream later
+  fires (decode, match, refresh, emit) inherits it, as `AsyncLocalStorage`
+  propagates through everything scheduled from there.
+- **Candidate fix:** run the live engine's background work in the context of
+  `createClient`, not of whichever request happened to start it. Capture it at
+  `createClient` (`AsyncLocalStorage.snapshot()` / `AsyncResource.bind`, behind
+  a `src/runtime/` adapter with a pass-through fallback where `node:async_hooks`
+  is absent) and enter it for the stream's callbacks and the refresh scheduler.
+  Optionally, give each subscription the context it was created in for its own
+  `data` / `error` emits. That makes userB's listener see userB, which is what
+  an app reading request context there expects.
+  - **Pins:** the three-subscriber probe as an e2e test, on Node and Deno.
+- **Decision for the user:** should a subscription's listeners run in their
+  subscriber's context (recommended; refreshes themselves in the client's), or
+  should everything run in the client's?
+- **Landed (2026-10-06):** decision (user): listeners in the subscriber's
+  context, refreshes in the client's.
+  `src/runtime/async-context.ts#captureContext` wraps
+  `AsyncLocalStorage.snapshot()` (Node, Deno 2.9, Bun and flow all have it; a
+  pass-through without `node:async_hooks`). `LiveEngine` captures the
+  `createClient` context and starts the transport and every scheduled refresh
+  (`schedule`'s timer) in it; `BaseLive` captures its creator's and sends every
+  event through `send`, since tseep swaps `emit` as an instance property. An
+  explicit ask (initial run, `reload()`, `patch()`, navigation) runs in the
+  asker's. Pins: `observability_test.ts` "B292" (three subscribers in three
+  contexts, raw writes on three tables, then a self-write in a fourth; fails
+  without the fix), the pass-through in `transaction_test.ts`.
+
+### B293 — a late-merged migration has no supported path (landed 2026-10-06)
+
+- **Where from:** the team lens (`probe/round16/team/scenario.sh`).
+- **What a user hits:** two PRs each add a migration. B was started first, so
+  its timestamp sorts earlier, but A merges and deploys first.
+  - **Every environment that ran A:** B is `out-of-order`. `migrate` exits 4
+    ("integrity check failed"), and the documented CI recipe's
+    `1) cosmo migrate` branch fails on it. The only remedy the docs give is
+    `--allow-out-of-order`.
+  - **The usual team fix:** re-time B's file before merging (rename to a later
+    timestamp). That breaks B's author: on their dev database the old name
+    becomes `missing` and the new one `pending`. `migrate` re-runs the SQL and
+    fails (`relation "tags" already exists`), and `--repair` does nothing ("no
+    modified files").
+- **Why:** the ledger identifies a file by name only. The sha256 it already
+  stores is used for `modified`, not to recognize the same file under a new
+  name.
+- **Candidate fix:**
+  - **Rename detection:** a `pending` file whose checksum equals a `missing`
+    ledger row's (one-to-one, same project) is that file renamed. `migrate`
+    re-records the row under the new name in a transaction, prints
+    `renamed <old> → <new>`, and runs nothing; `status` reports it as `renamed`.
+  - **`cosmo migrate retime <file>`:** renames a file to now and makes the local
+    ledger follow, refusing a file the ledger shows as applied anywhere but
+    here.
+  - **Docs:** a "Late merges" paragraph in `docs/migrations.md`: retime before
+    merging; `--allow-out-of-order` is for when the late file already deployed
+    somewhere.
+- **Decision for the user:** rename detection in the ledger, a `retime` command,
+  or both.
+- **Landed (2026-10-06):** decision (user): rename detection only, no `retime`
+  command. `planMigrations` moves a pending or out-of-order file whose checksum
+  is exactly one missing row's (and exactly one unrecorded file's) to
+  `plan.renamed`; `applyMigrations` re-records those rows in one transaction
+  before anything else (dry run: `would record`), `status` lists `renamed` and
+  exits 1 until it is recorded, and `cosmo/migrate` reports `renamed` on both
+  results. Docs: "Working as a team" says to `git mv` before merging. Found on
+  the way: the squash test's "dump" was byte-identical to the file it replaced,
+  which is now a rename; the test's dump got a dump's header. Pins:
+  `migrate_test.ts` "a team on one schema" (rename, dry run, ambiguous bodies),
+  `migrate_api_test.ts` "a renamed file".
+
+### B294 — one dev database across branches: `migrate` pulls the other branch's schema into this checkout (landed 2026-10-06)
+
+- **Where from:** the team lens. Branch A was checked out against branch B's dev
+  database.
+- **What a user hits:** `migrate` warns that B's file is `missing`, applies A's,
+  then pulls. Branch A's working tree now carries:
+  - B's `tags` table and `users.bio` in `models.base.ts` and the cache;
+  - a `Tag` stub appended to the **user-owned** entry file.
+
+  `generate` then offers to register it. Committed by accident, CI catches it
+  (`migrate` on a fresh database re-pulls, and `generate --check` fails), but
+  only after review. There is no way back short of dropping the database by
+  hand: no down migrations (a non-goal), and no reset.
+- **Candidate fix:**
+  - **The pull guard:** when the ledger holds `missing` rows, the database is
+    ahead of this checkout. `migrate` then skips the auto-pull and says why
+    (`the database has migrations this checkout lacks (<files>); not pulling — reset it with cosmo migrate reset`).
+    `pull` itself warns with the same list.
+  - **`cosmo migrate reset`:** drop and recreate the schemas the ledger's
+    project owns (or the whole database with `--database`), re-apply every file,
+    then `seed` when `cosmo.json` names one. It refuses without `--force` unless
+    the URL's host is local, or behind an explicit `"dev": true` in
+    `cosmo.json`.
+- **Decision for the user:** do we want a `reset` command at all (Prisma's
+  `migrate reset`), and what guards it?
+- **Landed (2026-10-06):** decision (user): the pull guard and
+  `cosmo migrate reset`, refused without `--force` unless the host is this
+  machine. `migrate()` skips the pull hand-off when the run's ledger holds
+  missing rows (`aheadMessage`); `cosmo pull` warns with the same list
+  (`ledgerAhead`, silent when the check cannot run). `migrateReset` validates
+  the files, refuses a non-local host (`localUrl`: loopback names, no host, a
+  socket `host=`) or a ledger shared with another project, drops every
+  non-system schema and recreates `public` as `initdb` does (a `DO` block picks
+  the PG 15 form server-side), or with `--database` drops and creates the
+  database from `postgres`, then runs `migrate` (reconcile and hand-off) and the
+  configured seed (its metadata checked before anything drops). One existing
+  test left a ledger row whose file it deleted and so lost its pull hand-off; it
+  now removes the row. Pins: `migrate_test.ts` "a team on one schema" (the
+  guard, `pull`'s warning and its silent failure, reset, the public schema's
+  grant, `--database`, both refusals and `--force`, the seed).
+
+### B295 — a foreign-key column beside its relation in an `update` payload (landed 2026-10-06)
+
+- **Where from:** the randomized-writes lens. Isolated in
+  `probe/round16/writes/fkmix.ts`.
+- **What a user hits:**
+  - **`create`** refuses `authorId: 2` with `Author: { connect }`: "sets column
+    'author_id' both directly and through a relation".
+  - **`update` with `connect`:** the same pair throws a raw driver
+    `PostgresError: multiple assignments to same column "author_id"` (42601,
+    passed through as unknown), which is cosmo's invalid SQL surfacing.
+  - **`update` with a bare relation update:** `authorId: 2` with
+    `Author: { name }` silently updates the **new** parent. `authorId: null`
+    with it throws `NotFoundError` ("matched no row").
+- **Candidate fix:** refuse both mixes in `update` / `upsert` at intake, in
+  create's wording, before compiling. That gives one rule across verbs: a
+  foreign key is written one way per payload. `query-compilation.md` "Intake"
+  and `docs/querying.md`'s "Foreign keys are optional" paragraph should say so.
+- **Landed (2026-10-06):** `partitionData` refuses, for `verb === 'update'`
+  (update, upsert's update, nested updates), a `BelongsTo` relation beside a
+  scalar that is one of its local key props, whatever the relation holds: "post
+  update sets column 'author_id' both directly (`data.authorId`) and through a
+  relation (`data.Author`) — write a foreign key one way per payload".
+  `query-compilation.md` "Intake" and `docs/querying.md` say so. Pins:
+  `write_differential_test.ts` "B295" (three update shapes and an upsert).
+
+### B296 — a `HasMany` `connect` / `set` listing one row twice is refused with the wrong advice (landed 2026-10-06)
+
+- **Where from:** the randomized-writes lens. Isolated in
+  `probe/round16/writes/dupconn.ts`.
+- **What a user hits:**
+  `Posts: { connect: { where: [{ id: 1 }, { slug: 's1' }] } }` (the same post by
+  two selectors), or `set: [{ id: 1 }, { id: 1 }]`, throws "`Posts.connect` and
+  `Posts.connect` both reach post id 1; … split the call". Splitting a duplicate
+  is not a fix. The same list on a through relation is accepted and links the
+  row once. A list built from user input (tags picked twice) hits it naturally.
+- **Candidate fix:** de-duplicate inside one `connect` / `set` list (the same op
+  applying the same change twice is one change), as the through kind already
+  does. Keep the refusal for two _different_ ops. If de-duplication is rejected,
+  word the refusal as "listed twice in `Posts.connect`".
+- **Landed (2026-10-06):** de-duplicated. The plain entries of one listed
+  `connect` / `set` share an overlap group (`listOf`), so no pair within it is
+  checked, and `settleList` rewrites each entry's must-match check to read the
+  union of the list's `RETURNING`s (Postgres applies one of the two updates). A
+  connect-or-create entry stays ungrouped: its create would run beside the
+  update that lost. Pins: `write_differential_test.ts` "B296" (two selectors of
+  one row, a doubled `set`, a missing entry still failing, two different ops
+  still refusing).
+
+### B297 — what the docs leave unsaid for a team (landed 2026-10-06)
+
+- **Where from:** the team lens.
+- **What a user hits:** a merge of two independent model additions conflicts in
+  four files: the entry file, `models.base.ts`, `models.base.meta.json` and
+  `cosmo.metadata.json` (its `sourceHash` line always conflicts). Three are
+  generated, and nothing says not to hand-merge them. Separately, CI's check
+  that the committed base file matches the migrations is implicit: it relies on
+  `migrate` (which re-pulls) running before `generate --check` in the same job.
+- **Candidate fix:** a "Working as a team" section in `docs/migrations.md` or
+  `docs/schema-workflow.md` covering:
+  - resolve generated files by regenerating (merge the entry file and the SQL by
+    hand, then `cosmo migrate` + `cosmo generate`);
+  - late merges (B293);
+  - one dev database across branches (B294);
+  - the CI job: a fresh database, `migrate`, `generate --check`, then
+    `git diff --exit-code` so a stale base file fails by name.
+  - **Optionally:** `.gitattributes` `merge=ours` / `linguist-generated` lines
+    for the three generated files.
+- **Landed (2026-10-06):** `docs/migrations.md` "Working as a team": regenerate
+  the generated files (`--theirs`, `migrate --no-pull`, `pull`, `generate`), the
+  `linguist-generated` lines, late merges (B293), one dev database across
+  branches (B294), and the CI job with `git diff --exit-code`;
+  `docs/schema-workflow.md` points there.
+
+### B298 — two places an error loses its caller's frame (landed 2026-10-06)
+
+- **Where from:** the observability lens (`probe/round16/obs/stack.ts`, Node).
+- **What a user hits:** Sentry groups and links errors by their stack.
+  - **Held:** a direct call's mapped error shows the caller's frame through
+    cosmo's async chain (`signUpHandler`, `missingHandler`).
+  - **A connection failure** (`ECONNREFUSED`, passed through by contract) has
+    only `node:net` frames. Every outage groups as one issue with no call site,
+    and nothing names the model or verb (the `onQuery` event does).
+  - **Inside `$transaction`:** the callback's frame survives, but the frame of
+    the code that called `$transaction` is lost, because the transaction starts
+    eagerly on the driver's `begin`.
+- **Candidate fix:**
+  - **Connection failures:** wrap them in `runStatement` the way `mapError`
+    wraps server errors: a `ConnectionError extends DatabaseError` (the errno
+    `code` kept, `cause` the original), created where the caller's async chain
+    is still on the stack. That is a contract change to "What passes through"
+    (`errors.md`).
+  - **`$transaction`:** re-throw from `$transaction`'s own `await` (an
+    `Error.captureStackTrace` at entry, appended as `cause` or merged into
+    `stack`) so the caller's frame is present.
+- **Decision for the user:** wrap connection errors (a new class, a breaking
+  change to what passes through), or leave them and document the `onQuery` event
+  as the place their call site is recorded?
+- **Landed (2026-10-06):** decision (user): wrap.
+  `ConnectionError extends
+  DatabaseError` (exported, `docs/compatibility.md`),
+  built by `execute.ts#connectionLost` in `runStatement` for every shape
+  `isConnectionError` admits that no cosmo class already covers; `code` kept,
+  `cause` the driver's error, the message names `model.verb`, and
+  `isConnectionError` recognizes it for replica failover. `$transaction`'s
+  callback and batch forms capture the caller's frames at entry
+  (`Error.captureStackTrace`) and append them to a failure's stack once
+  (`withCaller`). `errors.md`, `client-lifecycle.md` (`CONNECTION_ENDED` after
+  disconnect), `observability.md`. Pins: `execute_test.ts` "B298" (every code
+  family, a bare errno object, the call site), `errors_test.ts` (a refused
+  port), `transaction_test.ts` "B298" (callback, batch, one copy, a non-Error),
+  `replicas_test.ts`.
+
 ## Tenant scopes attacked, job queues, the hot path under a profiler (assessment 2026-10-05, fifteenth round; landed 2026-10-05)
 
 Three lenses, run inline against the `cosmo-postgis` container (PG 18). Probes

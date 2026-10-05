@@ -38,6 +38,7 @@ import {
 } from './snapshot.ts';
 import { parseLsn } from './replicas.ts';
 import type { Warn } from './warnings.ts';
+import { captureContext } from '../runtime/async-context.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
@@ -331,6 +332,9 @@ export class LiveEngine {
   private refused: string | undefined;
   private active = 0;
   private readonly waiters: (() => void)[] = [];
+  /** The async context of the `createClient` call that built the engine
+   * (B292): the stream and the refreshes it schedules run there. */
+  private readonly owner = captureContext();
 
   constructor(sql: Sql, schema: RuntimeSchema, options: LiveOptions) {
     this.sql = sql;
@@ -690,10 +694,13 @@ export class LiveEngine {
    * failing (B149). New marks coalesce into it rather than bring it
    * forward: `markStale` returns while a timer is set. */
   private schedule(state: QueryState): void {
-    state.timer = setTimeout(() => {
-      state.timer = undefined;
-      this.launch(state);
-    }, retryDelay(state.query.throttle, state.failures));
+    // A change-driven refresh is the client's work, not the request's that
+    // happened to write or subscribe first (B292).
+    state.timer = setTimeout(() =>
+      this.owner(() => {
+        state.timer = undefined;
+        this.launch(state);
+      }), retryDelay(state.query.throttle, state.failures));
   }
 
   /** Start a refresh with nothing awaiting it. `refresh()` never throws by
@@ -957,7 +964,9 @@ export class LiveEngine {
     onError: (error: Error) => void,
     recheck = false,
   ): void {
-    this.transport ??= this.start().catch((error: Error) => {
+    // The stream outlives the subscribe that starts it: everything it fires
+    // runs in the client's async context (B292).
+    this.transport ??= this.owner(() => this.start()).catch((error: Error) => {
       this.options.counters.live.setupFailures++;
       const setup = setupError(error);
       if (setup === undefined) {

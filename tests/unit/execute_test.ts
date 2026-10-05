@@ -17,7 +17,9 @@ import {
 import type { CompiledMutation } from '../../src/client/mutate.ts';
 import {
   ConcurrencyError,
+  ConnectionError,
   CosmoError,
+  DatabaseError,
   NotFoundError,
   QueryTimeoutError,
   UniqueViolationError,
@@ -353,4 +355,54 @@ test('execute: queryTimeout bounds a statement without a signal (B196)', async (
   refresh.settle([]);
   assertEq(await untimed, [], 'untimed runs past it');
   assertEq(refresh.calls, [], 'and never becomes cancellable');
+});
+
+test('execute: a connection failure becomes a ConnectionError at the call (B298)', async () => {
+  /** A statement whose connection fails with `raised`. */
+  const lost = (raised: unknown): Fragment =>
+    ({
+      then: (_ok: unknown, fail: (reason: unknown) => unknown) => fail(raised),
+    }) as unknown as Fragment;
+  async function signUpHandler(raised: unknown) {
+    return await runStatement(core, op, lost(raised));
+  }
+  const socket = Object.assign(
+    new Error('connect ECONNREFUSED 127.0.0.1:5499'),
+    { code: 'ECONNREFUSED', syscall: 'connect' },
+  );
+  const refused = await rejection(() => signUpHandler(socket));
+  assert(refused instanceof ConnectionError, 'the class');
+  assert(refused instanceof DatabaseError, 'a DatabaseError');
+  const error = refused as ConnectionError;
+  assertEq(error.code, 'ECONNREFUSED', 'the errno kept');
+  assertEq(error.cause, socket, 'the driver error as cause');
+  assertEq(error.model, 'post', 'the model');
+  assertEq(
+    error.message,
+    'cosmo: post.update: the connection failed — connect ECONNREFUSED 127.0.0.1:5499 (ECONNREFUSED)',
+    'the message',
+  );
+  assert(
+    error.stack!.includes('signUpHandler'),
+    `the call site: ${error.stack}`,
+  );
+  // A bare errno object (upstream Deno's EPIPE), the driver's own codes and
+  // the server's "node going" SQLSTATEs.
+  const bare = await rejection(() => signUpHandler({ code: 'EPIPE' }));
+  assertEq(
+    (bare as Error).message,
+    'cosmo: post.update: the connection failed — EPIPE (EPIPE)',
+    'no message',
+  );
+  for (
+    const code of ['CONNECTION_ENDED', 'CONNECT_TIMEOUT', '57P01', '08006']
+  ) {
+    const wrapped = await rejection(() =>
+      signUpHandler(Object.assign(new Error(code), { code }))
+    );
+    assertEq((wrapped as ConnectionError).code, code, code);
+  }
+  // Anything else is untouched.
+  const other = new Error('boom');
+  assertEq(await rejection(() => signUpHandler(other)), other, 'not a socket');
 });

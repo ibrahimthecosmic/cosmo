@@ -90,6 +90,13 @@ interface Write {
    * RETURNING rows: of two writes that reach one row, Postgres applies one
    * and the other's RETURNING silently lacks it. */
   pick?: string | (() => Fragment);
+  /** The entries of one listed op (`connect: { where: [a, b] }`) share a
+   * group: listing a row twice applies one change once (B296), so a pair
+   * within a group is no overlap. */
+  group?: number;
+  /** The upsert branch the write sits on: writes on the two branches
+   * never both run, so they are no overlap. */
+  branch?: 'update' | 'create';
 }
 
 /** A must-match condition the statement checks (specs/query-compilation.md
@@ -151,6 +158,8 @@ interface Chain {
   failures: Fragment[];
   details: (Fragment | undefined)[];
   races: Race[];
+  /** The last overlap group handed out (Write.group). */
+  groups: number;
 }
 
 export interface CompiledMutation {
@@ -187,6 +196,7 @@ function newChain(): Chain {
     failures: [],
     details: [],
     races: [],
+    groups: 0,
   };
 }
 
@@ -390,6 +400,29 @@ function partitionData(
     }
     if (model.shadowProps.has(prop)) partition.shadow.push([prop, value]);
     else partition.scalars.push([prop, value]);
+  }
+  // A foreign key is written one way per payload (B295): beside its
+  // relation's `connect` the column is assigned twice, and beside the bare
+  // relation update it says which parent that update reaches. A create
+  // refuses the same pair as it builds the row.
+  if (verb === 'update') {
+    for (const [prop, relation] of partition.relations) {
+      if (relation.kind !== 'belongsTo') continue;
+      const both = partition.scalars.find(([scalar]) =>
+        relation.pairs.some(([local]) => local === scalar)
+      );
+      if (both === undefined) continue;
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${model.key} update sets column '${
+          columnOf(model, both[0]).column
+        }' both directly (\`${
+          showPath([...at, both[0]])
+        }\`) and through a relation (\`${
+          showPath([...at, prop])
+        }\`) — write a foreign key one way per payload`,
+      });
+    }
   }
   return partition;
 }
@@ -725,7 +758,10 @@ function addRace(
 /** Resolve a to-one `connect: { where, create? }` into a CTE holding the
  * target row. Plain connect registers a must-match check and contributes a
  * root guard (so the dependent write never lands on a missing target);
- * connect-or-create unions the found row with a guarded insert. */
+ * connect-or-create unions the found row with a guarded insert. `gate` is
+ * what the dependent write itself runs under (B290): an upsert branch, a
+ * connect-or-create's miss, the parent row having been written. Neither the
+ * check nor the create holds where it does not. */
 function resolveConnect(
   ctx: Ctx,
   chain: Chain,
@@ -734,6 +770,7 @@ function resolveConnect(
   at: { where: Path; create: Path },
   label: string,
   guards: Fragment[],
+  gate: readonly Fragment[] = [],
 ): string {
   const { sql } = ctx;
   const scope = newScope(ctx, target);
@@ -752,6 +789,10 @@ function resolveConnect(
   );
   if (connect.create === undefined) {
     addCheck(ctx, chain, sel, 1, label, tenantHint(ctx, target));
+    const held = allOf(ctx, [...gate]);
+    if (held !== undefined) {
+      gateChecks(ctx, chain, chain.checks.length - 1, held);
+    }
     guards.push(sql`exists (select 1 from ${ident(sql, sel)})`);
     return sel;
   }
@@ -762,7 +803,7 @@ function resolveConnect(
     target,
     connect.create as Rec,
     at.create,
-    { guards: [sql`not exists (select 1 from ${ident(sql, sel)})`] },
+    { guards: [...gate, sql`not exists (select 1 from ${ident(sql, sel)})`] },
   );
   // Both branches are physical-order row sets (alias.* and RETURNING * both
   // expand in attnum order), so the positional union is safe.
@@ -812,6 +853,10 @@ interface CreateOptions {
   /** The polymorphic arms the row joins, and the relation that reaches it
    * (armStamps). */
   stamp?: Stamp;
+  /** A join row a `connect` / `set` links (B291): its `on conflict do
+   * nothing` is a write to the existing link it meets, for the overlap
+   * refusal — the op, and the existing links it would meet. */
+  reach?: { label: string; pick: () => Fragment; group?: number };
 }
 
 /** A row created through the inverse of a polymorphic belongsTo
@@ -896,6 +941,17 @@ function createChain(
   const { sql } = ctx;
   const partition = partitionData(ctx, model, data, 'create', at);
   const guards = [...(options.guards ?? [])];
+  const parents = options.parents ?? [];
+  // What this row's insert runs under — its guards, and a row in every
+  // parent it copies keys from. The writes made before the insert (a
+  // parent it creates, a connect it checks) hold under the same, or a row
+  // that is never written still writes them (B290).
+  const gate = [
+    ...guards,
+    ...parents.map((parent) =>
+      sql`exists (select 1 from ${ident(sql, parent.cte)})`
+    ),
+  ];
 
   // belongsTo halves feed the root's FK columns.
   const fkValues: [string, Fragment][] = [];
@@ -906,12 +962,22 @@ function createChain(
     const entry = op as
       | { create: Rec; connect?: undefined }
       | { create?: undefined; connect: { where: Rec; create?: Rec } };
+    // The parent is inserted before the row that may be skipped, and one
+    // statement cannot take it back (B290).
+    if (entry.create !== undefined && options.onConflictNothing === true) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath([...at, prop, 'create'])
+        }\`: a row \`skipDuplicates\` may skip cannot create its ${relation.target} — the ${relation.target} would be written either way. Use \`connect: { where, create }\`, which finds the ${relation.target} or creates it (specs/mutations.md)`,
+      });
+    }
     const source = entry.create !== undefined
       ? createChain(ctx, chain, target, entry.create, [
         ...at,
         prop,
         'create',
-      ], { guards: options.guards })
+      ], { guards: gate })
       : resolveConnect(
         ctx,
         chain,
@@ -920,6 +986,7 @@ function createChain(
         connectPaths([...at, prop, 'connect']),
         `${model.key}.${prop}`,
         guards,
+        gate,
       );
     for (const [localProp, targetProp] of relation.pairs) {
       fkValues.push([
@@ -967,7 +1034,6 @@ function createChain(
     columns.push(column);
     values.push(value);
   }
-  const parents = options.parents ?? [];
   parents.forEach((parent, index) => {
     for (const [childProp, parentProp] of parent.pairs) {
       const column = columnOf(model, childProp).column;
@@ -1051,10 +1117,16 @@ function createChain(
       sql`insert into ${target} (${colList}) ${select}${conflict} returning *`;
   }
   const root = addCte(ctx, chain, body);
+  const reach = options.reach;
   recordWrite(chain, model.meta.schema, model.meta.table, {
     cte: root,
     kind: 'insert',
     keyColumns: keyColumnsOf(model),
+    ...(reach === undefined ? {} : {
+      label: reach.label,
+      pick: reach.pick,
+      ...(reach.group === undefined ? {} : { group: reach.group }),
+    }),
   });
 
   // The i18n shadow row: create always writes exactly one translation row
@@ -1223,6 +1295,7 @@ function connectByFk(
   whereAt: Path,
   label: string,
   verb: 'connect' | 'set' = 'connect',
+  list?: Listed,
 ): string {
   const { sql } = ctx;
   const scope = newScope(ctx, target);
@@ -1252,12 +1325,14 @@ function connectByFk(
     kind: 'upsert',
     keyColumns: keyColumnsOf(target),
     label: opLabel(label, verb),
+    // Only where the parent row was written: an untaken upsert branch, or a
+    // create that did not run, reaches nothing.
     pick: () =>
-      pickOf(
-        ctx,
-        target,
-        (scope) => connectPreds(ctx, scope, relation, where, whereAt),
-      ),
+      pickOf(ctx, target, (scope) => [
+        ...connectPreds(ctx, scope, relation, where, whereAt),
+        sql`exists (select 1 from ${ident(sql, parentCte)})`,
+      ]),
+    ...(list === undefined ? {} : { group: list.group }),
   });
   const hints = [armHint(relation), tenantHint(ctx, target)].filter((hint) =>
     hint !== undefined
@@ -1272,7 +1347,47 @@ function connectByFk(
   );
   // With no parent row the root reports the miss, not the connect.
   gateChecks(ctx, chain, chain.checks.length - 1, parent);
+  list?.push({ cte, check: chain.checks.length - 1, where, whereAt, parent });
   return cte;
+}
+
+/** The entries of one listed `connect` / `set` by foreign key (B296). */
+type Listed = {
+  cte: string;
+  check: number;
+  where: Rec;
+  whereAt: Path;
+  parent: Fragment;
+}[] & { group: number };
+
+function listOf(chain: Chain): Listed {
+  return Object.assign([], { group: ++chain.groups });
+}
+
+/** A list that names one row twice — by two selectors, or by one written
+ * twice — applies one change once (B296). Of the two updates that reach
+ * the row Postgres applies one, so an entry's check reads the list's rows,
+ * not its own RETURNING. */
+function settleList(
+  ctx: Ctx,
+  chain: Chain,
+  target: RuntimeModel,
+  list: Listed,
+) {
+  if (list.length < 2) return;
+  const { sql } = ctx;
+  const rows = joinFragments(
+    ctx,
+    list.map((entry) => sql`select * from ${ident(sql, entry.cte)}`),
+    ' union all ',
+  );
+  for (const entry of list) {
+    const scope: Scope = { model: target, alias: '__r' };
+    chain.failures[entry.check] =
+      sql`(${entry.parent} and not exists (select 1 from (${rows}) as __r where ${
+        uniquePredicate(ctx, scope, entry.where, entry.whereAt)
+      }))`;
+  }
 }
 
 /** What a connect by FK addresses, beside the arm's SET: its unique row,
@@ -1305,11 +1420,44 @@ function insertJoinRow(
   targetCte: string,
   joinData: Rec | undefined,
   joinAt: Path,
-  options: { onConflictNothing?: boolean; linkOnce?: boolean } = {},
+  options: {
+    onConflictNothing?: boolean;
+    linkOnce?: boolean;
+    /** A `connect` / `set` link, which may meet an existing one (B291). */
+    reach?: { label: string; group?: number };
+  } = {},
 ): string {
   const through = modelOf(ctx, relation.through!);
   const target = modelOf(ctx, relation.target);
+  const reach = options.reach;
   return createChain(ctx, chain, through, joinData ?? {}, joinAt, {
+    ...(reach === undefined ? {} : {
+      reach: {
+        ...reach,
+        // The links the insert would meet: this parent's to this target.
+        pick: () =>
+          pickOf(ctx, through, (scope) => [
+            rowIn(
+              ctx,
+              scope,
+              through,
+              relation.pairs.map((
+                [localProp, throughProp],
+              ) => [throughProp, localProp] as [string, string]),
+              parentCte,
+              parentModel,
+            ),
+            rowIn(
+              ctx,
+              scope,
+              through,
+              relation.targetPairs!.map((pair) => [...pair]),
+              targetCte,
+              target,
+            ),
+          ]),
+      },
+    }),
     parents: [
       {
         cte: parentCte,
@@ -1372,6 +1520,10 @@ function applyCreateRelationOp(
 ): void {
   const target = modelOf(ctx, relation.target);
   const label = `${model.key}.${prop}`;
+  // A through relation's far rows are inserted before their join rows: they
+  // copy no key from the root, so they say outright that it was written
+  // (B290) — a skipped duplicate or an untaken branch writes nothing.
+  const written = [ctx.sql`exists (select 1 from ${ident(ctx.sql, root)})`];
 
   if (relation.kind === 'hasOne') {
     const entry = op as {
@@ -1406,6 +1558,7 @@ function applyCreateRelationOp(
       connect?: { where: Rec[]; create?: Rec[] };
     };
     if (entry.connect !== undefined) {
+      const list = listOf(chain);
       entry.connect.where.forEach((where, index) => {
         connectOrCreateByFk(
           ctx,
@@ -1420,8 +1573,10 @@ function applyCreateRelationOp(
           },
           connectPaths([...at, 'connect'], index),
           label,
+          list,
         );
       });
+      settleList(ctx, chain, target, list);
     }
     if (entry.create !== undefined) {
       entry.create.data.forEach((element, index) => {
@@ -1450,7 +1605,7 @@ function applyCreateRelationOp(
         ...at,
         'create',
         'relation',
-      ]);
+      ], { guards: written });
       insertJoinRow(
         ctx,
         chain,
@@ -1473,6 +1628,7 @@ function applyCreateRelationOp(
         entry.connect,
         connectPaths([...at, 'connect']),
         label,
+        written,
       );
     }
     return;
@@ -1490,6 +1646,7 @@ function applyCreateRelationOp(
     };
   };
   if (entry.connect !== undefined) {
+    const group = ++chain.groups;
     entry.connect.where.forEach((where, index) => {
       connectThrough(
         ctx,
@@ -1503,6 +1660,8 @@ function applyCreateRelationOp(
         },
         connectPaths([...at, 'connect'], index),
         label,
+        written,
+        group,
       );
     });
   }
@@ -1512,7 +1671,10 @@ function applyCreateRelationOp(
       const created = createChain(ctx, chain, target, element.relation, [
         ...elementAt,
         'relation',
-      ], { onConflictNothing: entry.create!.skipDuplicates });
+      ], {
+        onConflictNothing: entry.create!.skipDuplicates,
+        guards: written,
+      });
       insertJoinRow(
         ctx,
         chain,
@@ -1541,6 +1703,7 @@ function connectOrCreateByFk(
   connect: { where: Rec; create?: Rec },
   at: { where: Path; create: Path },
   label: string,
+  list?: Listed,
 ): void {
   const { sql } = ctx;
   if (connect.create === undefined) {
@@ -1554,6 +1717,8 @@ function connectOrCreateByFk(
       connect.where,
       at.where,
       label,
+      'connect',
+      list,
     );
     return;
   }
@@ -1587,11 +1752,10 @@ function connectOrCreateByFk(
     keyColumns: keyColumnsOf(target),
     label: opLabel(label, 'connect'),
     pick: () =>
-      pickOf(
-        ctx,
-        target,
-        (scope) => connectPreds(ctx, scope, relation, connect.where, at.where),
-      ),
+      pickOf(ctx, target, (scope) => [
+        ...connectPreds(ctx, scope, relation, connect.where, at.where),
+        sql`exists (select 1 from ${ident(sql, root)})`,
+      ]),
   });
   addRace(ctx, chain, target, connect.where);
   createChain(ctx, chain, target, connect.create, at.create, {
@@ -1612,6 +1776,8 @@ function connectThrough(
   connect: { where: Rec; create?: { relation: Rec; join?: Rec } },
   at: { where: Path; create: Path },
   label: string,
+  gate: readonly Fragment[],
+  group?: number,
 ): void {
   const target = modelOf(ctx, relation.target);
   const guards: Fragment[] = [];
@@ -1625,6 +1791,7 @@ function connectThrough(
     { where: at.where, create: [...at.create, 'relation'] },
     label,
     guards,
+    gate,
   );
   insertJoinRow(
     ctx,
@@ -1636,7 +1803,13 @@ function connectThrough(
     resolved,
     connect.create?.join,
     [...at.create, 'join'],
-    { linkOnce: true },
+    {
+      linkOnce: true,
+      reach: {
+        label: opLabel(label, 'connect'),
+        ...(group === undefined ? {} : { group }),
+      },
+    },
   );
 }
 
@@ -1757,6 +1930,8 @@ function mutateRows(
     claim?: Rec;
     /** The op, for the overlap refusal (B123). */
     label: string;
+    /** The overlap group of the op the action is part of (Write.group). */
+    group?: number;
   },
 ): RowMutation {
   const { sql } = ctx;
@@ -1771,32 +1946,6 @@ function mutateRows(
   const fkSets: [string, Fragment][] = [];
   const bareBelongsTo: [string, RuntimeRelation, Rec][] = [];
   const guards: Fragment[] = [];
-  for (const [prop, relation, op] of partition.relations) {
-    if (relation.kind !== 'belongsTo') continue;
-    const entry = op as Rec;
-    if ('connect' in entry) {
-      const target = modelOf(ctx, relation.target);
-      const resolved = resolveConnect(
-        ctx,
-        chain,
-        target,
-        entry.connect as { where: Rec; create?: Rec },
-        connectPaths([...dataAt, prop, 'connect']),
-        `${model.key}.${prop}`,
-        guards,
-      );
-      for (const [localProp, targetProp] of relation.pairs) {
-        fkSets.push([
-          columnOf(model, localProp).column,
-          sql`(select ${ident(sql, columnOf(target, targetProp).column)} from ${
-            ident(sql, resolved)
-          })`,
-        ]);
-      }
-    } else {
-      bareBelongsTo.push([prop, relation, entry]);
-    }
-  }
 
   // The sel CTE: matched rows + resolved translated values for the shadow
   // upsert's gap-fill (specs/i18n.md: unspecified columns copy from the
@@ -1902,6 +2051,36 @@ function mutateRows(
     }`,
   );
 
+  for (const [prop, relation, op] of partition.relations) {
+    if (relation.kind !== 'belongsTo') continue;
+    const entry = op as Rec;
+    if ('connect' in entry) {
+      const target = modelOf(ctx, relation.target);
+      const resolved = resolveConnect(
+        ctx,
+        chain,
+        target,
+        entry.connect as { where: Rec; create?: Rec },
+        connectPaths([...dataAt, prop, 'connect']),
+        `${model.key}.${prop}`,
+        guards,
+        // Resolved only for rows the addressing matched (B290): an upsert
+        // that took its create branch creates no parent here.
+        [sql`exists (select 1 from ${ident(sql, sel)})`],
+      );
+      for (const [localProp, targetProp] of relation.pairs) {
+        fkSets.push([
+          columnOf(model, localProp).column,
+          sql`(select ${ident(sql, columnOf(target, targetProp).column)} from ${
+            ident(sql, resolved)
+          })`,
+        ]);
+      }
+    } else {
+      bareBelongsTo.push([prop, relation, entry]);
+    }
+  }
+
   // The parent-table action.
   const alias = nextAlias(ctx, 'u');
   const table = tableRef(ctx, model.meta.schema, model.meta.table);
@@ -1988,6 +2167,7 @@ function mutateRows(
       keyColumns: keyColumnsOf(model),
       label: options.label,
       pick: sel,
+      ...(options.group === undefined ? {} : { group: options.group }),
     });
   } else {
     // An update that sets no root column is a read (B218): no stamp, no
@@ -2305,6 +2485,7 @@ function applyUpdateRelationOp(
         }
         return preds;
       }, opLabel(label, 'set'));
+      const list = listOf(chain);
       entry.set.forEach((where, index) => {
         connectByFk(
           ctx,
@@ -2317,8 +2498,10 @@ function applyUpdateRelationOp(
           [...at, 'set', index],
           label,
           'set',
+          list,
         );
       });
+      settleList(ctx, chain, target, list);
     }
     if (entry.disconnect !== undefined) {
       detachChildren(ctx, chain, relation, target, (scope) => {
@@ -2343,6 +2526,7 @@ function applyUpdateRelationOp(
         : Array.isArray(entry.connect.create)
         ? entry.connect.create
         : [entry.connect.create];
+      const list = listOf(chain);
       wheres.forEach((where, index) => {
         connectOrCreateByFk(
           ctx,
@@ -2357,8 +2541,10 @@ function applyUpdateRelationOp(
           },
           connectPaths([...at, 'connect'], listed ? index : undefined),
           label,
+          list,
         );
       });
+      settleList(ctx, chain, target, list);
     }
     if (entry.create !== undefined) {
       if (relation.kind === 'hasOne') {
@@ -2460,6 +2646,10 @@ function applyUpdateRelationOp(
       ' and ',
     );
   };
+  // Writes that copy no key from the parent row say outright that it was
+  // written (B290): an upsert that took its create branch, or an update
+  // that matched nothing, links and creates nothing here.
+  const written = [sql`exists (select 1 from ${ident(sql, parentCte)})`];
   const throughParentJoin = (scope: Scope) =>
     withJoinArms(
       rowIn(
@@ -2532,7 +2722,9 @@ function applyUpdateRelationOp(
 
   if (entry.set !== undefined) {
     // Delete join rows whose target is not in the membership list, then
-    // connect the list (idempotently — ON CONFLICT DO NOTHING).
+    // connect the list (idempotently — ON CONFLICT DO NOTHING). The two
+    // halves are disjoint by construction: one op.
+    const group = ++chain.groups;
     mutateRows(ctx, chain, through, {
       extra: (joinScope) => {
         const preds = [throughParentJoin(joinScope)];
@@ -2554,6 +2746,7 @@ function applyUpdateRelationOp(
       flags: {},
       action: { kind: 'hardDelete' },
       label: opLabel(label, 'set'),
+      group,
     });
     entry.set.forEach((where, index) => {
       const guards: Fragment[] = [];
@@ -2566,6 +2759,7 @@ function applyUpdateRelationOp(
         { where: setAt, create: setAt },
         label,
         guards,
+        written,
       );
       insertJoinRow(
         ctx,
@@ -2577,7 +2771,10 @@ function applyUpdateRelationOp(
         resolved,
         undefined,
         setAt,
-        { onConflictNothing: true },
+        {
+          onConflictNothing: true,
+          reach: { label: opLabel(label, 'set'), group },
+        },
       );
     });
   }
@@ -2599,6 +2796,7 @@ function applyUpdateRelationOp(
       : Array.isArray(entry.connect.create)
       ? entry.connect.create as { relation: Rec; join?: Rec }[]
       : [entry.connect.create as { relation: Rec; join?: Rec }];
+    const group = ++chain.groups;
     wheres.forEach((where, index) => {
       connectThrough(
         ctx,
@@ -2612,6 +2810,8 @@ function applyUpdateRelationOp(
         },
         connectPaths([...at, 'connect'], listed ? index : undefined),
         label,
+        written,
+        group,
       );
     });
   }
@@ -2635,7 +2835,7 @@ function applyUpdateRelationOp(
       const created = createChain(ctx, chain, target, element.relation, [
         ...elementAt,
         'relation',
-      ], { onConflictNothing: scoped.skipDuplicates });
+      ], { onConflictNothing: scoped.skipDuplicates, guards: written });
       insertJoinRow(
         ctx,
         chain,
@@ -2725,7 +2925,7 @@ function applyUpdateRelationOp(
       scoped.create.forEach((element, index) => {
         const elementAt = [...at, 'update', 'create', index];
         const created = createChain(ctx, chain, target, element, elementAt, {
-          guards: [guard],
+          guards: [...written, guard],
         });
         insertJoinRow(
           ctx,
@@ -2951,7 +3151,11 @@ function buildOverrides(ctx: Ctx, chain: Chain): void {
  * statement, and which one wins is the plan's choice — so a pair that met
  * refuses the call instead. Inserts cannot meet an update (the statement
  * cannot see its own inserts) and two inserts meet as a unique violation;
- * a model with no primary key has no identity to compare. */
+ * a model with no primary key has no identity to compare. A join row a
+ * `connect` / `set` links (`on conflict do nothing`) meets the link it
+ * finds: beside a delete of that link, whether it survives is the plan's
+ * choice too (B291); beside an update or another link it changes nothing.
+ * The entries of one listed op are one change (B296). */
 function addOverlaps(ctx: Ctx, chain: Chain): void {
   const { sql } = ctx;
   for (const [key, writes] of chain.writes) {
@@ -2978,6 +3182,13 @@ function addOverlaps(ctx: Ctx, chain: Chain): void {
     };
     for (let a = 0; a < labeled.length; a++) {
       for (let b = a + 1; b < labeled.length; b++) {
+        const [x, y] = [labeled[a], labeled[b]];
+        if (x.group !== undefined && x.group === y.group) continue;
+        if (x.branch !== undefined && y.branch !== x.branch) continue;
+        if (
+          (x.kind === 'insert' || y.kind === 'insert') &&
+          !(x.kind === 'delete' || y.kind === 'delete')
+        ) continue;
         const pair = sql`${ident(sql, pickOf(labeled[a]))} as __a join ${
           ident(sql, pickOf(labeled[b]))
         } as __b using (${using})`;
@@ -3219,6 +3430,13 @@ export function compileUpdate(
   );
 }
 
+/** Mark the writes recorded so far, not yet on a branch, as `branch`'s. */
+function branch(chain: Chain, name: 'update' | 'create'): void {
+  for (const writes of chain.writes.values()) {
+    for (const write of writes) write.branch ??= name;
+  }
+}
+
 export function compileUpsert(
   ctx: Ctx,
   model: RuntimeModel,
@@ -3247,11 +3465,13 @@ export function compileUpsert(
   // Each branch's checks hold only on the branch that ran (B122): the
   // create branch must not report the update branch's missing connect.
   gateChecks(ctx, chain, 0, taken);
-  const created = chain.checks.length;
+  branch(chain, 'update');
+  // The create branch's checks hold under its guard already: every write
+  // and check under a create runs where its row was written (B290).
   const createRoot = createChain(ctx, chain, model, query.create as Rec, [
     'create',
   ], { guards: [sql`not ${taken}`] });
-  gateChecks(ctx, chain, created, sql`not ${taken}`);
+  branch(chain, 'create');
   // Two upserts racing on one new key both take the create branch; the
   // loser's insert hits the selector's own unique (B122).
   addRace(ctx, chain, model, query.where as Rec, query.withDeleted === true);

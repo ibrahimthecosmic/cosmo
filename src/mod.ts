@@ -4,6 +4,7 @@ export type * from './types/mod.ts';
 export {
   CheckViolationError,
   ConcurrencyError,
+  ConnectionError,
   CosmoError,
   createClient,
   createValidators,

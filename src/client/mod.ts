@@ -68,6 +68,7 @@ import { type CosmoWarning, prefixOf, type Warn, warner } from './warnings.ts';
 export {
   CheckViolationError,
   ConcurrencyError,
+  ConnectionError,
   CosmoError,
   DatabaseError,
   DataError,

@@ -259,6 +259,19 @@ the file finished.
      `--allow-out-of-order` applies such files anyway, in lexical order among
      the pending set.
    - a ledger row with no file → **warning** only ("missing: <name>").
+   - **a renamed file** (B293): a file with no ledger row whose checksum is a
+     missing row's — one to one: exactly one such row and one such file carry it
+     — is that file under a new name, the usual re-timing of a late-merged
+     migration to sort after what already deployed. It is neither missing nor
+     pending: the run re-records the row under the new name (one transaction, no
+     SQL of the file's), printing
+     `renamed <old> → <new> (the same file, applied under its old name; no SQL runs)`
+     (`would record <old> → <new>` on `--dry-run`, which writes nothing). Two
+     files with one body (two empty migrations) say nothing about which is the
+     old one, and stay pending and missing. The ledger keys on the name; before
+     this, the developer who had applied the file under its old name got
+     `missing` plus `pending`, and the re-run failed on its own `CREATE TABLE`
+     while `--repair` found "no modified files".
 5. `--dry-run`: print the plan (each pending file, its statement count and
    transaction mode) and exit 0 — after step 4, which still fails.
 6. Apply pending files in order. On the first failure: stop, print
@@ -319,30 +332,68 @@ the file finished.
    artifact is the one line B137 prints; a failure is printed and does not
    change the exit code. Then, after ≥ 1 file applied and unless `--no-pull`:
    run `pull` exactly as `cosmo pull` would with the same config (scaffold
-   included), then evaluate `generate --check` and print its verdict. When
-   `cosmo.json#subscription.tenantKey` is set and a table still lacks the
-   identity `subscription-setup --tenant-key` provisions (a fresh database, or a
-   migration that added a tenant-scoped table), the check is skipped instead:
-   `pull` could not see the `(pk…, key)` unique that index adds, so the verdict
-   would send the developer to `generate` and bake the gap into the artifact.
-   The line names those tables and the order that closes it —
-   `subscription-setup`, then `pull` and `generate` (backlog B86). Migrate does
+   included), then evaluate `generate --check` and print its verdict — unless
+   the ledger holds `missing` rows (B294). Those are migrations the database ran
+   and this checkout lacks — usually another branch's, on a dev database shared
+   across branches — and the pull would write their tables into this checkout's
+   base file and stub them into its entry file. The hand-off is skipped with
+   `cosmo migrate: the database has migrations this checkout lacks (<files>); not pulling — \`cosmo
+   migrate reset\` rebuilds it from this checkout's
+   files`on stderr (exit 0).`cosmo
+   pull`itself warns with the same list and pulls. When`cosmo.json#subscription.tenantKey`is set and a table still lacks the
+   identity`subscription-setup
+   --tenant-key`provisions (a fresh database, or a
+   migration that added a tenant-scoped table), the check is skipped instead:`pull`could not see the`(pk…,
+   key)`unique that index adds, so the verdict
+   would send the developer to`generate`and bake the gap into the artifact.
+   The line names those tables and the order that closes it —`subscription-setup`, then`pull`and`generate`(backlog B86). Migrate does
    not provision them itself: that creates indexes and changes replica
-   identities, the operator step `subscription-setup` owns. **Exit 0 regardless
+   identities, the operator step`subscription-setup`owns. **Exit 0 regardless
    of drift** — the migration succeeded; the artifact is the developer's to-do
-   and CI gates it with its own `generate --check`. A `pull` failure (write
-   error) is exit 4.
+   and CI gates it with its own`generate
+   --check`. A`pull` failure (write error) is exit 4.
 
 Output per applied file: `applied <name> (<n> statements, <ms> ms)`.
 
 ### `cosmo migrate status`
 
 Read-only. Lists every file and ledger row under one of: `applied`, `pending`,
-`modified`, `out-of-order`, `missing`, each with its `applied_at` where there is
-one. Exit 1 when anything is `pending`, `modified` or `out-of-order`; `missing`
-alone exits 0 (with the same warning `migrate` prints). 1 is the check's answer
-and nothing else: a database that cannot be reached is 3, and an invalid file
-(file validation, step 2, runs first) is 4 (B230).
+`modified`, `out-of-order`, `renamed` (B293, with the name it applied under),
+`missing`, each with its `applied_at` where there is one. Exit 1 when anything
+is `pending`, `modified`, `out-of-order` or `renamed`; `missing` alone exits 0
+(with the same warning `migrate` prints). 1 is the check's answer and nothing
+else: a database that cannot be reached is 3, and an invalid file (file
+validation, step 2, runs first) is 4 (B230).
+
+### `cosmo migrate reset` (B294, decided 2026-10-06)
+
+A development database rebuilt from this checkout's files — what a fresh CI
+database plus `migrate` gives, in place:
+
+1. Validate the files, as `migrate` does, before anything is dropped. When
+   `cosmo.json` names a `seed` it needs the metadata artifact (`metadata` or
+   `--metadata`); without one the command refuses (exit 2), dropping nothing.
+2. **Guards.** Refused without `--force` (exit 4) when the URL's host is not
+   this machine — `localhost`, `127.0.0.1`, `::1`, or a socket (no host, or a
+   `host=` parameter that is a path) — or when the ledger holds another
+   project's rows (`cosmo.json#project`, B264), whose schema the drop would take
+   too. No `"dev": true` switch: the host is the fact that matters.
+3. **Drop.** Every schema but the system's (`pg_catalog`, `information_schema`,
+   `pg_toast`, the temp schemas) is dropped `CASCADE` in one transaction —
+   extensions and the ledger with them — and `public` is created as `initdb`
+   makes it (from Postgres 15 owned by `pg_database_owner` with `USAGE` for
+   everyone; before, the connecting role's, open to everyone). With
+   `--database`, the database itself is dropped (`WITH (FORCE)`) and created
+   again from the server's `postgres` database — which therefore cannot reset
+   itself this way, and Postgres says so. Either way, what is not in the
+   migrations (an extension a container image preinstalled) is gone, as it is on
+   a fresh CI database.
+4. **Apply every file** exactly as `migrate` does, the publication reconcile and
+   the pull hand-off (unless `--no-pull`) included.
+5. **Seed**, when `cosmo.json` names one, as `cosmo seed` does.
+
+No down migrations stay a non-goal: reset is the way back for a database that
+ran another branch's files.
 
 ### `cosmo migrate new <name>`
 
@@ -377,9 +428,11 @@ reader and the splitter:
 import { migrate, MigrationError, migrationStatus } from 'cosmo/migrate';
 
 migrate({ url, dir, table, dryRun, allowOutOfOrder, log });
-// → { applied: { name, statements, ms }[], pending: string[], missing: string[] }
+// → { applied: { name, statements, ms }[], pending: string[], missing: string[],
+//     squashed: string[], renamed: { from, to }[] }
 migrationStatus({ url, dir, table });
-// → { applied, pending, modified, outOfOrder, missing, current }
+// → { applied, pending, modified, outOfOrder, missing, squashed, blocked,
+//     renamed, current }
 subscriptionSetup({
   url,
   metadata,
@@ -402,8 +455,9 @@ subscriptionSetup({
 - **Values, not output.** Silent unless `log` is given; `log` receives the lines
   the CLI prints, the missing-file warnings included. `pending` is the dry run's
   plan; `missing` names ledger rows without a file (not an error, as on the
-  CLI). `migrationStatus` returns what `status` prints, and `current` is its
-  exit 0: nothing pending, modified or out of order.
+  CLI); `renamed` the files re-recorded under a new name (B293).
+  `migrationStatus` returns what `status` prints, and `current` is its exit 0:
+  nothing pending, modified, out of order, renamed or squash-recordable.
 - **`MigrationError`** for every refusal (a `CliError` underneath, so the CLI
   prints it unchanged). A failed statement sets `file`, `statement` (1-based)
   and `line`, and the driver's error is its `cause` (`cause.code` is the

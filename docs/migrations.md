@@ -128,13 +128,15 @@ it and refuse to continue when history has been rewritten:
 | `pending`      | On disk, not in the ledger                                       | applies it                            | exit 1   |
 | `modified`     | Applied, but the file's checksum differs from the ledger         | error; `--repair` re-records          | exit 1   |
 | `out-of-order` | Pending, but sorts before an already-applied file (a late merge) | error; `--allow-out-of-order` applies | exit 1   |
-| `missing`      | In the ledger, no file on disk (renamed or deleted history)      | warning, continues                    | exit 0   |
+| `renamed`      | Pending, with the checksum of a `missing` row: the file, renamed | re-records the row, runs nothing      | exit 1   |
+| `missing`      | In the ledger, no file on disk (deleted history, another branch) | warning, continues; no pull hand-off  | exit 0   |
 | `squash`       | A squash file whose whole range the ledger holds                 | records it, retires the range's rows  | exit 1   |
 | `blocked`      | A squash file whose range the ledger holds only part of          | error: deploy up to the squash first  | exit 1   |
 
 `--repair` only re-records checksums; it applies nothing. Renaming an applied
-file makes the old name `missing` and the new one `pending`, and applying it
-would run its SQL again. Keep applied file names stable.
+file, its body unchanged, is recognized: the ledger row moves to the new name
+(`renamed <old> → <new>`) and nothing runs again. Two files with the same body
+are ambiguous and stay `pending` and `missing`.
 
 Two deploys running `migrate` against one database at the same time take turns.
 `migrate` holds a session advisory lock for its run, and the second one prints
@@ -323,6 +325,60 @@ Several migrators, one per instance at boot, take turns on the same lock the CLI
 takes. It is still not a boot hook, since every instance but the first only
 waits.
 
+## Working as a team
+
+Two branches that each add a model meet in four files: the entry file you edit,
+and three that cosmo writes — `models.base.ts`, `models.base.meta.json` and
+`cosmo.metadata.json` (its `sourceHash` line conflicts on every such merge).
+Merge the files you own by hand: the SQL files and the entry file. Resolve the
+generated ones by regenerating, never by hand:
+
+```sh
+git checkout --theirs models.base.ts models.base.meta.json cosmo.metadata.json
+cosmo migrate --no-pull       # applies the other branch's files to your database
+cosmo pull                    # rewrites the base file from the database
+cosmo generate                # rewrites the artifact from the merged entry file
+```
+
+To keep diffs and merge tools out of them, mark them generated:
+
+```gitattributes
+src/models.base.ts           linguist-generated=true
+src/models.base.meta.json    linguist-generated=true
+src/cosmo.metadata.json      linguist-generated=true
+```
+
+**A late merge.** A migration is named by when it was created, not by when it
+merges. When an older branch's file lands after a newer one deployed, it sorts
+before an applied migration, and every environment that ran the newer one
+refuses it as `out-of-order`. Before merging, rename it to now — `git mv`, the
+same body under a later timestamp:
+
+```sh
+git mv migrations/20261001090000_tags.sql migrations/20261006120000_tags.sql
+```
+
+A database that already applied it under the old name (yours) sees the same body
+under a new name and moves the ledger row (`renamed`), running nothing.
+`--allow-out-of-order` is for the other case: the file already deployed
+somewhere under its old name.
+
+**One dev database, several branches.** Switch branches against a database that
+ran the other branch's migrations, and its tables are in the database but not in
+your files. `migrate` notices — the ledger holds files this checkout lacks
+(`missing`) — and does not pull them into your base file:
+
+```
+cosmo migrate: the database has migrations this checkout lacks (20261005090000_tags.sql); not pulling — `cosmo migrate reset` rebuilds it from this checkout's files
+```
+
+`cosmo pull` says the same and pulls anyway. `cosmo migrate reset` puts the
+database back in step with the branch: it drops every schema (or, with
+`--database`, the database itself), applies every file of this checkout, pulls,
+and runs the seed when `cosmo.json` names one. It refuses a database that is not
+on this machine, or whose ledger another project shares, without `--force`.
+There are no down migrations; reset is the way back.
+
 ## CI
 
 ```sh
@@ -330,6 +386,17 @@ cosmo migrate status          # exit 1 if anything is pending or modified
 cosmo migrate --dry-run       # validates every file, prints the plan, applies nothing
 cosmo migrate                 # apply (a deploy step)
 cosmo generate --check        # the artifact matches the models
+```
+
+A pull request's job runs the history against a fresh database and holds the
+committed files to it. `migrate` re-pulls the base file, so a stale or
+hand-resolved base file shows up as a diff, by name:
+
+```sh
+createdb app_ci
+DATABASE_URL=postgres://…/app_ci cosmo migrate
+cosmo generate --check
+git diff --exit-code          # the base file the migrations produce is the one committed
 ```
 
 Only a check's finding exits 1. A usage or `cosmo.json` mistake exits 2, a
