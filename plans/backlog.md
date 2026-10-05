@@ -63,6 +63,16 @@ The fourteenth round (B263–B278) landed 2026-10-05, after the thirteenth
 - **Done so far:** `--test-force-exit` on every `node --test` run
   (`package.json#test`, the CI's TZ step; `docs/testing.md` recommends it). A
   recurrence now fails the job in minutes, with its message.
+- **Two more on the v0.15.0 tag's CI (2026-10-05), fixed in `298b7b0`:** the
+  tag's Node job failed `cancel_test`'s B237 step and `migrate_test`'s first
+  B236 step, both on a timer that ran against the test's own work. The B237
+  step's `AbortSignal.timeout(200)` fired before the transaction's callback ran
+  (a loaded runner took longer than 200 ms to BEGIN), so `abandoned` was never
+  set. The B236 step's 500 ms release clock was spent before the ALTER ran, so
+  nothing waited. The deadline is now aborted from inside the callback, with the
+  reason `AbortSignal.timeout` gives, and the lock is released once the first
+  attempt logs its retry. Both files pass on Deno and Node, and on Node beside
+  one busy loop per core.
 - **Candidate:** when it recurs, read the step and assertion, then apply B151's
   recipe (`plans/history/backlog-landed.md`). Each wait in the test is a 2 s or
   5 s poll, so a refresh slowed by the runner's load is the first suspect. Also
