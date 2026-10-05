@@ -408,7 +408,9 @@ test('row locking', async (t) => {
             );
             // A row the stream's own earlier write removed (here a trigger;
             // a self-referencing cascade alike) is skipped, not a
-            // NotFoundError.
+            // NotFoundError — row by row, as `continueOnError` runs. A slice
+            // is one statement (B285): it writes its rows together, as a
+            // plain `updateMany` does, and the trigger's deletes land after.
             await sql.unsafe(`
               create function b208_sweep() returns trigger language plpgsql
                 as $$ begin
@@ -418,27 +420,42 @@ test('row locking', async (t) => {
               create trigger b208_sweep after update on comments for each row
                 when (new.content = 'sweeping') execute function b208_sweep();
             `);
-            await sql`insert into comments (user_id, article_id, content)
-              select 1, 3, 'swept' from generate_series(1, 3)`;
-            const swept = (await client.comment.findMany({
-              where: { content: 'swept' },
-              select: { id: true },
-              orderBy: { id: 'asc' },
-            })).map((row: Loose) => row.id as number);
-            const sweep = await drain(client.comment.updateMany({
-              where: { content: 'swept' },
-              data: { content: 'sweeping' },
-              orderBy: { id: 'asc' },
-              limit: 10,
-              stream: true,
-              select: { id: true },
-            }));
-            await sql.unsafe('drop trigger b208_sweep on comments');
+            const sweepOf = async (continueOnError: boolean) => {
+              await sql`insert into comments (user_id, article_id, content)
+                select 1, 3, 'swept' from generate_series(1, 3)`;
+              const swept = (await client.comment.findMany({
+                where: { content: 'swept' },
+                select: { id: true },
+                orderBy: { id: 'asc' },
+              })).map((row: Loose) => row.id as number);
+              const sweep = await drain(client.comment.updateMany({
+                where: { content: 'swept' },
+                data: { content: 'sweeping' },
+                orderBy: { id: 'asc' },
+                limit: 10,
+                stream: true,
+                continueOnError,
+                select: { id: true },
+              }));
+              const left = (await client.comment.findMany({
+                where: { id: { in: swept } },
+                select: { id: true },
+                orderBy: { id: 'asc' },
+              })).map((row: Loose) => row.id as number);
+              await sql`delete from comments where id = any(${swept})`;
+              return { swept, got: sweep.got, left };
+            };
+            const one = await sweepOf(true);
             assertSame(
-              sweep.got,
-              [swept[0], swept[2]],
+              one.got,
+              [one.swept[0], one.swept[2]],
               'the removed row skipped',
             );
+            assertSame(one.left, [one.swept[0], one.swept[2]], 'row by row');
+            const slice = await sweepOf(false);
+            await sql.unsafe('drop trigger b208_sweep on comments');
+            assertSame(slice.got, slice.swept, 'a slice writes them together');
+            assertSame(slice.left, [slice.swept[0]], 'as updateMany would');
           },
         );
 

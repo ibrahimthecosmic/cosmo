@@ -665,7 +665,7 @@ export function tenantOf(
 /** `<scope>.<tenant column> = $n` under a tenant scope, or undefined. The
  * value is a parameter at the reserved `['$scope', prop]` path, so every
  * tenant shares the statement text; it was checked against the column's
- * family when the scope was made (model-client.ts#scopeValue). */
+ * family when the scope was made (tenancy.ts#scopeValue). */
 export function tenantPredicate(
   ctx: Ctx,
   scope: Scope,
@@ -675,6 +675,23 @@ export function tenantPredicate(
   const prop = scope.model.meta.tenant!;
   const column = scope.model.meta.columns[prop];
   return ctx.sql`${colRef(ctx, scope, prop)} = ${
+    param(ctx, ['$scope', tenant.prop], tenant.value)
+  }::${ctx.sql.unsafe(filterCast(ctx, column))}`;
+}
+
+/** `<scope>.<root key> = $n` when `scope` is the tenant root (B284) under a
+ * tenant scope, or undefined: a scoped client addresses the root's writes
+ * by the scope — its reads stay open, a workspace switcher lists them all.
+ * The value is the scope's own parameter, cast to the root's key column. */
+export function rootPredicate(ctx: Ctx, scope: Scope): Fragment | undefined {
+  const tenant = ctx.tenant;
+  const root = ctx.schema.metadata.tenantKey?.root;
+  if (
+    typeof tenant !== 'object' || root === undefined ||
+    root.model !== scope.model.key
+  ) return undefined;
+  const column = scope.model.meta.columns[root.prop];
+  return ctx.sql`${colRef(ctx, scope, root.prop)} = ${
     param(ctx, ['$scope', tenant.prop], tenant.value)
   }::${ctx.sql.unsafe(filterCast(ctx, column))}`;
 }

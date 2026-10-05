@@ -481,6 +481,219 @@ test('bulk: createMany at scale, bulk upsert, batched create streams', async (t)
           );
         },
       );
+
+      await t.step(
+        'B285: update, delete and restore streams batch, in pick order',
+        async () => {
+          let statements = 0;
+          const counted: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: url,
+            metadata,
+            onQuery: () => statements++,
+          } as never);
+          // The B256 step left 2,500 'st' items: three slices of a claim.
+          const order = (await admin`
+            select sku from items where sku like 'st-%' order by sku desc`)
+            .map((item) => item.sku);
+          const updated = await drain(
+            counted.item.updateMany({
+              where: { sku: { startsWith: 'st-' } },
+              data: { qty: { increment: 1 } },
+              orderBy: { sku: 'desc' },
+              limit: 10_000,
+              stream: true,
+              // The key is left out: the slice pairs rows by it all the same.
+              select: { sku: true, qty: true, Org: { select: { name: true } } },
+            }),
+          );
+          await counted.$disconnect();
+          assertSame(
+            [updated.count, updated.committed, updated.errors.length],
+            [2_500, true, 0],
+            'every row, committed',
+          );
+          assert(
+            updated.rows.every(([index, item], position) =>
+              index === position && item.sku === order[index] &&
+              !('id' in item) &&
+              item.Org.name ===
+                (Number(item.sku.slice(3)) % 2 === 0 ? 'acme' : 'globex')
+            ),
+            'each row emitted with its pick index, projected, key stripped',
+          );
+          assert(
+            statements <= 5,
+            `a pick and a statement a slice, ran ${statements}`,
+          );
+          assertSame(
+            (await admin`select count(*)::int as n from items
+              where sku like 'st-%' and version = 2`)[0].n,
+            2_500,
+            'each row written once',
+          );
+
+          // A failing row inside a slice: undone, rerun row by row, the
+          // index exact, nothing kept.
+          const failing = await drain(
+            client.item.updateMany({
+              where: { sku: { startsWith: 'st-' } },
+              data: { sku: 'same' },
+              orderBy: { sku: 'asc' },
+              limit: 5,
+              stream: true,
+            }),
+          );
+          assertSame(
+            [failing.count, failing.committed, failing.errors[0]?.[0]],
+            [0, false, 1],
+            'the second row fails at its index',
+          );
+          assertSame(
+            failing.errors[0][1].constructor.name,
+            'UniqueViolationError',
+            'its own error',
+          );
+
+          // Soft delete, restore and a forced delete stream as slices too.
+          const claim = {
+            where: { sku: { startsWith: 'st-' } },
+            orderBy: { sku: 'asc' },
+            limit: 3,
+            stream: true,
+            select: { sku: true, deletedAt: true },
+          } as const;
+          const deleted = await drain(client.item.deleteMany(claim));
+          assertSame(
+            deleted.rows.map(([index, item]) => [index, item.sku]),
+            [[0, 'st-0'], [1, 'st-1'], [2, 'st-10']],
+            'soft-deleted, in order',
+          );
+          assert(
+            deleted.rows.every(([, item]) => item.deletedAt instanceof Date),
+            'each stamped',
+          );
+          const restored = await drain(
+            client.item.restoreMany({ ...claim, where: {} }),
+          );
+          assertSame(
+            restored.rows.map(([, item]) => [item.sku, item.deletedAt]),
+            [['st-0', null], ['st-1', null], ['st-10', null]],
+            'restored',
+          );
+          const forced = await drain(
+            client.item.deleteMany({ ...claim, force: true, limit: 2 }),
+          );
+          assertSame(
+            forced.rows.map(([, item]) => item.sku),
+            ['st-0', 'st-1'],
+            'hard-deleted',
+          );
+          assertSame(
+            (await admin`select count(*)::int as n from items
+              where sku in ('st-0', 'st-1')`)[0].n,
+            0,
+            'gone',
+          );
+
+          // A write the slice cannot report per row (a nested connect) runs
+          // row by row.
+          const nested = await drain(
+            client.item.updateMany({
+              ...claim,
+              data: { Org: { connect: { where: { id: 2 } } } },
+              select: { sku: true, orgId: true },
+            }),
+          );
+          assertSame(
+            nested.rows.map(([, item]) => item.orgId),
+            [2, 2, 2],
+            'connected, row by row',
+          );
+
+          // The key the projection names is kept; one `omit` drops is
+          // injected for the pairing and stripped after.
+          const keyed = await drain(
+            client.item.updateMany({
+              ...claim,
+              data: { qty: 0 },
+              select: { id: true, sku: true },
+            }),
+          );
+          assert(
+            keyed.rows.length === 3 &&
+              keyed.rows.every(([, item]) => item.id !== undefined),
+            'the selected key stays',
+          );
+          const omitted = await drain(
+            client.item.deleteMany({
+              ...claim,
+              select: undefined,
+              omit: { id: true },
+            }),
+          );
+          assert(
+            omitted.rows.length === 3 &&
+              omitted.rows.every(([, item]) =>
+                !('id' in item) && item.deletedAt instanceof Date
+              ),
+            `omitted: ${JSON.stringify(omitted.rows)}`,
+          );
+          // continueOnError runs row by row, each in a savepoint.
+          const one = await drain(
+            client.item.restoreMany({
+              ...claim,
+              where: {},
+              continueOnError: true,
+            }),
+          );
+          assertSame(
+            [one.count, one.committed],
+            [3, true],
+            'restored row by row',
+          );
+          const gone = await drain(
+            client.item.deleteMany({ ...claim, continueOnError: true }),
+          );
+          assertSame(
+            [gone.count, gone.committed],
+            [3, true],
+            'deleted row by row',
+          );
+
+          // A row the slice's statement did not return (a trigger kept it
+          // as it was) cannot be paired: the slice runs row by row, and the
+          // kept row is skipped.
+          await admin.unsafe(`
+            create function keep() returns trigger language plpgsql as $$
+            begin
+              if old.body = 'keep' then return null; end if;
+              return new;
+            end $$;
+            create trigger notes_keep before update on notes
+              for each row execute function keep();
+            insert into notes (body) values ('keep');`);
+          const notes = await drain(
+            client.note.updateMany({
+              where: {},
+              data: { body: 'touched' },
+              stream: true,
+              select: { body: true },
+            }),
+          );
+          await admin.unsafe('drop trigger notes_keep on notes');
+          const all = await admin`select body from notes order by id`;
+          assertSame(
+            [notes.count, notes.rows.length + 1],
+            [all.length - 1, all.length],
+            'every row but the kept one',
+          );
+          assert(
+            all.filter((note) => note.body === 'keep').length === 1,
+            'the kept row unchanged',
+          );
+        },
+      );
     } finally {
       await client.$disconnect();
       await admin.end();

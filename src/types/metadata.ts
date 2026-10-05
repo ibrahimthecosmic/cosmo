@@ -198,8 +198,16 @@ export type CosmoMetadata<M = unknown> = {
   publication?: string;
   /** The tenant column (`cosmo.json#tenantKey`, specs/tenant-scopes.md):
    * its database name and the property every tagged model gives it. Absent
-   * when no model is tagged. Format 3. */
-  tenantKey?: { column: string; prop: string };
+   * when no model is tagged. Format 3. `root` is the tenant root (B284):
+   * the untagged model the tenant columns reference by foreign key, and the
+   * property they reference — a scoped client addresses its writes by the
+   * scope. Absent when no tenant column has a foreign key, or they
+   * reference several tables. */
+  tenantKey?: {
+    column: string;
+    prop: string;
+    root?: { model: string; prop: string };
+  };
   /** Keyed by model key — the `Models` registration key. */
   models: Readonly<Record<string, ModelMeta>>;
   /** Native enums + domains, keyed by the name `decode: 'enum:<name>'` uses. */

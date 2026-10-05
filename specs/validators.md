@@ -165,6 +165,13 @@ arrival:
 `null` is accepted exactly where `nullable` is true, at every depth, and is
 never coerced.
 
+The payload types take two spellings a validator refuses as a `type` issue, on
+the accepting side's opposite (a typed payload a validator rejects): a column
+reference (`{ $ref }`, `column-refs.md` "Validators") and the database clock
+(`{ now }`, `mutation-payloads.md` "The database clock", B286). Both are the
+server code's choice — which column a value copies, which clock stamps it — and
+not a request body's.
+
 **Update ops.** `updateValue`'s discriminant (`isOpObject`) decides op-vs-value
 the same way at validation time, so a validated payload takes the same branch
 the compiler will take:

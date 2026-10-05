@@ -27,6 +27,8 @@ import {
   raggedAt,
 } from './intake.ts';
 import { paramCast } from './qualify.ts';
+import { typesOf } from './footprint.ts';
+import { isNaiveTimestamp } from './decode.ts';
 import {
   arrayLiteral,
   geoExpr,
@@ -361,6 +363,80 @@ function checkElements(
   values.forEach((value, index) => leaf(value, bare ? at : [...at, index]));
 }
 
+// ---------------------- the database clock (B286) ----------------------
+
+/** Whether `value` is the database clock on a date-family column:
+ * `{ now: true }` or `{ now: { plusMs } }` (specs/mutation-payloads.md "The
+ * database clock"). Any other object there is still the shape refusal. */
+export function isNowOp(column: ColumnMeta, value: unknown): boolean {
+  return column.decode === 'date' && plainObject(value) &&
+    Object.hasOwn(value as Rec, 'now');
+}
+
+/** The server's clock as the column's type: `now()` for `timestamptz`; the
+ * UTC wall clock for a naive `timestamp` (B107/B212 — `now()` alone converts
+ * in the session's TimeZone); the UTC day for a `date`. `offset` is an
+ * interval added before the conversion. What cosmo's own stamps write
+ * (UpdatedAt, the soft-delete DeletedAt) and the `{ now }` payload op. */
+export function nowExpr(
+  ctx: Ctx,
+  column: ColumnMeta,
+  offset?: Fragment,
+): Fragment {
+  const { sql } = ctx;
+  const type = typesOf(ctx.schema)(column);
+  const now = offset === undefined ? sql`now()` : sql`(now() + ${offset})`;
+  if (isNaiveTimestamp(type)) return sql`(${now} at time zone 'UTC')`;
+  if (type === 'date') return sql`(${now} at time zone 'UTC')::date`;
+  return now;
+}
+
+/** `{ now: true }` / `{ now: { plusMs } }` → the server's clock, offset by a
+ * bound millisecond count (checked on every execution: a cache hit binds a
+ * value no compile saw). `true` is shape — the cache keeps it literal. */
+function nowOp(ctx: Ctx, column: ColumnMeta, value: Rec, at: Path): Fragment {
+  const { sql } = ctx;
+  const refuse = (): never => {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath(at)
+      }\`: the database clock is { now: true } or { now: { plusMs: <number> } }, got ${
+        showValue(value)
+      } (specs/mutation-payloads.md)`,
+    });
+  };
+  if (Object.keys(value).some((key) => key !== 'now')) refuse();
+  const now = value.now;
+  if (now === true) return nowExpr(ctx, column);
+  if (
+    !plainObject(now) ||
+    Object.keys(now as Rec).some((key) => key !== 'plusMs')
+  ) {
+    return refuse();
+  }
+  const plusAt = [...at, 'now', 'plusMs'];
+  const finite = (ms: unknown) => {
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath(plusAt)
+        }\` is a finite number of milliseconds, got ${showValue(ms)}`,
+      });
+    }
+    return ms;
+  };
+  finite((now as Rec).plusMs);
+  return nowExpr(
+    ctx,
+    column,
+    sql`${
+      param(ctx, plusAt, (now as Rec).plusMs, { transform: finite })
+    }::float8 * interval '1 millisecond'`,
+  );
+}
+
 /** One plain (replacement) value for a column at `at`, encoded per decode
  * family: geo carriers become geometry, ranges render as literals, JSON
  * serializes via sql.json, lists render as array literals — the rest is a
@@ -377,6 +453,7 @@ export function writeValue(
   if (value === null) {
     return sql`${param(ctx, at, value)}${cast(ctx, paramCast(column))}`;
   }
+  if (isNowOp(column, value)) return nowOp(ctx, column, value as Rec, at);
   if (isRef(column, value)) {
     return dataRef(ctx, refs.scope, value, at, classOf(column)!, refs.model)
       .expr;

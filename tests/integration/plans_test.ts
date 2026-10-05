@@ -4,7 +4,7 @@
 // A cursor page is an index condition, never a filter over every row before
 // the anchor (B234); a cursor walk over an order with ties visits every row
 // once (B234); a live window runs its include lateral once per page row, not
-// once per matching row (B233); a NULLS clause on a NOT NULL column does not
+// once per matching row (B233), and so does an awaited page (B282); a NULLS clause on a NOT NULL column does not
 // turn an index read into a sort (B240); a JSON key filter compares the type
 // it names and reaches a GIN index (B235).
 import { test } from '../runtime.ts';
@@ -86,7 +86,7 @@ function nodes(plan: PlanNode, out: PlanNode[] = []): PlanNode[] {
   return out;
 }
 
-test('query plans at volume, by shape (B233, B234, B235, B240)', async (t) => {
+test('query plans at volume, by shape (B233, B234, B235, B240, B282)', async (t) => {
   await withDatabase('plans', SCHEMA, async (url) => {
     const { dir, metadata, metadataPath } = await generateFixtureArtifacts(
       url,
@@ -462,6 +462,77 @@ test('query plans at volume, by shape (B233, B234, B235, B240)', async (t) => {
             await metas({ NOT: key('votes', { eq: 3 }) }),
             [],
             'NOT leaves out a key holding another type, as a missing one',
+          );
+        },
+      );
+
+      await t.step(
+        'B282: an awaited page projects its page, not the table',
+        async () => {
+          // `k` has no index: the order is a sort, which is where the
+          // lateral used to run for every matching row before the limit.
+          for (
+            const [name, run] of [
+              ['page', () =>
+                client.post.findMany({
+                  include: { Author: true },
+                  orderBy: { k: 'asc' },
+                  pageSize: 5,
+                })],
+              ['offset page', () =>
+                client.post.findMany({
+                  include: { Author: true },
+                  orderBy: { k: 'desc' },
+                  page: 3,
+                  pageSize: 5,
+                })],
+              ['cursor', () =>
+                client.post.findMany({
+                  include: { Author: true },
+                  cursor: { after: { k: 1, id: 0 } },
+                  take: 5,
+                  orderBy: { k: 'asc' },
+                })],
+              ['findOne', () =>
+                client.post.findOne({
+                  include: { Author: true },
+                  orderBy: { k: 'desc' },
+                })],
+            ] as [string, () => Promise<unknown>][]
+          ) {
+            const plan = await planOf(run);
+            const authors = plan.filter((node) =>
+              node['Relation Name'] === 'authors'
+            );
+            assert(authors.length > 0, `${name}: the include reads authors`);
+            for (const node of authors) {
+              assert(
+                (node['Actual Loops'] ?? 1) <= 5,
+                `${name}: the include ran ${
+                  node['Actual Loops']
+                } times for a page of 5`,
+              );
+            }
+          }
+          // The page is the same rows, in the same order, as the include-free
+          // read of it.
+          const bare = await client.post.findMany({
+            orderBy: { k: 'desc', id: 'asc' },
+            page: 3,
+            pageSize: 5,
+            select: { id: true },
+          });
+          const paged = await client.post.findMany({
+            include: { Author: true },
+            orderBy: { k: 'desc', id: 'asc' },
+            page: 3,
+            pageSize: 5,
+          });
+          assert(
+            JSON.stringify(paged.map((row: Loose) => row.id)) ===
+                JSON.stringify(bare.map((row: Loose) => row.id)) &&
+              paged.every((row: Loose) => row.Author.id === row.authorId),
+            `paged ${JSON.stringify(paged.map((row: Loose) => row.id))}`,
           );
         },
       );

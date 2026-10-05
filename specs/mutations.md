@@ -164,16 +164,31 @@ export type MutationStream<R> =
   the Promise path returns.
 
 Execution contract for a runtime: the rows mutate inside a single transaction,
-emitting `data` per row in input order with its index. An all-or-nothing
-`createMany` stream batches (B256): BATCH_ROWS (1,000) rows per statement — the
-batch path's insert, its rows read back through the projection in insert order,
-which is the input's (`mutate.ts#compileCreateRows`, one numbering per column
-set). Each slice runs in a savepoint; one whose returned rows do not pair with
-its input (a `skipDuplicates` conflict, a trigger that suppressed a row) or that
-fails is undone and runs row by row, so a failure's index stays exact. Every
-other stream — `updateMany`, `deleteMany`, `restore`, any `continueOnError` —
-mutates one row per statement (about 0.4 ms a row; `docs/querying.md` states the
-price).
+emitting `data` per row in input order with its index. An all-or-nothing stream
+batches: BATCH_ROWS (1,000) rows per statement.
+
+- **`createMany`** (B256): the batch path's insert, its rows read back through
+  the projection in insert order, which is the input's
+  (`mutate.ts#compileCreateRows`, one numbering per column set).
+- **`updateMany` / `deleteMany` / `restore`** (B285): after the pick (below),
+  each slice of picked keys is one statement — the write addressed by
+  `(<primary key>) in (…)`, its rows read back through the projection, the key
+  props injected when the projection leaves them out and stripped after
+  (`mutate.ts#compileStreamRows`) — and the runtime pairs each row with its key
+  and emits them in pick order. A write carrying a check a row's statement
+  reports per row (a nested `connect`, a to-one nested update) is not batched.
+- **The fallback:** each slice runs in a savepoint; one whose returned rows do
+  not pair with its input (a `skipDuplicates` conflict, a trigger that
+  suppressed a row, a picked row this stream already removed) or that fails is
+  undone and runs row by row, so a failure's index stays exact. The next slice
+  batches again.
+- **One statement per slice** writes the slice's rows together, as the counting
+  form would: a trigger or cascade one row fires that removes another row of the
+  same slice runs after both were written, so that row is emitted (row by row,
+  it was skipped). Rows in later slices keep the skip.
+
+A `continueOnError` stream mutates one row per statement, each in a savepoint
+(about 0.8 ms a row; `docs/querying.md` states the prices).
 
 - **The pick** (`updateMany`/`deleteMany`; B208): the stream's transaction first
   selects the rows' keys with the claim form's own pick (`row-locking.md` "The
@@ -181,9 +196,9 @@ price).
   order otherwise — **always `for update`**, with `lock`'s wait policy. The rows
   emitted are exactly the rows picked, in that order: a row a concurrent writer
   moved out of `where` before the lock is re-checked by Postgres and left out,
-  and none can move afterwards. Each row is then written by its key. A picked
-  row this stream's own earlier rows removed (a cascade, a trigger) is skipped:
-  no `data`, not counted, not an error.
+  and none can move afterwards. Each slice (or row) is then written by key. A
+  picked row this stream's own earlier slices or rows removed (a cascade, a
+  trigger) is skipped: no `data`, not counted, not an error.
 
 - **default (`continueOnError` absent/false):** `error` fires once with the
   row's index, the transaction rolls back, `finish(0, false)` fires. Rows

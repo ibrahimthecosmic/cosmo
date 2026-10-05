@@ -11,6 +11,7 @@ import {
   decodeRow,
   hasCustoms,
   type RowPlan,
+  runCustoms,
 } from '../../src/client/decode.ts';
 import { CosmoError } from '../../src/client/errors.ts';
 
@@ -225,6 +226,37 @@ test('decode: hasCustoms finds resolvers at any level', () => {
       arms: { a: { ...child, customs: [] } },
     }),
     'arms without resolvers',
+  );
+});
+
+test('decode: the post-pass runs only where a plan needs one (B288)', async () => {
+  const leaf: RowPlan = {
+    props: { id: { kind: 'value', alias: 'id', decode: undefined } },
+    customs: [],
+    internals: [],
+  };
+  const parent = (inner: RowPlan): RowPlan => ({
+    props: {
+      id: { kind: 'value', alias: 'id', decode: undefined },
+      owner: { kind: 'row', alias: 'owner', row: inner, many: false },
+    },
+    customs: [],
+    internals: [],
+  });
+  // Nothing to resolve or strip anywhere: the rows are not walked at all.
+  const untouched = [{ id: 1, owner: { id: 2, extra: true } }];
+  await runCustoms(parent(leaf), untouched);
+  assertEq(untouched, [{ id: 1, owner: { id: 2, extra: true } }], 'as handed');
+  // An internal below: the walk strips it, past a missing to-one.
+  const stripped = [
+    { id: 1, owner: { id: 2, key: 9 } },
+    { id: 3, owner: null },
+  ];
+  await runCustoms(parent({ ...leaf, internals: ['key'] }), stripped);
+  assertEq(
+    stripped,
+    [{ id: 1, owner: { id: 2 } }, { id: 3, owner: null }],
+    'stripped where present',
   );
 });
 

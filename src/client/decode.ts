@@ -706,6 +706,33 @@ function decodeJsonValue(
   return counts;
 }
 
+/** What every row of a plan reuses (B288): its props as an array, built once
+ * per plan instead of once per row, and whether a post-pass has anything to
+ * do anywhere in its tree — a resolver to run, an internal prop or an arm tag
+ * to strip. A plan is finished before its first row decodes, and is cached
+ * with its statement, so the shape is memoized per plan object. */
+interface PlanShape {
+  entries: [string, PropPlan][];
+  postPass: boolean;
+}
+
+const shapes = new WeakMap<RowPlan, PlanShape>();
+
+function shapeOf(plan: RowPlan): PlanShape {
+  let shape = shapes.get(plan);
+  if (shape === undefined) {
+    const entries = Object.entries(plan.props);
+    const postPass = plan.customs.length > 0 || plan.internals.length > 0 ||
+      plan.arms !== undefined ||
+      entries.some(([, propPlan]) =>
+        propPlan.kind === 'row' && shapeOf(propPlan.row).postPass
+      );
+    shape = { entries, postPass };
+    shapes.set(plan, shape);
+  }
+  return shape;
+}
+
 function decodeJsonRow(
   plan: RowPlan,
   source: Record<string, unknown>,
@@ -715,7 +742,7 @@ function decodeJsonRow(
     ? plan
     : plan.arms[source['__arm'] as string];
   const row: Record<string, unknown> = {};
-  for (const [prop, propPlan] of Object.entries(active.props)) {
+  for (const [prop, propPlan] of shapeOf(active).entries) {
     row[prop] = decodeJsonValue(propPlan, source[prop], copy);
   }
   if (plan.arms !== undefined) row['__arm'] = source['__arm'];
@@ -735,7 +762,7 @@ export function decodeRow(
   copy = false,
 ): Record<string, unknown> {
   const row: Record<string, unknown> = {};
-  for (const [prop, propPlan] of Object.entries(plan.props)) {
+  for (const [prop, propPlan] of shapeOf(plan).entries) {
     if (propPlan.kind === 'value') {
       row[prop] = decodeValue(propPlan, source[propPlan.alias], copy);
     } else if (propPlan.kind === 'row') {
@@ -781,9 +808,11 @@ export async function runCustoms(
   plan: RowPlan,
   rows: Record<string, unknown>[],
 ): Promise<void> {
+  // Nothing to resolve or strip anywhere below: skip the walk (B288).
+  if (!shapeOf(plan).postPass) return;
   const nested = new Map<RowPlan, Record<string, unknown>[]>();
   for (const row of rows) {
-    for (const [prop, propPlan] of Object.entries(planFor(plan, row).props)) {
+    for (const [prop, propPlan] of shapeOf(planFor(plan, row)).entries) {
       if (propPlan.kind !== 'row') continue;
       const value = row[prop];
       if (value === null) continue;

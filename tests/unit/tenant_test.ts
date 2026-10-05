@@ -571,6 +571,16 @@ test('tenant: $scope takes one value of the tenant column', () => {
       [{ workspaceId: [7, 9] }, 'one value per scope'],
       [{ workspaceId: '7' }, 'workspaceId is a whole number, got "7"'],
       [{ workspaceId: 1.5 }, 'workspaceId is a whole number, got 1.5'],
+      // B289: the column's own range, not Postgres' 22003 at the first query.
+      [
+        { workspaceId: 2 ** 31 },
+        'workspaceId is a whole number within integer (-2147483648 to 2147483647), got 2147483648',
+      ],
+      // B289: an inherited key is not the caller's — own keys only.
+      [
+        Object.create({ workspaceId: 2 }),
+        'a scope is one tenant: workspaceId cannot be undefined',
+      ],
     ] as const
   ) {
     assertThrowsMessage(
@@ -608,6 +618,15 @@ function memberKeyed(
 test('tenant: $scope checks every carrier the tenant column can have', () => {
   const carriers: [string, string, unknown, unknown, string][] = [
     ['bigint', 'bigint', 7n, 'x', 'a bigint (or a safe integer number)'],
+    [
+      'bigint',
+      'bigint',
+      2n ** 63n - 1n,
+      2n ** 63n,
+      'within bigint (-9223372036854775808 to 9223372036854775807)',
+    ],
+    ['number', 'smallint', -32768, 32768, 'within smallint'],
+    ['number', 'real', 2 ** 40, 0.5, 'a whole number'],
     ['boolean', 'boolean', true, 1, 'true or false'],
     ['date', 'date', new Date(0), new Date(NaN), 'a valid Date'],
     ['bytes', 'bytea', new Uint8Array(1), 'x', 'a Uint8Array'],
@@ -655,4 +674,115 @@ test("tenant: the root client's member for a tagged model says what to use", () 
     'getter',
   );
   assert(!Object.keys(client).includes('task'), 'not enumerable');
+});
+
+/** The fixture plus `pin`, a tagged model with every reference shape B283's
+ * guard reads: a key composite with the tenant column, a composite key one
+ * create may leave half unwritten, a key into an untagged model, and a
+ * polymorphic one whose arms are tagged and untagged. */
+function pinned(): ReturnType<typeof schemaFor> {
+  const column = (name: string, nullable = true, pgType = 'integer') => ({
+    column: name,
+    pgType,
+    decode: pgType === 'text' ? 'string' : 'number',
+    nullable,
+    auto: false,
+    generated: false,
+  });
+  const meta = structuredClone(TENANT_METADATA) as unknown as {
+    models: Record<string, unknown>;
+  };
+  meta.models.pin = {
+    table: 'pins',
+    schema: 'public',
+    kind: 'table',
+    columns: {
+      id: { ...column('id', false), auto: true },
+      workspaceId: column('workspace_id', false),
+      taskId: column('task_id'),
+      taskNumber: column('task_number'),
+      auditId: column('audit_id'),
+      targetType: column('target_type', true, 'text'),
+      targetId: column('target_id'),
+    },
+    primaryKey: ['id'],
+    uniques: {},
+    tenant: 'workspaceId',
+    relations: {
+      Task: {
+        kind: 'belongsTo',
+        target: 'task',
+        pairs: [['workspaceId', 'workspaceId'], ['taskId', 'id']],
+      },
+      Numbered: {
+        kind: 'belongsTo',
+        target: 'task',
+        pairs: [['taskId', 'id'], ['taskNumber', 'number']],
+      },
+      Audit: { kind: 'belongsTo', target: 'audit', pairs: [['auditId', 'id']] },
+      Target: {
+        kind: 'belongsTo',
+        target: 'task',
+        pairs: [['targetId', 'id']],
+        discriminator: {
+          column: 'targetType',
+          map: { task: 'task', audit: 'audit' },
+        },
+      },
+    },
+    replicaIdentity: 'default',
+  };
+  return schemaFor(meta as unknown as CosmoMetadata);
+}
+
+test('tenant: a reference written as a column is guarded per relation (B283)', () => {
+  const pins = pinned();
+  const pin = pins.models.pin;
+  const inScope = () =>
+    ctx({ schema: pins, tenant: { prop: 'workspaceId', value: 7 } });
+  const guards = (statement: string) =>
+    [...statement.matchAll(/'cosmo:tenant-ref:([^']*)'/g)].map((m) => m[1]);
+  const data = { taskId: 5, auditId: 1, targetType: 'task', targetId: 3 };
+  // Task (its tenant pair read off the stamp) and the polymorphic arm into a
+  // tagged model; not the half-written composite, not the untagged targets.
+  const created = text(compileCreate(inScope(), pin, { data }));
+  assertEq(guards(created), ['pin.taskId:task', 'pin.targetId:task'], 'create');
+  // The arm's guard holds only for rows the discriminator sends to it.
+  const arm = created.slice(created.lastIndexOf('not exists'));
+  assert(
+    /\$\d+::text = \$\d+ and/.test(arm),
+    `the arm compares its discriminator: ${arm}`,
+  );
+  // The batch path reads the same values out of its arrays.
+  assertEq(
+    guards(text(compileCreateMany(inScope(), pin, { data: [data, data] }))),
+    ['pin.taskId:task', 'pin.targetId:task'],
+    'createMany',
+  );
+  // An update that moves only the discriminator re-points the reference: the
+  // id is the row's own.
+  assertEq(
+    guards(
+      text(
+        compileUpdate(inScope(), pin, {
+          where: { id: 1 },
+          data: { targetType: 'task' },
+        }),
+      ),
+    ),
+    ['pin.targetId:task'],
+    'update by discriminator',
+  );
+  // Nothing outside a scope.
+  assertEq(
+    guards(
+      text(
+        compileCreate(ctx({ schema: pins, tenant: 'unscoped' }), pin, {
+          data: { ...data, workspaceId: 7 },
+        }),
+      ),
+    ),
+    [],
+    '$unscoped',
+  );
 });

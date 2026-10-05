@@ -138,6 +138,19 @@ workspace_id — it is not scoped, and a scoped client reads every tenant's
 comments by their own key; add the column (docs/tenancy.md)
 ```
 
+It also warns for every tagged model's foreign key into another tagged model
+that leaves the tenant column out (B283): the database holds such a key to
+_some_ row of the target, not to one of the same tenant. The composite key —
+`(workspace_id, task_id) → tasks (workspace_id, id)`, over a
+`unique (workspace_id, id)` — makes Postgres refuse a cross-tenant reference on
+every path, `$execute` included.
+
+`tenantKey.root?: { model, prop }` is the **tenant root** (B284): the one
+untagged model the tagged models' tenant columns reference by a single-column
+foreign key, and the property they reference (`workspace.id`). Absent when no
+tenant column has a foreign key; when they reference several tables, absent and
+`generate` says so — no one table is the tenant then.
+
 ### Client surface (`src/types/client.ts`)
 
 ```ts
@@ -217,9 +230,13 @@ which returns the soft-delete predicate ANDed with the scope predicate:
 - `'unscoped'`, or the model untagged → nothing.
 
 `$scope(value)` checks the value against the column's family (the `scalarValue`
-discipline: a string for an int column is refused), refuses `null` and a key
-other than the tenant prop, and returns a client whose model clients compile
-with `ctx.tenant` set.
+discipline: a string for an int column is refused) and its range (B289: an
+`int2` / `int4` / `int8` key refuses a value Postgres would refuse as `22003` at
+the first query), refuses `null` and a key other than the tenant prop, reads the
+argument's own keys only (B289: an inherited `workspaceId` is not the caller's),
+and returns a client whose model clients compile with `ctx.tenant` set. Every
+scoped miss says "or another tenant's", the nested to-one `update` check
+included (B289).
 
 ### Writes (`src/client/mutate.ts`)
 
@@ -241,6 +258,35 @@ with `ctx.tenant` set.
   scope's: a new tenant root is created through `$unscoped`.
 - **Connects** (`connect`, `set`, `connectOrCreate`'s lookup) look the target up
   through the predicate: another tenant's row is not found.
+- **A foreign key written as a column** (B283:
+  `comment.create({ data: {
+  taskId } })`,
+  `task.update({ data: { projectId } })`) is the same reference spelled without
+  the lookup. In a scoped client, every write that sets a column of a
+  `belongsTo` whose target is tagged — `create`, `createMany`, `update`,
+  `updateMany`, `upsert`, an `onConflict` update (its incoming row is the
+  insert's, guarded there) — carries a guard per such relation: no row of the
+  target with that key belongs to another tenant
+  (`not exists (select 1 from <target> where <key> = <value> and <tenant> <>
+  $scope)`),
+  raised through the marker trick as `invalid-query` ("names another tenant's
+  task", `mutate.ts#referenceGuards`). The value is the column as the written
+  row will hold it — the payload's, a stamp, or for an update the row's own when
+  only part of a composite key is written. A polymorphic `belongsTo` checks the
+  arm the discriminator names. A key that names no row is left to the foreign
+  key (`ForeignKeyError`), as on any client; a relation keyed with the tenant
+  column itself is satisfied by the stamp. The cost is one `exists` per such
+  relation, only when one of its columns is in the payload.
+- **The tenant root** (B284, `tenantKey.root`): a scoped client addresses every
+  write of the root model — `update`, `updateMany`, `delete`, `deleteMany`,
+  `upsert`'s update branch, an `onConflict` update, a nested write that reaches
+  it — by `<root key> = $scope` (`context.ts#rootPredicate`), so another
+  tenant's root is a `NotFoundError` ("…or another tenant's") or uncounted. Its
+  reads stay open (a workspace switcher lists every workspace), and a `create`,
+  which addresses no row, is allowed (the user's decision, 2026-10-05). Without
+  this the one table a forgotten `where` makes catastrophic — a root delete
+  cascades to all of a tenant's rows — was the one table the scope did not
+  cover.
 - **Upsert on a unique without the tenant column** (a global `email`): the
   update branch misses another tenant's row, the create branch hits its unique —
   `UniqueViolationError`. Documented, as soft delete documents its restore
@@ -317,8 +363,7 @@ with `ctx.tenant` set.
 - **The tenant root model itself** (`workspace`, keyed `id`, no `workspace_id`)
   is untagged: present on the root client and on every scoped client, which can
   read every workspace. Reading only "my" workspace is `where: { id }` — the
-  docs show it; tagging a model by its primary key is a possible follow-up, not
-  this spec.
+  docs show it. Its writes are the scope's own row ("Writes", B284).
 - **Including a tagged relation from an untagged root** on a scoped client
   (`workspace.findMany({ include: { Tasks: true } })`): every workspace, each
   with only the scope's tasks. On the root client the same query throws (the

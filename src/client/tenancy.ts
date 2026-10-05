@@ -7,6 +7,7 @@ import type { TenantScope } from './context.ts';
 import { showValue } from './context.ts';
 import { CosmoError } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
+import { baseName, INT8_MAX, INT8_MIN, INT_RANGE } from './validate.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -37,6 +38,17 @@ export function tenantColumn(
   return found;
 }
 
+/** Whether a scope reaches `model`'s rows: it is tagged, or it is the
+ * tenant root (B284), whose writes a scope addresses by its key. What makes
+ * a scoped miss say "or another tenant's". */
+export function scopeReaches(
+  schema: RuntimeSchema,
+  model: RuntimeModel,
+): boolean {
+  return model.meta.tenant !== undefined ||
+    schema.metadata.tenantKey?.root?.model === model.key;
+}
+
 /** What `value` should have been for the tenant column, or undefined when
  * it fits. Stricter than a filter's equality shorthand: a scope is one
  * value of the column's own carrier, so `'7'` for an integer key is
@@ -45,12 +57,26 @@ function carrierMiss(column: ColumnMeta, value: unknown): string | undefined {
   const family = column.decode;
   switch (family) {
     // A tenant id is a whole number in practice; a float key is not one.
-    case 'number':
-      return Number.isSafeInteger(value) ? undefined : 'a whole number';
-    case 'bigint':
-      return typeof value === 'bigint' || Number.isSafeInteger(value)
+    // The column's own range too (B289): 2 ** 31 for an `integer` key would
+    // otherwise pass here and fail at the first query as a Postgres 22003.
+    case 'number': {
+      if (!Number.isSafeInteger(value)) return 'a whole number';
+      const base = baseName(column.pgType);
+      const range = INT_RANGE[base];
+      return range === undefined ||
+          (range[0] <= (value as number) && (value as number) <= range[1])
         ? undefined
-        : 'a bigint (or a safe integer number)';
+        : `a whole number within ${base} (${range[0]} to ${range[1]})`;
+    }
+    case 'bigint': {
+      if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) {
+        return 'a bigint (or a safe integer number)';
+      }
+      const big = BigInt(value as bigint | number);
+      return INT8_MIN <= big && big <= INT8_MAX
+        ? undefined
+        : `within bigint (${INT8_MIN} to ${INT8_MAX})`;
+    }
     case 'boolean':
       return typeof value === 'boolean' ? undefined : 'true or false';
     case 'date':
@@ -84,7 +110,10 @@ export function scopeValue(schema: RuntimeSchema, arg: unknown): TenantScope {
   if (other !== undefined) {
     return fail(`\`${other}\` is not the tenant column`);
   }
-  const value = (arg as Rec)[tenant.prop];
+  // Own keys only, as every other intake reads them (B289).
+  const value = Object.hasOwn(arg, tenant.prop)
+    ? (arg as Rec)[tenant.prop]
+    : undefined;
   if (value === undefined || value === null) {
     return fail(
       `a scope is one tenant: ${tenant.prop} cannot be ${String(value)}`,

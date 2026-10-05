@@ -32,7 +32,7 @@ import type {
 } from '../types/validators.ts';
 import { CosmoError, ValidationError } from './errors.ts';
 import { artifactFormatProblem } from './schema.ts';
-import { isOpObject } from './payload.ts';
+import { isNowOp, isOpObject } from './payload.ts';
 import { classOf } from './refs.ts';
 import { refKeyOf } from './ref-shape.ts';
 import {
@@ -357,7 +357,7 @@ function isRef(column: ColumnMeta, value: unknown): boolean {
 // ---------------------- values, per decode family ----------------------
 
 /** Strip a `(typmod)`: `numeric(12,2)` → `numeric`. */
-function baseName(pgType: string): string {
+export function baseName(pgType: string): string {
   return pgType.replace(/\((?:[^()]*)\)/, '').trim();
 }
 
@@ -369,12 +369,12 @@ function typmod(pgType: string): number[] {
     : found[1].split(',').map((part) => Number(part.trim()));
 }
 
-const INT_RANGE: Record<string, readonly [number, number]> = {
+export const INT_RANGE: Record<string, readonly [number, number]> = {
   smallint: [-32768, 32767],
   integer: [-2147483648, 2147483647],
 };
-const INT8_MIN = -(2n ** 63n);
-const INT8_MAX = 2n ** 63n - 1n;
+export const INT8_MIN = -(2n ** 63n);
+export const INT8_MAX = 2n ** 63n - 1n;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
@@ -454,6 +454,16 @@ function checkValue(
       path,
       'type',
       `${at} takes a value, not a column reference — a payload that arrived must not choose which column a value is copied from`,
+    );
+  }
+  // The database clock (B286) is the server code's to choose, as a
+  // reference's source is: a body carries a value.
+  if (isNowOp(column, value)) {
+    return push(
+      issues,
+      path,
+      'type',
+      `${at} takes a value, not the database clock — \`{ now }\` is the server code's to write, not a payload's`,
     );
   }
   const family = column.decode;

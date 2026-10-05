@@ -790,7 +790,12 @@ export function buildModelClient(
               signal,
             );
             if (result.row === null) {
-              notFound(model, verb, typeof core.tenant === 'object');
+              notFound(
+                core.schema,
+                model,
+                verb,
+                typeof core.tenant === 'object',
+              );
             }
           } catch (error) {
             const race = lostRace(compiled, error);

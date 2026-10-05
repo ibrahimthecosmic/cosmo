@@ -373,6 +373,125 @@ test('naive timestamps read back as the instant written (B107)', async (t) => {
         }
       });
 
+      await t.step(
+        'B286: { now } writes the database clock, in the column type',
+        async () => {
+          const near = (got: Date, want: number, label: string) =>
+            assert(
+              Math.abs(got.getTime() - want) < 60_000,
+              `${label}: ${got.toISOString()} is not ${
+                new Date(want).toISOString()
+              }`,
+            );
+          const clock = async () =>
+            (await admin`select now() as now`)[0].now.getTime() as number;
+          const key = '00000000-0000-0000-0000-0000000b2860';
+          const created = await client.payment.create({
+            data: {
+              ...payment(key, instant),
+              localTs: { now: true },
+              paidOn: { now: true },
+            },
+            select: { localTs: true, paidOn: true },
+          });
+          const now = await clock();
+          near(created.localTs, now, 'a naive timestamp is the UTC clock');
+          assertSame(
+            created.paidOn.toISOString().slice(0, 10),
+            new Date(now).toISOString().slice(0, 10),
+            'a date is the UTC day',
+          );
+          // An offset, and a second value through the cached statement.
+          for (const hours of [1, -2]) {
+            const updated = await client.payment.update({
+              where: { id: key },
+              data: { localTs: { now: { plusMs: hours * 3_600_000 } } },
+              select: { localTs: true },
+            });
+            near(
+              updated.localTs,
+              (await clock()) + hours * 3_600_000,
+              `plusMs ${hours}h`,
+            );
+          }
+          // timestamptz, through updateMany, and createMany's per-row path
+          // beside a batched row.
+          await client.comment.updateMany({
+            where: { id: 1 },
+            data: { createdAt: { now: { plusMs: -30_000 } } },
+          });
+          near(
+            (await client.comment.findOne({ where: { id: 1 } })).createdAt,
+            (await clock()) - 30_000,
+            'timestamptz',
+          );
+          const keys = [
+            '00000000-0000-0000-0000-0000000b2861',
+            '00000000-0000-0000-0000-0000000b2862',
+          ];
+          await client.payment.createMany({
+            data: [
+              { ...payment(keys[0], instant), localTs: { now: true } },
+              payment(keys[1], instant),
+            ],
+          });
+          const rows = await client.payment.findMany({
+            where: { id: { in: keys } },
+            orderBy: { id: 'asc' },
+            select: { localTs: true },
+          });
+          near(rows[0].localTs, await clock(), 'createMany { now }');
+          assertSame(rows[1].localTs, instant, 'createMany value');
+          for (
+            const [value, message] of [
+              [{ now: false }, 'the database clock is { now: true }'],
+              [{ now: true, at: 1 }, 'the database clock is { now: true }'],
+              [{ now: { plus: 1 } }, 'the database clock is { now: true }'],
+              [
+                { now: { plusMs: 'soon' } },
+                '`data.localTs.now.plusMs` is a finite number of milliseconds, got "soon"',
+              ],
+            ] as const
+          ) {
+            let refused = '';
+            try {
+              await client.payment.update({
+                where: { id: key },
+                data: { localTs: value },
+              });
+            } catch (error) {
+              refused = (error as Error).message;
+            }
+            assert(
+              refused.includes(message),
+              `${JSON.stringify(value)}: ${refused}`,
+            );
+          }
+          // A cache hit binds a value no compile saw: re-checked.
+          let hit = '';
+          try {
+            await client.payment.update({
+              where: { id: key },
+              data: { localTs: { now: { plusMs: Infinity } } },
+            });
+          } catch (error) {
+            hit = (error as Error).message;
+          }
+          assert(hit.includes('finite number'), `cache hit: ${hit}`);
+          // A non-date column keeps its shape refusal.
+          let other = '';
+          try {
+            await client.payment.update({
+              where: { id: key },
+              data: { amount: { now: true } },
+            });
+          } catch (error) {
+            other = (error as Error).message;
+          }
+          assert(other.includes('unknown update op'), `numeric: ${other}`);
+        },
+      );
+
       for (const [, each] of clients) await each.$disconnect();
       await own.end();
       await admin.end();

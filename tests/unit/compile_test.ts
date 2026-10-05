@@ -184,14 +184,55 @@ test('read: include embeds the relation as an ordered jsonb lateral', () => {
         },
       },
     }).statement,
-    'select "t0"."id" as "id", "r2".v as "posts" from "public"."users" as "t0" ' +
+    // Window first (B282): the row is chosen, then the lateral runs for it.
+    'select "t0"."id" as "id", "r2".v as "posts" from (select "t0".* from "public"."users" as "t0" ' +
+      'where "t0"."id" = $1 limit 1) as "t0" ' +
       'left join lateral (select coalesce(jsonb_agg(sub.j order by sub."__o0" asc), \'[]\'::jsonb) as v ' +
-      'from (select jsonb_build_object($1::text, "t1"."title") as j, "t1"."id" as "__o0" ' +
+      'from (select jsonb_build_object($2::text, "t1"."title") as j, "t1"."id" as "__o0" ' +
       'from "public"."posts" as "t1" where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null ' +
-      'and "t1"."published" = $2 order by "t1"."id" asc) as sub) as "r2" on true ' +
-      'where "t0"."id" = $3 limit 1',
-    ['title', true, 1],
+      'and "t1"."published" = $3 order by "t1"."id" asc) as sub) as "r2" on true',
+    [1, 'title', true],
     'include',
+  );
+});
+
+test('read: a bounded page with laterals is chosen before they run (B282)', () => {
+  const include = {
+    select: { id: true, _count: { select: { posts: true } } },
+    orderBy: { name: 'desc' },
+    pageSize: 20,
+  };
+  assertSql(
+    compileFindMany(ctx(), model('user'), include).statement,
+    'select "t0"."id" as "id", "c2".n as "__cnt_posts" ' +
+      'from (select "t0".*, "t0"."name" as "__o0" from "public"."users" as "t0" ' +
+      'order by "t0"."name" desc limit $1) as "t0" ' +
+      'left join lateral (select count(*) as n from "public"."posts" as "t1" ' +
+      'where "t0"."id" = "t1"."author_id" and "t1"."deleted_at" is null) as "c2" on true ' +
+      'order by "t0"."__o0" desc',
+    [20],
+    'page',
+  );
+  // No bound, or no lateral: today's single-level text.
+  assertSql(
+    compileFindMany(ctx(), model('user'), {
+      select: { id: true },
+      orderBy: { name: 'desc' },
+      pageSize: 20,
+    }).statement,
+    'select "t0"."id" as "id" from "public"."users" as "t0" order by "t0"."name" desc limit $1',
+    [20],
+    'no lateral',
+  );
+  // `lock` names the table: the single level keeps it.
+  const locked = render(
+    compileFindMany(ctx(), model('user'), { ...include, lock: 'update' })
+      .statement,
+  ).text;
+  assert(
+    locked.includes('from "public"."users" as "t0" left join lateral') &&
+      locked.endsWith('for update of "t0"'),
+    `lock: ${locked}`,
   );
 });
 

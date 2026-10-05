@@ -1,10 +1,10 @@
 // MutationStream (specs/mutations.md): `stream: true` bulk mutations execute
 // inside ONE transaction — enumerated exception 3 of
-// specs/query-compilation.md — emitting each applied row: an all-or-nothing
-// create in slices of a statement each (B256), everything else row by row.
+// specs/query-compilation.md — emitting each applied row.
 // Default mode is all-or-nothing (first failure → rollback → finish(0,
-// false)); `continueOnError: true` wraps each row in a savepoint and commits
-// the survivors.
+// false)) and runs in slices of a statement each (B256 for creates, B285
+// for the rest); `continueOnError: true` wraps each row in a savepoint and
+// commits the survivors.
 import type { Sql, TransactionSql } from 'postgres';
 import { EventEmitter } from 'tseep/lib/ee-safe.js'; // B193, see subscription.ts
 import { CosmoError } from './errors.ts';
@@ -27,6 +27,7 @@ import {
   compileCreateRows,
   compileDelete,
   compileRestore,
+  compileStreamRows,
   compileUpdate,
 } from './mutate.ts';
 import { compileFindMany } from './compile.ts';
@@ -203,6 +204,83 @@ export function runMutationStream(
     return row;
   };
 
+  /** A create slice's statement: its rows, each with its position in the
+   * slice (B256). */
+  const createSlice = async (
+    on: Sql,
+    slice: Rec[],
+  ): Promise<[number, Rec][]> => {
+    const sliceQ = { ...query, data: slice };
+    const compiled = compileThrough(
+      undefined,
+      `${model.key}.createMany`,
+      sliceQ,
+      on,
+      () => ctxFor(core, sliceQ, on, selfWrite),
+      (ctx) => compileCreateRows(ctx, model, sliceQ),
+    );
+    const { rows, images } = await executeRows(
+      core,
+      { model: model.key, verb: 'createMany' },
+      compiled,
+      signal,
+    );
+    if (rows.length !== slice.length) throw new RowByRow();
+    selfWrite?.push(images);
+    return rows.map((row, index) => [compiled.order[index], row]);
+  };
+
+  /** An update / delete / restore slice's statement (B285): the picked keys
+   * written at once and each returned row paired with its key. A key with
+   * no row (this stream's own earlier write removed it) is the row-by-row
+   * path's skip, so the slice runs that way instead. */
+  const keyedSlice = async (
+    on: Sql,
+    slice: Rec[],
+  ): Promise<[number, Rec][]> => {
+    const sliceQ = {
+      ...rowQuery(query, kind, {}),
+      keys: slice,
+      data: query.data,
+      force: query.force,
+    };
+    delete (sliceQ as Rec).where;
+    const verb = `${kind}Many`;
+    const compiled = compileThrough(
+      undefined,
+      `${model.key}.${verb}`,
+      sliceQ,
+      on,
+      () => ctxFor(core, sliceQ, on, selfWrite),
+      (ctx) =>
+        compileStreamRows(
+          ctx,
+          model,
+          sliceQ,
+          kind as 'update' | 'delete' | 'restore',
+        ),
+    );
+    if (!compiled.batched) throw new RowByRow();
+    const { rows, images } = await executeRows(
+      core,
+      { model: model.key, verb },
+      compiled,
+      signal,
+    );
+    const keyOf = (row: Rec) =>
+      model.meta.primaryKey.map((prop) => String(row[prop])).join('\0');
+    const byKey = new Map(rows.map((row) => [keyOf(row), row]));
+    const paired = slice.map((key) => byKey.get(keyOf(key)));
+    if (rows.length !== slice.length || paired.includes(undefined)) {
+      throw new RowByRow();
+    }
+    selfWrite?.push(images);
+    return paired.map((row, index) => {
+      for (const prop of compiled.injected) delete row![prop];
+      return [index, row!];
+    });
+  };
+
   /** One slice as a batch, in its own savepoint: its rows with their
    * positions in the slice, or undefined (undone) when it must run row by
    * row. */
@@ -210,29 +288,14 @@ export function runMutationStream(
     tx: TransactionSql,
     slice: Rec[],
   ): Promise<[number, Rec][] | undefined> => {
-    if (!batchable(model, slice)) return undefined;
-    const sliceQ = { ...query, data: slice };
+    if (kind === 'create' && !batchable(model, slice)) return undefined;
     let result: [number, Rec][] | undefined;
     try {
       await tx.savepoint(async (sp) => {
         const on = sp as unknown as Sql;
-        const compiled = compileThrough(
-          undefined,
-          `${model.key}.createMany`,
-          sliceQ,
-          on,
-          () => ctxFor(core, sliceQ, on, selfWrite),
-          (ctx) => compileCreateRows(ctx, model, sliceQ),
-        );
-        const { rows, images } = await executeRows(
-          core,
-          { model: model.key, verb: 'createMany' },
-          compiled,
-          signal,
-        );
-        if (rows.length !== slice.length) throw new RowByRow();
-        selfWrite?.push(images);
-        result = rows.map((row, index) => [compiled.order[index], row]);
+        result = kind === 'create'
+          ? await createSlice(on, slice)
+          : await keyedSlice(on, slice);
       });
     } catch (error) {
       // An abort is the caller's: no slice runs again under it.
@@ -256,57 +319,65 @@ export function runMutationStream(
             kind,
             signal,
           );
-        // An all-or-nothing create batches (B256): a statement per
-        // BATCH_ROWS rows instead of one per row — 10,000 rows took 4.4 s
-        // one at a time, each its own round trip and plan. A slice that
-        // cannot pair its rows with the input (a skipped duplicate, a
-        // trigger that suppressed one) or that fails is undone to its
-        // savepoint and runs row by row, which emits the failing index.
-        const batched = kind === 'create' && !continueOnError &&
-          model.meta.primaryKey.length > 0;
-        let from = 0;
-        while (batched && from < items.length) {
-          const slice = items.slice(from, from + BATCH_ROWS);
-          const rows = await batch(tx as TransactionSql, slice);
-          if (rows === undefined) break;
-          for (const [position, row] of rows) {
-            count++;
-            emitter.emit('data', row, from + position);
-            // A handler that aborts stops the stream at that row, as the
-            // row-by-row path would before its next statement.
-            signal?.throwIfAborted();
-          }
-          from += slice.length;
-        }
-        for (let index = from; index < items.length; index++) {
-          let row: Rec | null;
-          if (continueOnError) {
-            try {
-              row = await (tx as TransactionSql).savepoint((sp) =>
-                runOne(sp as unknown as Sql, items[index])
-              ) as Rec | null;
-            } catch (error) {
-              emitter.emit('error', error as Error, index);
-              // An abort ends the loop instead of failing every remaining
-              // row against the same signal; this mode's promise is that
-              // the survivors commit (specs/cancellation.md).
-              if (signal?.aborted === true) break;
-              continue;
+        // An all-or-nothing stream batches: a statement per BATCH_ROWS rows
+        // instead of one per row — 10,000 creates took 4.4 s one at a time,
+        // each its own round trip and plan (B256), and a queue's claim of 10
+        // jobs was eleven statements (B285). A slice that cannot pair its
+        // rows with its input (a skipped duplicate, a trigger that
+        // suppressed one, a picked row this stream already removed) or that
+        // fails is undone to its savepoint and runs row by row, which emits
+        // the failing index; the next slice batches again.
+        const batched = !continueOnError && model.meta.primaryKey.length > 0;
+        for (let from = 0; from < items.length;) {
+          const slice = batched
+            ? items.slice(from, from + BATCH_ROWS)
+            : items.slice(from);
+          const rows = batched
+            ? await batch(tx as TransactionSql, slice)
+            : undefined;
+          if (rows !== undefined) {
+            for (const [position, row] of rows) {
+              count++;
+              emitter.emit('data', row, from + position);
+              // A handler that aborts stops the stream at that row, as the
+              // row-by-row path would before its next statement.
+              signal?.throwIfAborted();
             }
-          } else {
-            try {
-              row = await runOne(tx as unknown as Sql, items[index]);
-            } catch (error) {
-              emitter.emit('error', error as Error, index);
-              throw new StreamAbort();
+            from += slice.length;
+            continue;
+          }
+          const end = from + slice.length;
+          for (let index = from; index < end; index++) {
+            let row: Rec | null;
+            if (continueOnError) {
+              try {
+                row = await (tx as TransactionSql).savepoint((sp) =>
+                  runOne(sp as unknown as Sql, items[index])
+                ) as Rec | null;
+              } catch (error) {
+                emitter.emit('error', error as Error, index);
+                // An abort ends the loop instead of failing every remaining
+                // row against the same signal; this mode's promise is that
+                // the survivors commit (specs/cancellation.md).
+                if (signal?.aborted === true) break;
+                continue;
+              }
+            } else {
+              try {
+                row = await runOne(tx as unknown as Sql, items[index]);
+              } catch (error) {
+                emitter.emit('error', error as Error, index);
+                throw new StreamAbort();
+              }
+            }
+            // null = skipped (a skipDuplicates conflict): no data event, not
+            // counted, not an error (specs/mutations.md edge cases).
+            if (row !== null) {
+              count++;
+              emitter.emit('data', row, index);
             }
           }
-          // null = skipped (a skipDuplicates conflict): no data event, not
-          // counted, not an error (specs/mutations.md edge cases).
-          if (row !== null) {
-            count++;
-            emitter.emit('data', row, index);
-          }
+          from = end;
         }
       });
       committed = true;

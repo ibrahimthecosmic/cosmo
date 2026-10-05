@@ -2112,9 +2112,10 @@ export function buildLevelCore(
   baseFrom?: Fragment,
   basePreds: Fragment[] = [],
   extraPredicate?: Fragment,
+  root?: RootPage,
 ): LevelCore {
   const { sql } = ctx;
-  const { projection, order, preds, distinctExprs, base } = levelParts(
+  const { projection, order, preds, distinctExprs, base, i18n } = levelParts(
     ctx,
     scope,
     query,
@@ -2130,7 +2131,7 @@ export function buildLevelCore(
     : sql`${base} ${joinFragments(ctx, projection.laterals, ' ')}`;
 
   const wherePart = allOf(ctx, preds);
-  const limits = limitOffset(ctx, query, at);
+  const limits = root?.tail ?? limitOffset(ctx, query, at);
 
   const orderAliases = order.map((item, index) => ({
     alias: `__o${index}`,
@@ -2184,6 +2185,23 @@ export function buildLevelCore(
     return { query: outer, plan: projection.plan, orderAliases, scope };
   }
 
+  // Laterals only: the i18n fallback joins the window's own rows too (a
+  // `where` or an order may read it), so window first would not save it.
+  if (
+    root?.window === true && transport === 'native' && limits !== undefined &&
+    projection.laterals.length > 0
+  ) {
+    return {
+      query: windowFirst(ctx, scope, projection, order, base, wherePart, {
+        limits,
+        i18n,
+      }),
+      plan: projection.plan,
+      orderAliases,
+      scope,
+    };
+  }
+
   const selectList = transport === 'native'
     ? (projection.items.length === 0
       ? sql`1 as "__one"`
@@ -2212,6 +2230,79 @@ export function buildLevelCore(
   }
   if (limits !== undefined) statement = sql`${statement} ${limits}`;
   return { query: statement, plan: projection.plan, orderAliases, scope };
+}
+
+/** How an awaited read's root level is bounded (B282). `tail` is the limit
+ * clause when the caller owns it (`findOne`'s `limit 1`, a cursor's take);
+ * otherwise the level's own `page` / `pageSize` / `offset` give it.
+ * `window` allows the window-first shape — not under `lock`, whose
+ * `for update of <root>` must name the table, not a subquery. */
+export interface RootPage {
+  tail?: Fragment;
+  window: boolean;
+}
+
+/** A bounded root level with laterals, window first (B282, B233's live
+ * shape for the awaited read): the page is chosen over the bare rows —
+ * `<root>.*` and the order keys, filtered, ordered and limited — and the
+ * projection (include laterals, `_count`, relation aggregates) runs over
+ * those rows alone, under the root's own alias, so
+ * every column reference compiled against the scope reads the window's row.
+ * Built the other way round, Postgres runs each lateral for every matching
+ * row and the limit throws all but a page away whenever the order is not
+ * index-provided: 53 ms against 1.85 ms for a 20-row page of 2,000. */
+function windowFirst(
+  ctx: Ctx,
+  scope: Scope,
+  projection: Projection,
+  order: OrderItem[],
+  base: Fragment,
+  where: Fragment | undefined,
+  bounds: { limits: Fragment; i18n: Fragment | undefined },
+): Fragment {
+  const { sql } = ctx;
+  const root = ident(sql, scope.alias);
+  const aliases = order.map((_, index) => ident(sql, `__o${index}`));
+  const sorted = (items: Fragment[]) =>
+    joinFragments(
+      ctx,
+      items.map((expr, index) =>
+        sql`${expr} ${sql.unsafe(orderSuffix(order[index]))}`
+      ),
+      ', ',
+    );
+  let window = sql`select ${
+    joinFragments(
+      ctx,
+      [
+        sql`${root}.*`,
+        ...order.map((item, index) => sql`${item.expr} as ${aliases[index]}`),
+      ],
+      ', ',
+    )
+  } from ${base}`;
+  if (where !== undefined) window = sql`${window} where ${where}`;
+  if (order.length > 0) {
+    window = sql`${window} order by ${sorted(order.map((item) => item.expr))}`;
+  }
+  window = sql`${window} ${bounds.limits}`;
+  // A lateral is there for a projected relation: the list is never empty.
+  const page = sql`select ${joinFragments(ctx, projection.items, ', ')} from ${
+    joinFragments(
+      ctx,
+      [
+        sql`(${window}) as ${root}`,
+        ...(bounds.i18n === undefined ? [] : [bounds.i18n]),
+        ...projection.laterals,
+      ],
+      ' ',
+    )
+  }`;
+  return order.length === 0
+    ? page
+    : sql`${page} order by ${
+      sorted(aliases.map((alias) => sql`${root}.${alias}`))
+    }`;
 }
 
 // ---------------------- row locking (specs/row-locking.md) ----------------
@@ -2290,7 +2381,17 @@ export function compileFindMany(
     return compileCursorFind(ctx, model, query);
   }
   const scope = newScope(ctx, model);
-  const core = buildLevelCore(ctx, scope, query as LevelQuery, 'native', []);
+  const core = buildLevelCore(
+    ctx,
+    scope,
+    query as LevelQuery,
+    'native',
+    [],
+    undefined,
+    [],
+    undefined,
+    { window: query.lock === undefined },
+  );
   const lock = lockClause(ctx, scope, query);
   return {
     statement: lock === undefined ? core.query : ctx.sql`${core.query} ${lock}`,
@@ -2326,6 +2427,9 @@ export function compileRaw(
     'native',
     [],
     from,
+    [],
+    undefined,
+    { window: true },
   );
   return {
     statement: core.query,
@@ -2342,9 +2446,19 @@ export function compileFindOne(
 ): CompiledRead {
   const scope = newScope(ctx, model);
   const level: LevelQuery = { ...(query as LevelQuery) };
-  const core = buildLevelCore(ctx, scope, level, 'native', []);
+  const core = buildLevelCore(
+    ctx,
+    scope,
+    level,
+    'native',
+    [],
+    undefined,
+    [],
+    undefined,
+    { tail: ctx.sql`limit 1`, window: query.lock === undefined },
+  );
   const lock = lockClause(ctx, scope, query);
-  const statement = ctx.sql`${core.query} limit 1`;
+  const statement = core.query;
   return {
     statement: lock === undefined ? statement : ctx.sql`${statement} ${lock}`,
     plan: core.plan,
@@ -2764,6 +2878,12 @@ function compileCursorFind(
     withDeleted: query.withDeleted,
     onlyDeleted: query.onlyDeleted,
   };
+  const limit = param(ctx, ['take'], take, { transform: absOf });
+  const tail = skip === 0
+    ? sql`limit ${limit}`
+    : sql`limit ${limit} offset ${
+      cursorOffset(ctx, model, query, cursor, skip)
+    }`;
   const core = buildLevelCore(
     ctx,
     scope,
@@ -2773,15 +2893,12 @@ function compileCursorFind(
     undefined,
     [],
     keyset,
+    { tail, window: query.lock === undefined },
   );
-  const limit = param(ctx, ['take'], take, { transform: absOf });
-  const bounded = skip === 0
-    ? sql`${core.query} limit ${limit}`
-    : sql`${core.query} limit ${limit} offset ${
-      cursorOffset(ctx, model, query, cursor, skip)
-    }`;
   const lock = lockClause(ctx, scope, query);
-  const statement = lock === undefined ? bounded : sql`${bounded} ${lock}`;
+  const statement = lock === undefined
+    ? core.query
+    : sql`${core.query} ${lock}`;
   return { statement, plan: core.plan, reversed };
 }
 

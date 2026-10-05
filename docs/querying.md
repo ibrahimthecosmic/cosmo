@@ -782,6 +782,36 @@ await client.post.update({
 });
 ```
 
+### The database clock
+
+A date or timestamp column takes the server's clock instead of a value:
+`{ now: true }`, or `{ now: { plusMs } }` offset by a number of milliseconds
+(negative for the past). It works in a create or an update, `createMany` and the
+bulk verbs included, and writes the same clock cosmo's own `UpdatedAt` stamps
+do: `now()`, or its UTC wall clock or day for a naive `timestamp` or a `date`.
+Use it wherever a stamp is later compared with the database's clock, since a
+host's `new Date()` and the server's `now()` drift apart:
+
+```ts
+await client.post.update({
+  where: { id: 1 },
+  data: { publishedAt: { now: true } },
+});
+// Scheduled a minute ahead.
+await client.post.update({
+  where: { id: 2 },
+  data: { publishedAt: { now: { plusMs: 60_000 } } },
+});
+client.post.update({
+  where: { id: 1 },
+  // @ts-expect-error the offset is milliseconds, a number
+  data: { publishedAt: { now: { plusMs: '1 minute' } } },
+});
+```
+
+A validator refuses it: the clock is the server code's choice, not a request
+body's ([Validating payloads](validators.md)).
+
 ## Row-returning bulk writes
 
 `createManyAndReturn`/`updateManyAndReturn` don't exist as such — `stream: true`
@@ -793,15 +823,18 @@ rows, iterate it with `for await`, or listen to its events; await or iterate it
 before its first event (in the same tick you create it) — nothing is held until
 you do, so a stream read through its events alone keeps no rows.
 
-What a row costs depends on the verb. A `createMany` stream writes 1,000 rows
-per statement and reads them back in input order (10,000 rows: about 0.5 s); a
-slice whose rows it cannot pair with the input — a `skipDuplicates` row skipped,
-a trigger that suppressed one — or that fails runs again row by row, so every
-`error` still carries its row's index. `updateMany`, `deleteMany` and `restore`
-streams, and every `continueOnError` stream, run one statement per row: about
-0.4 ms each here, so 100,000 rows take most of a minute where the counting form
-takes the server's time for one `UPDATE`. Stream rows when you need them back;
-count them otherwise.
+A stream writes 1,000 rows per statement and reads them back through your
+projection, in order: the input's for `createMany` (10,000 rows: about 0.5 s),
+the pick's for `updateMany`, `deleteMany` and `restore` — one statement to pick
+and lock the rows, then one per slice (10,000 rows: about 0.7 s; a 10-row claim
+is two statements). A slice whose rows it cannot pair with its input — a
+`skipDuplicates` row skipped, a trigger that suppressed one, a picked row this
+stream already removed — or that fails runs again row by row, so every `error`
+still carries its row's index. A slice is one statement, so it behaves as the
+counting form does over the same rows: a trigger one row fires that removes
+another row of the slice runs after both were written. `continueOnError` streams
+run one statement per row in a savepoint each (about 0.8 ms a row here). Stream
+rows when you need them back; count them otherwise.
 
 ```ts
 const stream = client.comment.createMany({
