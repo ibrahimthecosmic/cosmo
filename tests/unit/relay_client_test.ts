@@ -1103,7 +1103,10 @@ test('relay client: a relay that falls silent past its heartbeat is lost (B197)'
       resumed: false,
       slot: 's',
       position: '0/1',
-      heartbeat: 20,
+      // A 300 ms window: frames 30 ms apart stay inside it however loaded
+      // the machine (at 20 — a 60 ms window — one stalled timer on a busy CI
+      // runner read as silence).
+      heartbeat: 100,
     });
     await started;
     // Frames inside the window keep it alive.
@@ -1112,8 +1115,9 @@ test('relay client: a relay that falls silent past its heartbeat is lost (B197)'
       first.frame({ t: 'position', lsn: `0/${i + 2}` });
     }
     assertEq(seen.lost, [], 'a relay that keeps writing is never lost');
-    // Then nothing — no close either: the link stopped delivering.
-    await sleep(120);
+    // Then nothing — no close either: the link stopped delivering. Polled,
+    // not slept: the watchdog's own timer may run late.
+    for (let i = 0; i < 150 && seen.lost.length === 0; i++) await sleep(20);
     assertEq(seen.lost.length, 1, `one outage (${seen.lost})`);
     assert(seen.lost[0].includes('silent'), seen.lost[0]);
     assertEq(first.closed?.code, 4000, 'the silent socket is abandoned');
