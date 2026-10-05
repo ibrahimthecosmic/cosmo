@@ -184,13 +184,20 @@ test('M11 durable slots', async (t) => {
           async () => (await slotRow())?.active_pid == null,
           'slot became inactive',
         );
-      /** Kill the durable slot's walsender and wait until the server has
-       * released the slot — a write after this lands in the gap. */
+      /** Kill the durable slot's walsender and wait until it has left the
+       * slot — a write after this lands in the gap, or just after the
+       * fork's reconnect took the slot again: on a loaded machine that can
+       * happen inside one poll, so "inactive" alone may never be seen
+       * (B279). The resume replays from the confirmed position either way. */
       const terminate = async () => {
+        const killed = (await slotRow())?.active_pid ?? null;
         await admin`select pg_terminate_backend(active_pid)
                     from pg_replication_slots
                     where slot_name = ${SLOT} and active_pid is not null`;
-        await untilInactive();
+        await until(
+          async () => (await slotRow())?.active_pid !== killed,
+          'the terminated walsender left the slot',
+        );
       };
 
       await t.step('configuration is checked at createClient', async () => {
@@ -252,12 +259,31 @@ test('M11 durable slots', async (t) => {
         async () => {
           await Promise.all([affected.next('data'), unaffected.next('data')]);
           await untilActive();
-          await sleep(150); // let the first onsubscribe land client-side
+          // The first onsubscribe has landed client-side: the stream is live
+          // (B279: this was a 150 ms sleep).
+          await client.$ready();
           await terminate();
           await admin`insert into labels (name) values ('m11-gap')`;
           // The gap's transaction arrives through the resumed slot and marks
-          // exactly what it touches.
-          const data = await affected.next('data');
+          // exactly what it touches. A miss says where the stream stood
+          // (B279 timed out here once under load, and 1,000 jittered
+          // reconnects never reproduced it).
+          const data = await affected.next('data', 20_000).catch(
+            async (error: Error) => {
+              throw new Error(
+                `${error.message}; slot ${
+                  JSON.stringify(
+                    await admin`
+                      select s.active_pid, s.confirmed_flush_lsn::text,
+                             pg_current_wal_lsn()::text as wal, r.state
+                      from pg_replication_slots s
+                      left join pg_stat_replication r on r.pid = s.active_pid
+                      where s.slot_name = ${SLOT}`,
+                  )
+                }; live ${JSON.stringify(client.$metrics().live)}`,
+              );
+            },
+          );
           assert(
             data.args[0].data.some((row: Loose) => row.name === 'm11-gap'),
             'the write during the gap is in the refreshed result',

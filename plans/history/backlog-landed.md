@@ -9,6 +9,41 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Filed while building the fourteenth round (2026-10-05; landed 2026-10-05)
+
+### B279 — `durable_test`'s resumed-reconnect step timed out once under load (landed 2026-10-05)
+
+- **Where from:** the round-14 merge gate (2026-10-05). One full `test:coverage`
+  run failed the step "a resumed reconnect replays the gap, no reset" of
+  `M11 durable slots` with `timed out waiting for 'data'` (it saw `loading`,
+  `data`, `error`): the outage was reported, and the gap's write never refreshed
+  the affected query within the helper's wait. The full run before passed it,
+  and so did the file alone 5 times; under `--coverage` beside six to eight
+  busy-loop CPU hogs it failed once in 16 runs.
+- **Why (unknown):** nothing round 14 changed sits on the reconnect path that is
+  plausibly involved (the B263 coverage check runs every 30 s; the step takes 8
+  s). The step sleeps 150 ms for "the first onsubscribe" before it terminates
+  the walsender, which is a timing assumption of the kind B151 replaced
+  elsewhere.
+- **Candidate:** B151's recipe (`plans/history/backlog-landed.md`): an in-test
+  diagnostic of which event the affected query got and when the slot resumed,
+  then a jittered single-scenario harness; replace the `sleep(150)` with a wait
+  on the state it stands for.
+- **Landed (2026-10-05):** hardened, cause not found. Nothing reproduced it:
+  `durable_test.ts` alone 30 times under `--coverage` beside eight busy-loop CPU
+  hogs; the fork's durable slot through 600 walsender kills at jittered moments
+  (some killed again mid-reconnect) under six hogs; a cosmo client with two live
+  queries through 400 such kills; and 250 fresh clients each killed 0–200 ms
+  after a first connect that resumed an existing slot — the test's exact shape.
+  Every gap write refreshed the affected query. The step now waits for the state
+  its `sleep(150)` stood for (`client.$ready()`, the stream live — B268), and
+  its gap wait is 20 s and reports the slot's position, the walsender's state
+  and `$metrics().live` on a miss, so a recurrence names its state. The
+  harnesses found one real hazard in the test's `terminate()`: under load the
+  fork can take the slot again inside a single 25 ms poll, so waiting for
+  `active_pid` to be NULL could time out; it now waits for the killed
+  walsender's pid to leave the slot.
+
 ## Randomized differential, porting from Kysely, many databases in one process, the docs executed (assessment 2026-10-04, fourteenth round; landed 2026-10-05)
 
 Four lenses no round had used, run inline in one session, no agents, Postgres 18
