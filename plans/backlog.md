@@ -42,14 +42,3 @@ The fourteenth round (B263–B278) landed 2026-10-05, after the thirteenth
   root client refuses tagged models (`$unscoped` is the escape); direct column
   only (`generate` warns about a child without it); one value per scope. Next:
   the four-stage build in the spec's "Build plan", in a fresh session.
-
-### B261 — `examples/blog`'s slug index goes partial at the v0.15.0 re-pin
-
-- **Where from:** B251. `docs/soft-delete.md` recommends a partial unique, and
-  the blog example uses a full `UNIQUE` on `posts.slug`.
-- **Why not now:** the example installs cosmo `#v0.14.0`, whose `pull` drops a
-  partial unique and whose artifact has no `liveUniques`; its CI would fail.
-- **Fix:** in the re-pin commit after v0.15.0 is tagged, a migration
-  `drop constraint posts_slug_key; create unique index posts_slug_live on posts
-  (slug) where deleted_at is null`,
-  then `cosmo pull` + `cosmo generate`.

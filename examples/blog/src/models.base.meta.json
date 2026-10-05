@@ -183,6 +183,9 @@
       "uniques": {
         "slug": ["slug"]
       },
+      "uniquesWhereNull": {
+        "slug": "deletedAt"
+      },
       "relations": {
         "Author": {
           "kind": "belongsTo",

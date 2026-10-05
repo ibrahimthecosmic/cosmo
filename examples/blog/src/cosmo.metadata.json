@@ -1,7 +1,7 @@
 {
   "version": 2,
   "generatedBy": "0.15.0",
-  "sourceHash": "d858167c31149c230f6b3533aee502e3dd2b6dcd83d9678cbe9d26d9ca469ebf",
+  "sourceHash": "f09310e932b84add1ca7b0cc48f87326e1cd0c7833483b59f7eaa8c066c39f8f",
   "publication": "cosmo",
   "models": {
     "author": {
@@ -263,6 +263,7 @@
       "uniques": {
         "slug": ["slug"]
       },
+      "liveUniques": ["slug"],
       "deletedAt": "deletedAt",
       "updatedAt": "updatedAt",
       "version": "version",

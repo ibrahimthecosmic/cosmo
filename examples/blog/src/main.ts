@@ -230,11 +230,13 @@ assert.equal(await client.post.count(), 1);
 assert.equal(await client.post.count({ withDeleted: true }), 2);
 const trashed = await client.post.findMany({
   onlyDeleted: true,
-  select: { slug: true, deletedAt: true },
+  select: { id: true, slug: true, deletedAt: true },
 });
 assert.equal(trashed[0].slug, 'drafts-are-fine');
 assert.ok(trashed[0].deletedAt instanceof Date);
-await client.post.restore({ where: { slug: 'drafts-are-fine' } });
+// The slug is unique among live posts only (a partial index), so it may
+// repeat among deleted ones: a restore addresses the row by its key.
+await client.post.restore({ where: { id: trashed[0].id } });
 assert.equal(await client.post.count(), 2);
 console.log('soft delete: excluded by default, restored');
 

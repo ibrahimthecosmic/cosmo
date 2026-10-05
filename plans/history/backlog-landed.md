@@ -9,6 +9,35 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Filed while building the thirteenth round (2026-10-02; B261 landed 2026-10-05)
+
+### B261 — `examples/blog`'s slug index goes partial at the v0.15.0 re-pin (landed 2026-10-05)
+
+- **Where from:** B251. `docs/soft-delete.md` recommends a partial unique, and
+  the blog example uses a full `UNIQUE` on `posts.slug`.
+- **Why not now:** the example installs cosmo `#v0.14.0`, whose `pull` drops a
+  partial unique and whose artifact has no `liveUniques`; its CI would fail.
+- **Fix:** in the re-pin commit after v0.15.0 is tagged, a migration
+  `drop constraint posts_slug_key; create unique index posts_slug_live on posts
+  (slug) where deleted_at is null`,
+  then `cosmo pull` + `cosmo generate`.
+- **Landed (2026-10-05):** in the re-pin commit after v0.15.0 (`59270a8`).
+  Migration `20261005000000_posts_slug_live_unique.sql`, then `pull` and
+  `generate`: the base file is unchanged (`slug: Unique<string>`), its cache
+  records `uniquesWhereNull`, and the artifact gains `liveUniques: ["slug"]`.
+  The partial unique made two restores by slug refuse, as B251 means them to:
+  the example's `main.ts` and `docs/soft-delete.md`'s restore snippet, which
+  `check:docs --run` executes against the blog's migrations. Both now find the
+  deleted row's `id` first. Both examples are pinned to `#v0.15.0` (the
+  lockfiles move cosmo to `59270a8` and the driver fork to v3.8.13), and
+  `examples/tasks` is regenerated to B271's artifact module. Verified on a fresh
+  PG 18 database each:
+  - blog: `migrate`, `seed`, `check` (`tsc` and `generate --check`), and the
+    script on Node, Deno and Bun;
+  - tasks: the README's order, and `drive` against a relay and two instances,
+    where all assertions passed;
+  - every guide: `check:docs` and `check:docs --run`.
+
 ## Filed while building the fourteenth round (2026-10-05; landed 2026-10-05)
 
 ### B279 — `durable_test`'s resumed-reconnect step timed out once under load (landed 2026-10-05)

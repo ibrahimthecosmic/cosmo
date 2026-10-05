@@ -127,11 +127,17 @@ plus `withDeleted: true` hard-deletes all rows.
 
 `restore` and `restoreMany` mirror the singular/bulk split of every mutation and
 exist only on soft-deletable models. They address deleted rows only; restoring a
-live row is a not-found.
+live row is a not-found. The blog's slug is unique among live posts only (see
+[Uniqueness](#uniqueness-and-cascades)), so a restore finds the row's key first:
 
 ```ts
-const back = await client.post.restore({
+const [gone] = await client.post.findMany({
+  onlyDeleted: true,
   where: { slug: 'hello-cosmo' },
+  select: { id: true },
+});
+const back = await client.post.restore({
+  where: { id: gone!.id },
   select: { id: true, title: true },
 });
 back.title;
