@@ -7,6 +7,7 @@
 import type { Sql } from 'postgres';
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
+import { ConnectionError } from '../../src/client/errors.ts';
 import {
   isConnectionError,
   parseLsn,
@@ -108,6 +109,12 @@ test('replicas: only a node that never answered fails over', () => {
   }
   // …and the socket / DNS failures the driver passes through, which is what
   // a host that is actually down raises.
+  assert(
+    isConnectionError(
+      new ConnectionError({ code: 'EADDRNOTAVAIL', cause: new Error('x') }),
+    ),
+    'a wrapped one, whatever its code (B298)',
+  );
   assert(isConnectionError(socketError()), 'ECONNREFUSED');
   assert(
     isConnectionError(socketError('ENOTFOUND', 'getaddrinfo')),

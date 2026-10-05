@@ -14,6 +14,7 @@
 // second joined, and workerd refuses `eval` outright.
 import { EventEmitter } from 'tseep/lib/ee-safe.js';
 import { outsideCallback } from './callback-scope.ts';
+import { captureContext } from '../runtime/async-context.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import { type ClientCore, ctxFor, type Op, runStatement } from './execute.ts';
@@ -205,6 +206,16 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   private lifetime:
     | { signal: AbortSignal; onAbort: () => void }
     | undefined;
+  /** The async context the subscription was created in (B292): its
+   * listeners run there, whichever context the refresh behind an event ran
+   * in — a request's tracing span, logger or "current tenant" is the
+   * subscriber's, never another request's. */
+  private readonly subscriber = captureContext();
+
+  /** `emit`, in the subscriber's async context. */
+  protected send(event: string, ...args: unknown[]): void {
+    this.subscriber(() => this.emit(event, ...args));
+  }
 
   constructor(live: LiveContext, model: RuntimeModel, query: Rec) {
     super();
@@ -271,7 +282,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.live.engine.register(this);
     this.live.subscriptions.add(this);
     queueMicrotask(() => {
-      if (!this.destroyed) this.emit('loading');
+      if (!this.destroyed) this.send('loading');
     });
     this.live.engine.runNow(this);
     // A `signal` on a subscribing query is the subscription's lifetime
@@ -427,7 +438,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       }
     }
     this.deltaBase = current;
-    this.emit('delta', { added, changed, removed }, settled);
+    this.send('delta', { added, changed, removed }, settled);
   }
 
   protected buildTables(): Map<string, TableReg> {
@@ -952,7 +963,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.awaiting = [];
     for (const each of awaiting) each.reject(error);
     if (this.hasListeners('error') === true) {
-      this.emit('error', error);
+      this.send('error', error);
       return;
     }
     if (awaiting.length > 0) return;
@@ -989,7 +1000,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const awaiting = this.awaiting;
     this.awaiting = [];
     for (const each of awaiting) each.resolve(payload);
-    this.emit('data', payload, settled);
+    this.send('data', payload, settled);
     this.emitDelta(payload, settled);
   }
 
@@ -1061,7 +1072,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     }
     this.carryPaging(merged);
     this.validate(merged);
-    this.emit('patch', merged);
+    this.send('patch', merged);
     this.move(merged);
   }
 
@@ -1090,7 +1101,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         }),
       );
     }
-    this.emit('destroy');
+    this.send('destroy');
     this.removeAllListeners();
   }
 
@@ -1110,7 +1121,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.group = this.live.shares.join(this.model, this.kind, this);
     this.tables = this.buildTables();
     this.live.engine.swap(this);
-    this.emit('loading');
+    this.send('loading');
     this.live.engine.runNow(this);
   }
 

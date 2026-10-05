@@ -1075,7 +1075,7 @@ test('mutate: a direct write re-reads its rows for the overlap refusal (B123)', 
   ).text;
   assert(
     connect.includes('as __a join') &&
-      /"w\d+" as \(select "t\d+"\.\* from "public"\."posts" as "t\d+" where "t\d+"\."id" = \$\d+ and "t\d+"\."deleted_at" is null\) select/
+      /"w\d+" as \(select "t\d+"\.\* from "public"\."posts" as "t\d+" where "t\d+"\."id" = \$\d+ and "t\d+"\."deleted_at" is null and exists \(select 1 from "w\d+"\)\) select/
         .test(connect),
     `connect pick: ${connect}`,
   );

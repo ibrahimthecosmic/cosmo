@@ -106,6 +106,63 @@ test('M3 transactions', async (t) => {
         );
       });
 
+      await t.step(
+        'a failure keeps the frame that called $transaction (B298)',
+        async () => {
+          const caught = async (run: () => Promise<unknown>) => {
+            try {
+              await run();
+            } catch (error) {
+              return error;
+            }
+            throw new Error('expected a rejection');
+          };
+          // A statement's error inside the body: its async chain leads back
+          // to the driver's BEGIN, and the caller's frames are appended.
+          async function signUpHandler() {
+            return await client.$transaction(async (tx: Loose) => {
+              await tx.label.create({ data: { name: 'b298' } });
+              await tx.label.create({ data: { name: 'b298' } });
+            });
+          }
+          const unique = await caught(signUpHandler) as Error;
+          assert(
+            unique.stack!.includes('signUpHandler'),
+            `the callback form: ${unique.stack}`,
+          );
+          async function batchHandler() {
+            return await client.$transaction([
+              client.label.create({ data: { name: 'b298' } }),
+              client.label.create({ data: { name: 'b298' } }),
+            ]);
+          }
+          const batch = await caught(batchHandler) as Error;
+          assert(
+            batch.stack!.includes('batchHandler'),
+            `the batch form: ${batch.stack}`,
+          );
+          // An error object the body throws twice carries the frames once;
+          // a thrown non-Error is left as it is.
+          const shared = new Error('shared');
+          async function twiceHandler() {
+            return await client.$transaction(() => Promise.reject(shared));
+          }
+          for (let i = 0; i < 2; i++) await caught(twiceHandler);
+          assertSame(
+            shared.stack!.split('twiceHandler').length,
+            2,
+            'one copy',
+          );
+          assertSame(
+            await caught(() =>
+              client.$transaction(() => Promise.reject('a string'))
+            ),
+            'a string',
+            'not an Error',
+          );
+        },
+      );
+
       await t.step('options land in BEGIN', async () => {
         await assertThrows(
           () =>

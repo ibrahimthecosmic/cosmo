@@ -26,11 +26,13 @@ import {
 import { checksum } from '../../src/cli/migrate/split.ts';
 import {
   applyMigrations,
+  localUrl,
   LOCK_ATTEMPTS,
   migrateNew,
   MigrationError,
 } from '../../src/cli/migrate/mod.ts';
 import { resolveLedger } from '../../src/cli/migrate/ledger.ts';
+import { assertSame } from './asserts.ts';
 
 const LEDGER = 'cosmo_migrations';
 
@@ -544,7 +546,7 @@ COMMIT;`,
       assert(result.code === 2, 'unknown subcommand exits 2');
       assertContains(
         result.err,
-        "unknown subcommand 'rollback' (status, new, baseline)",
+        "unknown subcommand 'rollback' (status, new, baseline, reset)",
       );
     });
 
@@ -884,6 +886,16 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
         rmSync(join(migrations, C));
         const dropWarn = await run(['baseline', '--force']);
         assertContains(dropWarn.err, `cosmo migrate: missing: ${C}`);
+        // And its row: a ledger ahead of the files holds back the pull
+        // hand-off the steps below exercise (B294).
+        const ledger = postgres(url, { prepare: false });
+        try {
+          await ledger.unsafe('DELETE FROM schema_history WHERE name = $1', [
+            C,
+          ]);
+        } finally {
+          await ledger.end();
+        }
       },
     );
 
@@ -1493,7 +1505,8 @@ CREATE TABLE sq_c (id int);
       async () => {
         remove(SQUASH);
         const EARLY = '20251201000000_initial_schema.sql';
-        write(EARLY, 'CREATE TABLE sq_a (id int);');
+        // A dump's own text — the same bytes as A would be A renamed (B293).
+        write(EARLY, '-- pg_dump\nCREATE TABLE sq_a (id int);');
         const result = await run();
         assertContains(
           result.err,
@@ -1722,4 +1735,258 @@ CREATE TABLE sq_c (id int);
       rmSync(dir, { recursive: true });
     },
   );
+});
+
+test('cosmo migrate: a team on one schema — renames, a database ahead, reset (B293, B294)', async (t) => {
+  await withDatabase('migrate_team', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const migrations = join(dir, 'migrations');
+    mkdirSync(migrations);
+    const write = (name: string, text: string): void =>
+      writeFileSync(join(migrations, name), text);
+    const config = {
+      url: 'env:DATABASE_URL',
+      models: { base: 'models.base.ts', entry: 'models.ts' },
+      import: importSourceFor(dir),
+      migrations: { dir: 'migrations' },
+    };
+    const writeConfig = (value: unknown): void =>
+      writeFileSync(join(dir, 'cosmo.json'), JSON.stringify(value));
+    writeConfig(config);
+    const env = { DATABASE_URL: url };
+    const cli = (args: string[]) => runCli(args, { cwd: dir, env });
+    const base = () => readFileSync(join(dir, 'models.base.ts'), 'utf8');
+    const GADGETS = '20260101090000_gadgets.sql';
+    const RETIMED = '20260101120000_gadgets.sql';
+    write(GADGETS, 'CREATE TABLE gadgets (id serial PRIMARY KEY, name text);');
+    const first = await cli(['migrate']);
+    assert(first.code === 0, `migrate: ${first.err}\n${first.out}`);
+
+    await t.step(
+      'B293: a file renamed after it applied is re-recorded, not re-run',
+      async () => {
+        rmSync(join(migrations, GADGETS));
+        write(
+          RETIMED,
+          'CREATE TABLE gadgets (id serial PRIMARY KEY, name text);',
+        );
+        const status = await cli(['migrate', 'status']);
+        assert(status.code === 1, `status flags the rename: ${status.out}`);
+        assertContains(
+          status.out,
+          `renamed       ${RETIMED}  (applied as ${GADGETS} `,
+        );
+        assertContains(status.out, '0 missing, 1 renamed');
+        const dry = await cli(['migrate', '--dry-run', '--no-pull']);
+        assertContains(dry.out, `would record ${GADGETS} → ${RETIMED}`);
+        assert(
+          (await ledgerNames(url)).includes(GADGETS),
+          'a dry run writes nothing',
+        );
+        const result = await cli(['migrate', '--no-pull']);
+        assert(result.code === 0, `migrate: ${result.err}\n${result.out}`);
+        assertContains(
+          result.out,
+          `renamed ${GADGETS} → ${RETIMED} (the same file, applied under its old name; no SQL runs)`,
+        );
+        assertContains(result.out, 'cosmo migrate: nothing to apply');
+        assert(
+          (await ledgerNames(url)).join() === RETIMED,
+          'the ledger follows',
+        );
+        const after = await cli(['migrate', 'status']);
+        assert(after.code === 0, `clean: ${after.out}`);
+        // One body in two files says nothing about which is the old one.
+        const BLANK_A = '20260101130000_blank.sql';
+        write(BLANK_A, 'SELECT 1;');
+        await cli(['migrate', '--no-pull']);
+        rmSync(join(migrations, BLANK_A));
+        write('20260101140000_blank.sql', 'SELECT 1;');
+        write('20260101150000_blank.sql', 'SELECT 1;');
+        const twice = await cli(['migrate', 'status']);
+        assertContains(twice.out, `missing       ${BLANK_A}`);
+        assertContains(twice.out, 'pending       20260101140000_blank.sql');
+        rmSync(join(migrations, '20260101140000_blank.sql'));
+        rmSync(join(migrations, '20260101150000_blank.sql'));
+        write(BLANK_A, 'SELECT 1;');
+      },
+    );
+
+    const TAGS = '20260101160000_tags.sql';
+    const POSTS = '20260101170000_posts.sql';
+
+    await t.step(
+      'B294: a database ahead of the checkout is not pulled into it',
+      async () => {
+        // Another branch migrates the shared dev database …
+        const before = base();
+        write(TAGS, 'CREATE TABLE tags (id serial PRIMARY KEY, label text);');
+        const other = await cli(['migrate']);
+        assert(other.code === 0, `the other branch: ${other.err}`);
+        assertContains(base(), 'export interface TagsBase');
+        // … and this branch, without its file, adds its own.
+        rmSync(join(migrations, TAGS));
+        writeFileSync(join(dir, 'models.base.ts'), before);
+        write(POSTS, 'CREATE TABLE posts (id serial PRIMARY KEY, title text);');
+        const result = await cli(['migrate']);
+        assert(result.code === 0, `migrate: ${result.err}\n${result.out}`);
+        assertContains(result.out, `applied ${POSTS}`);
+        assertContains(
+          result.err,
+          `cosmo migrate: the database has migrations this checkout lacks (${TAGS}); not pulling — \`cosmo migrate reset\` rebuilds it from this checkout's files`,
+        );
+        assertSame(base(), before, 'the base file is untouched');
+        // An explicit pull still runs, and says what it carries in.
+        const pulled = await cli(['pull', '--no-scaffold']);
+        assert(pulled.code === 0, `pull: ${pulled.err}`);
+        assertContains(
+          pulled.err,
+          `cosmo pull: the database has migrations this checkout lacks (${TAGS}); pulling carries their schema into this checkout`,
+        );
+        assertContains(base(), 'export interface TagsBase');
+        writeFileSync(join(dir, 'models.base.ts'), before);
+        // A failed check is no reason to stop a pull.
+        write('20260101180000_broken.sql', '-- cosmo: squashes a .. b\n');
+        const broken = await cli(['pull', '--no-scaffold']);
+        assert(broken.code === 0, `pull past a bad file: ${broken.err}`);
+        assert(!broken.err.includes('lacks'), broken.err);
+        rmSync(join(migrations, '20260101180000_broken.sql'));
+        writeFileSync(join(dir, 'models.base.ts'), before);
+      },
+    );
+
+    await t.step(
+      'B294: migrate reset rebuilds the database from the checkout',
+      async () => {
+        const result = await cli(['migrate', 'reset']);
+        assert(result.code === 0, `reset: ${result.err}\n${result.out}`);
+        assertContains(
+          result.out,
+          'cosmo migrate reset: dropped every schema (public) and recreated public',
+        );
+        assertContains(result.out, `applied ${POSTS}`);
+        assertSame(
+          await ledgerNames(url),
+          [RETIMED, '20260101130000_blank.sql', POSTS],
+          "the checkout's files, all of them",
+        );
+        assert(!(await tableExists(url, 'tags')), 'the other branch is gone');
+        assert(!base().includes('TagsBase'), 'the pull ran');
+        assertContains(base(), 'export interface PostsBase');
+        // A fresh database's public schema: anyone may use it.
+        const sql = postgres(url, { prepare: false });
+        try {
+          const [{ usage }] = await sql`
+            select has_schema_privilege('public', 'public', 'USAGE') as usage`;
+          assert(usage === true, 'public is usable by everyone');
+        } finally {
+          await sql.end();
+        }
+        // The database itself, dropped and created again.
+        const again = await cli([
+          'migrate',
+          'reset',
+          '--database',
+          '--no-pull',
+        ]);
+        assert(again.code === 0, `--database: ${again.err}\n${again.out}`);
+        assertContains(
+          again.out,
+          'cosmo migrate reset: dropped and created database',
+        );
+        assertSame((await ledgerNames(url)).length, 3, 'reapplied');
+      },
+    );
+
+    await t.step('B294: what reset counts as this machine', () => {
+      for (
+        const [where, local] of [
+          ['postgres://u@localhost/db', true],
+          ['postgres://u@127.0.0.1:5433/db', true],
+          ['postgres://u@[::1]/db', true],
+          ['postgres:///db', true],
+          ['postgres://u@db.internal/db?host=/var/run/postgresql', true],
+          ['postgres://u@db.internal/db', false],
+          ['not a url', false],
+        ] as const
+      ) assertSame(localUrl(where), local, where);
+    });
+
+    await t.step('B294: what reset refuses without --force', async () => {
+      const remote = await runCli(
+        ['migrate', 'reset', '--url', url.replace('127.0.0.1', 'db.invalid')],
+        { cwd: dir, env },
+      );
+      assert(remote.code === 4, `exit 4, got ${remote.code}`);
+      assertContains(
+        remote.err,
+        'cosmo migrate reset: the database is not on this machine',
+      );
+      const sql = postgres(url, { prepare: false });
+      try {
+        await sql.unsafe(
+          `ALTER TABLE ${LEDGER} ADD COLUMN IF NOT EXISTS project text`,
+        );
+        await sql.unsafe(
+          `INSERT INTO ${LEDGER} (name, checksum, duration_ms, project) VALUES ('20250101000000_theirs.sql', 'x', 0, 'billing')`,
+        );
+      } finally {
+        await sql.end();
+      }
+      const shared = await cli(['migrate', 'reset', '--no-pull']);
+      assert(shared.code === 4, `exit 4, got ${shared.code}`);
+      assertContains(
+        shared.err,
+        `this database's ledger holds project "billing"'s migrations too`,
+      );
+      const forced = await cli(['migrate', 'reset', '--no-pull', '--force']);
+      assert(forced.code === 0, `--force: ${forced.err}`);
+      // The seed's inputs are checked before anything is dropped.
+      writeConfig({ ...config, seed: 'seed.ts' });
+      const unseeded = await cli(['migrate', 'reset', '--no-pull']);
+      assert(unseeded.code === 2, `exit 2, got ${unseeded.code}`);
+      assertContains(unseeded.err, 'names a seed but no metadata artifact');
+      writeConfig(config);
+    });
+
+    await t.step('B294: reset runs the seed', async () => {
+      // The other branch's pull appended a stub to the user-owned entry
+      // file; the developer takes it back out (git checkout).
+      writeFileSync(
+        join(dir, 'models.ts'),
+        `import type { ModelEntry } from '${config.import}';
+import type { GadgetsBase, PostsBase } from './models.base.ts';
+export interface Gadget extends GadgetsBase {}
+export interface Post extends PostsBase {}
+export type Models = { gadget: ModelEntry<Gadget>; post: ModelEntry<Post> };
+`,
+      );
+      const generated = await cli([
+        'generate',
+        '--metadata',
+        'cosmo.metadata.ts',
+      ]);
+      assert(generated.code === 0, `generate: ${generated.err}`);
+      writeFileSync(
+        join(dir, 'seed.ts'),
+        "export default (client) => client.gadget.create({ data: { name: 'seeded' } });\n",
+      );
+      writeConfig({
+        ...config,
+        metadata: 'cosmo.metadata.ts',
+        seed: 'seed.ts',
+      });
+      const result = await cli(['migrate', 'reset', '--no-pull']);
+      assert(result.code === 0, `reset: ${result.err}\n${result.out}`);
+      assertContains(result.out, 'cosmo seed: done in ');
+      const sql = postgres(url, { prepare: false });
+      try {
+        const rows = await sql`select name from gadgets`;
+        assertSame(rows.map((row) => row.name), ['seeded'], 'seeded');
+      } finally {
+        await sql.end();
+      }
+    });
+    rmSync(dir, { recursive: true, force: true });
+  });
 });

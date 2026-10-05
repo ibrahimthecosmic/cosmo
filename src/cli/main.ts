@@ -33,9 +33,12 @@ import { seed } from './seed.ts';
 import { Interrupted } from './session.ts';
 import { relay, RELAY_DEFAULTS } from './relay.ts';
 import {
+  aheadMessage,
+  ledgerAhead,
   migrate,
   migrateBaseline,
   migrateNew,
+  migrateReset,
   migrateStatus,
 } from './migrate/mod.ts';
 
@@ -56,6 +59,9 @@ Usage:
   cosmo migrate new <name>            Scaffold a timestamped migration file.
   cosmo migrate baseline [--force]    Record every file as applied without
                                       running it (adopting an existing DB).
+  cosmo migrate reset [--database]    Drop every schema (or the database),
+                                      apply every file, then seed — a dev
+                                      database rebuilt from this checkout.
   cosmo seed [file]                   Run a seed module against a client built
                                       from the config (config: seed).
   cosmo relay [options]               Own one replication slot and fan its
@@ -112,6 +118,10 @@ and generate options its hand-off uses):
   --no-pull              migrate: skip the pull + generate --check hand-off
                          (the publication reconcile still runs).
   --force                migrate baseline: allow a non-empty ledger.
+                         migrate reset: reset a database not on this machine,
+                         or one whose ledger another project shares.
+  --database             migrate reset: drop and create the database itself
+                         instead of its schemas.
   --listen <host:port>   relay: listen address (config: relay.listen;
                          default 127.0.0.1:7433).
   --slot <name>          relay: the durable slot (config: relay.slot;
@@ -220,6 +230,18 @@ export async function main(args: string[]): Promise<number> {
       case 'pull': {
         const { config, dir } = loadConfig(getCwd(), values.config);
         const url = connectionUrl(config, values.url);
+        // A database another branch migrated: its schema is about to land
+        // in this checkout's files (B294).
+        const ahead = await ledgerAhead({
+          url,
+          dir: resolvePath(
+            dir,
+            config.migrations?.dir ?? DEFAULT_MIGRATIONS_DIR,
+          ),
+          table: config.migrations?.table ?? DEFAULT_MIGRATIONS_TABLE,
+          project: config.project,
+        });
+        if (ahead.length > 0) console.error(aheadMessage('cosmo pull', ahead));
         await pull(pullOptions(url, values, config, dir));
         return 0;
       }
@@ -293,7 +315,7 @@ export async function main(args: string[]): Promise<number> {
           });
         }
         const handOff = new HandOff(url, values, config, dir);
-        return await migrate({
+        const run = {
           ...connection,
           dryRun: values['dry-run'] === true,
           repair: values.repair === true,
@@ -304,6 +326,29 @@ export async function main(args: string[]): Promise<number> {
           afterApply: values['no-pull'] === true
             ? undefined
             : () => handOff.pull(),
+        };
+        if (sub !== 'reset') return await migrate(run);
+        // The seed's inputs are checked before anything is dropped.
+        const seedPath = config.seed === undefined
+          ? undefined
+          : resolvePath(dir, config.seed);
+        const metadataPath = handOff.metadataPath;
+        if (seedPath !== undefined && metadataPath === undefined) {
+          throw new UsageError(
+            'cosmo migrate reset: cosmo.json names a seed but no metadata artifact (set metadata, or pass --metadata)',
+          );
+        }
+        return await migrateReset({
+          ...run,
+          database: values.database === true,
+          force: values.force === true,
+          seed: seedPath === undefined ? undefined : () =>
+            seed({
+              url,
+              seedPath,
+              metadataPath: metadataPath!,
+              log: console.log,
+            }),
         });
       }
       case 'seed': {
@@ -560,6 +605,19 @@ const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
   ['migrate status', { positionals: 2, flags: ['dir'] }],
   ['migrate new', { positionals: 3, flags: ['dir'] }],
   ['migrate baseline', { positionals: 2, flags: ['dir', 'force'] }],
+  ['migrate reset', {
+    positionals: 2,
+    flags: [
+      'dir',
+      'force',
+      'database',
+      'no-pull',
+      ...PULL_FLAGS,
+      'metadata',
+      'classes',
+      'publication',
+    ],
+  }],
   ['seed', { positionals: 2, flags: ['metadata'] }],
   ['relay', {
     positionals: 1,
@@ -594,7 +652,7 @@ const GENERAL: ReadonlySet<string> = new Set([
   'version',
 ]);
 
-const MIGRATE_SUBCOMMANDS = ['status', 'new', 'baseline'];
+const MIGRATE_SUBCOMMANDS = ['status', 'new', 'baseline', 'reset'];
 
 /** The invocation's name in `INVOCATIONS`; an unknown migrate subcommand is
  * refused here, before its flags are judged against the wrong table. */
@@ -603,7 +661,7 @@ function invocation(command: string, positionals: string[]): string {
   if (command !== 'migrate' || sub === undefined) return command;
   if (!MIGRATE_SUBCOMMANDS.includes(sub)) {
     throw new UsageError(
-      `cosmo migrate: unknown subcommand '${sub}' (status, new, baseline)`,
+      `cosmo migrate: unknown subcommand '${sub}' (status, new, baseline, reset)`,
     );
   }
   return `migrate ${sub}`;
@@ -914,6 +972,7 @@ const OPTIONS = {
   'allow-out-of-order': { type: 'boolean' },
   'no-pull': { type: 'boolean' },
   force: { type: 'boolean' },
+  database: { type: 'boolean' },
   listen: { type: 'string' },
   slot: { type: 'string' },
   token: { type: 'string' },

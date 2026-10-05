@@ -156,8 +156,8 @@ the same way:
   dangerous. A repeatable option (`--schema`, `--replica-identity-full`) and a
   repeated switch lose nothing, and pass.
 - **A command takes the positionals it names**: `seed [file]`,
-  `migrate new <name>`, `migrate status`, `migrate baseline`; none elsewhere.
-  `cosmo pull models` pulled as if the word were not there, and
+  `migrate new <name>`, `migrate status`, `migrate baseline`, `migrate reset`;
+  none elsewhere. `cosmo pull models` pulled as if the word were not there, and
   `--replica-identity-full comments posts` — the spelling `docs/live-queries.md`
   printed — set `comments` and dropped `posts`; a word after a repeatable option
   is refused with "repeat it for each". An unknown migrate subcommand is named
@@ -202,7 +202,7 @@ read a database outage as "migrations pending":
 | Code | Meaning                                                                                                                                                                                           |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 0    | Done.                                                                                                                                                                                             |
-| 1    | The check found something: `migrate status` (pending, modified, out-of-order, a squash to record or blocked), `generate --check` (stale or missing artifact). Only a check exits 1.               |
+| 1    | The check found something: `migrate status` (pending, modified, out-of-order, renamed, a squash to record or blocked), `generate --check` (stale or missing artifact). Only a check exits 1.      |
 | 2    | Usage or configuration: an unknown command, subcommand or option, an option given twice or with a bad value, a `cosmo.json` that does not parse, a path or connection URL that is not configured. |
 | 3    | The database could not be reached or refused the login — the "cannot connect" failures above.                                                                                                     |
 | 4    | The command ran and failed: a migration statement, a seed that threw, a refused model, a server refusal mid-command.                                                                              |
@@ -313,6 +313,18 @@ export type Models = { user: ModelEntry<User>; org: ModelEntry<Org> };
   …>`).
 
 ### `cosmo pull`
+
+Before it introspects, `pull` reads the migrations ledger when the project has a
+migrations directory: ledger rows with no file mean the database ran migrations
+this checkout lacks — another branch's, on a shared dev database — and the pull
+is about to write their tables into this checkout. It warns
+(`cosmo pull: the database has migrations this checkout lacks (<files>); pulling carries their schema into this checkout — \`cosmo
+migrate reset\` rebuilds it from this checkout's
+files`)
+and pulls (B294). A check that cannot run (an invalid file, no ledger) says
+nothing; the pull reports the server itself.`migrate`'s hand-off skips the pull
+instead (`migrations.md`
+step 8).
 
 1. Introspect (existing `introspectTables`/`introspectTypes`), **plus the known
    gaps, which this spec turns into obligations** (tracked as TODOs in

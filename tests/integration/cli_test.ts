@@ -286,15 +286,15 @@ test('cli: a flag the command does not read is refused, naming whose it is', asy
     ],
     [
       ['migrate', 'status', '--force'],
-      'cosmo migrate status: --force is not a migrate status option (migrate baseline takes it)',
+      'cosmo migrate status: --force is not a migrate status option (migrate baseline and migrate reset take it)',
     ],
     [
       ['generate', '--schema', 'public'],
-      'cosmo generate: --schema is not a generate option (pull and migrate take it)',
+      'cosmo generate: --schema is not a generate option (pull, migrate and migrate reset take it)',
     ],
     [
       ['seed', '--publication', 'cosmo'],
-      'cosmo seed: --publication is not a seed option (generate, subscription-setup, migrate and relay take it)',
+      'cosmo seed: --publication is not a seed option (generate, subscription-setup, migrate, migrate reset and relay take it)',
     ],
     [
       ['relay', '--narrow'],
@@ -373,7 +373,7 @@ test('cli: a positional the command does not take is refused', async () => {
     // the wrong table.
     [
       ['migrate', 'frob', '--check'],
-      "cosmo migrate: unknown subcommand 'frob' (status, new, baseline)",
+      "cosmo migrate: unknown subcommand 'frob' (status, new, baseline, reset)",
     ],
   ];
   for (const [args, message] of cases) {

@@ -303,7 +303,7 @@ test('arms: an overlap re-reads a connect inside the arm (B123)', () => {
     }).statement,
   ).text;
   assert(
-    /select "t\d+"\.\* from "public"\."revisions" as "t\d+" where "t\d+"\."id" = \$\d+ and "t\d+"\."entity" in \(\$\d+, \$\d+\)\) select/
+    /select "t\d+"\.\* from "public"\."revisions" as "t\d+" where "t\d+"\."id" = \$\d+ and "t\d+"\."entity" in \(\$\d+, \$\d+\) and exists \(select 1 from "w\d+"\)\) select/
       .test(text) && text.includes('as __a join'),
     text,
   );
@@ -328,7 +328,7 @@ test('arms: a through relation stamps its join rows and deletes only its own', (
       'select $7::text, p0."id", p1."id" from "w1" as p0, "w10" as p1 on conflict do nothing returning *) ' +
       'select exists (select 1 from (select "id", "title" from "w1") as f) as __found, ' +
       '(select count(*) from "w1") as __matched, ' +
-      `case when (select count(*) from "w10") <> 1 then (select 'cosmo:check:0'::text)::int end as "__chk0", ` +
+      `case when (exists (select 1 from "w1") and (select count(*) from "w10") <> 1) then (select 'cosmo:check:0'::text)::int end as "__chk0", ` +
       `case when not exists (select 1 from (select "id", "title" from "w1") as f) then (select 'cosmo:check:root:'::text || (select count(*) from "w1") || ':' || '')::int end as __root, ` +
       'q.* from (select 1) as __one left join (select "t12"."id" as "id", "t12"."title" as "title" ' +
       'from (select "id", "title" from "w1") as "t12") as q on true',

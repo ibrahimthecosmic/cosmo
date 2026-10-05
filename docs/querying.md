@@ -706,7 +706,10 @@ await client.task.create({
 ```
 
 Foreign keys are optional on `create`: pass the raw column (`authorId: 1`) or
-wire the row through `connect` — whichever reads better at the call site.
+wire the row through `connect` — whichever reads better at the call site. One or
+the other, on every verb: `authorId` beside `Author` in one payload is refused,
+on `create` and on `update` / `upsert` alike, whether `Author` holds a `connect`
+or the parent's own fields (whose row the column would decide).
 
 The whole payload is one statement, so it commits whole or not at all, inside a
 `$transaction` or not: a `connect` that matches nothing throws `NotFoundError`
@@ -720,7 +723,17 @@ as they were before the call, so a row created in the same payload is out of
 their reach. And one statement can apply only one change to a row: two ops that
 reach the same row (a `delete` and an `update` of one post, an `update` and a
 `disconnect`) throw a `CosmoError` naming both, and nothing is written. Split
-the call, in a `$transaction` if the two must commit together.
+the call, in a `$transaction` if the two must commit together. On a
+many-to-many, linking a row (`set` keeping it, `connect`) beside unlinking or
+deleting it is such a pair too, while one list naming a row twice (tags picked
+twice, `{ id }` and `{ slug }` of one post) links it once.
+
+Nothing nested under a half of the payload that does not run is written: an
+`upsert`'s other branch, a connect-or-create's `create` when the row was found,
+a row `skipDuplicates` skipped. A `skipDuplicates` row cannot `create` its
+`BelongsTo` parent, which is inserted before the row and would stay when the row
+is skipped; `connect: { where, create }` says "find the parent or create it",
+either way.
 
 ### Atomic update ops
 

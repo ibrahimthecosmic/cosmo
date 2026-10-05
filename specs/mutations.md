@@ -473,6 +473,15 @@ Pins:
 - **`continueOnError` + rollback overlap**: `finish(count, committed)` keeps the
   two failure shapes distinguishable — `(0, false)` is an aborted default run;
   `(n, true)` with prior `error` events is a partial `continueOnError` commit.
+- **`skipDuplicates` and the writes under a row** (B290): a skipped row writes
+  nothing nested under it — its children, its through relations' far rows and
+  join rows, its checks. The `BelongsTo` parent a row `create`s is inserted
+  before the row, and one statement cannot take it back when the row conflicts,
+  so `skipDuplicates` refuses a `BelongsTo` `create` (on `createMany` and on a
+  nested `HasMany` / `HasManyThrough` create alike);
+  `connect: { where, create }` finds the parent or creates it, keeping it either
+  way. `query-compilation.md` "Writes: CTE chains" states the rule for every
+  half of a payload that may not run.
 - **Streamed rows are pre-commit**: under the default mode, `data` events are
   provisional until `finish(…, true)` — acting on rows before `finish` means
   acting inside an uncommitted transaction, an inherent sharp edge.

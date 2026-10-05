@@ -564,6 +564,12 @@ export function makeTransaction(
     // A transaction opened from inside a callback holds a second
     // connection, as any outer-scope statement does (B213).
     refuseOuterScope({ counters }, 'client.$transaction()');
+    // The caller's frames, for a failure's stack (B298): the body runs inside
+    // the driver's BEGIN, so the async chain an error records inside it
+    // leads back to the driver, never to the code that called
+    // `$transaction`. Taken before any await; rendered only on a failure.
+    const site = new Error('$transaction');
+    Error.captureStackTrace(site, transaction);
     if (typeof first === 'function') {
       const options = checkOptions(second, 'callback');
       const fn = first as (client: Rec) => Promise<unknown>;
@@ -584,7 +590,9 @@ export function makeTransaction(
           return await run(number + 1);
         }
       };
-      return await run(1);
+      return await run(1).catch((error) => {
+        throw withCaller(error, site);
+      });
     }
     if (Array.isArray(first)) {
       // Sequential, in order, all-or-nothing; each element re-routes onto
@@ -599,6 +607,8 @@ export function makeTransaction(
           );
         }
         return results;
+      }).catch((error) => {
+        throw withCaller(error, site);
       });
       scope.flush();
       return results;
@@ -642,6 +652,18 @@ export function makeTransaction(
     );
   };
   return transaction;
+}
+
+/** `error` with the frames of the code that called `$transaction`
+ * appended to its stack (B298), once: an error object the body throws
+ * again keeps the one copy. Anything not an `Error` has no stack to add
+ * to. */
+function withCaller(error: unknown, site: Error): unknown {
+  if (!(error instanceof Error)) return error;
+  const frames = site.stack!.slice(site.stack!.indexOf('\n') + 1);
+  const stack = String(error.stack);
+  if (!stack.includes(frames)) error.stack = `${stack}\n${frames}`;
+  return error;
 }
 
 async function manualTransaction(

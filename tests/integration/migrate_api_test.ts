@@ -222,6 +222,20 @@ test('cosmo/migrate: apply, status, failures, integrity', async (t) => {
       assertSame(status.current, true, 'a missing file does not block');
     });
 
+    await t.step('a renamed file is re-recorded (B293)', async () => {
+      const LATE = '20260101000900_early.sql';
+      write(LATE, 'CREATE TABLE early (id int);\n');
+      const status = await migrationStatus({ url, dir });
+      assertSame(status.renamed, [{ from: EARLY, to: LATE }], 'status');
+      assertSame(status.missing, [], 'not missing');
+      assertSame(status.current, false, 'a rename to record blocks');
+      const result = await migrate({ url, dir });
+      assertSame(result.renamed, [{ from: EARLY, to: LATE }], 'recorded');
+      assertSame(result.applied, [], 'nothing ran');
+      assertSame((await migrationStatus({ url, dir })).current, true, 'done');
+      rmSync(join(dir, LATE));
+    });
+
     await t.step('a custom ledger table keeps its own ledger', async () => {
       const other = join(makeProjectDir(), 'other');
       mkdirSync(other);

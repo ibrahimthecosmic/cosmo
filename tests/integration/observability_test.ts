@@ -4,6 +4,7 @@
 // what the driver then executes; describing dispatches nothing) and
 // `$metrics()` (statement, cache and live counters after known sequences).
 import { test } from '../runtime.ts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { rmSync } from 'node:fs';
 import process from 'node:process';
 import postgres from 'postgres';
@@ -22,6 +23,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 import { assertSame } from './asserts.ts';
@@ -459,6 +461,107 @@ test('observability: query hook, toSQL, $metrics', async (t) => {
       await sql.end();
       await admin.end();
       rmSync(dir, { recursive: true });
+    },
+  );
+});
+
+test("observability: live work runs in the client's async context, listeners in the subscriber's (B292)", async () => {
+  await withDatabase(
+    'observability_context',
+    `${readFixtureSql()}\n${readSeedSql()}`,
+    async (url) => {
+      const { dir, metadata, metadataPath } = await generateFixtureArtifacts(
+        url,
+      );
+      const setup = await runCli([
+        'subscription-setup',
+        '--url',
+        url,
+        '--metadata',
+        metadataPath,
+      ]);
+      assert(setup.code === 0, `subscription-setup failed: ${setup.err}`);
+      // What OpenTelemetry's context manager, request loggers and "current
+      // tenant" helpers read: one store per request.
+      const request = new AsyncLocalStorage<string>();
+      const seen: string[] = [];
+      const admin = postgres(url, { prepare: false });
+      const sql = postgres(url, { max: 1, publications: 'cosmo' });
+      const client: Loose = request.run('boot', () =>
+        createClient({
+          cache: CACHE_OPTIONS,
+          connection: sql,
+          metadata,
+          defaultLang: 'en',
+          custom: CUSTOM as Loose,
+          subscribe: { throttle: 20 },
+          onQuery: (event) => {
+            if (event.live) {
+              seen.push(`refresh ${event.model} in ${request.getStore()}`);
+            }
+          },
+        }));
+      const subs: Loose[] = [];
+      try {
+        for (
+          const [user, model] of [
+            ['userA', 'label'],
+            ['userB', 'topic'],
+            ['userC', 'counter'],
+          ]
+        ) {
+          await request.run(user, async () => {
+            const sub = client[model].findMany({ subscribe: true });
+            await new Promise((resolve) => sub.once('data', resolve));
+            sub.on(
+              'data',
+              () => seen.push(`data ${model} in ${request.getStore()}`),
+            );
+            subs.push(sub);
+          });
+        }
+        await untilStreaming(admin);
+        seen.length = 0;
+        await admin`insert into topics (name) values ('t-b292')`;
+        await admin`insert into counters default values`;
+        await admin`insert into labels (name) values ('l-b292')`;
+        for (let i = 0; i < 400 && seen.length < 6; i++) await sleep(25);
+        assertSame(
+          [...seen].sort(),
+          [
+            'data counter in userC',
+            'data label in userA',
+            'data topic in userB',
+            'refresh counter in boot',
+            'refresh label in boot',
+            'refresh topic in boot',
+          ],
+          "every refresh in the client's context, every listener in its own",
+        );
+        // A refresh this client's own write causes is the client's too, and
+        // the writer's request keeps its context through the write.
+        seen.length = 0;
+        await request.run('writer', async () => {
+          await client.label.create({ data: { name: 'l-b292-2' } });
+          seen.push(`after the write in ${request.getStore()}`);
+        });
+        for (let i = 0; i < 400 && seen.length < 3; i++) await sleep(25);
+        assertSame(
+          [...seen].sort(),
+          [
+            'after the write in writer',
+            'data label in userA',
+            'refresh label in boot',
+          ],
+          'a self-write',
+        );
+      } finally {
+        for (const sub of subs) sub.destroy();
+        await client.$disconnect();
+        await sql.end();
+        await admin.end();
+        rmSync(dir, { recursive: true });
+      }
     },
   );
 });

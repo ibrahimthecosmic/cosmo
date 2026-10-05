@@ -67,6 +67,10 @@ export interface MigrateResult {
   /** Squash files recorded as applied by this call, their ranges' rows
    * retired (`-- cosmo: squashes`, docs/migrations.md "Squashing history"). */
   squashed: string[];
+  /** Files re-recorded under a new name by this call — the same file,
+   * renamed after it applied; no SQL ran (B293). On a dry run, the renames
+   * a real run would record. */
+  renamed: { from: string; to: string }[];
 }
 
 export interface LedgerEntry {
@@ -90,8 +94,11 @@ export interface MigrationStatus {
   squashed: string[];
   /** Squash files the ledger holds only part of the range for. */
   blocked: string[];
-  /** Nothing pending, modified, out of order or squash-recordable — what
-   * `cosmo migrate status` exits 0 on. */
+  /** Files renamed since they applied (a ledger row's checksum, one to
+   * one): `migrate` re-records them under the new name (B293). */
+  renamed: { from: string; to: string }[];
+  /** Nothing pending, modified, out of order, renamed or squash-recordable
+   * — what `cosmo migrate status` exits 0 on. */
   current: boolean;
 }
 
@@ -167,6 +174,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
     pending: result.wouldApply.map((file) => file.name),
     missing: result.missing.map((row) => row.name),
     squashed: result.squashed,
+    renamed: result.renamed,
   };
 }
 
@@ -191,9 +199,13 @@ export async function migrationStatus(
     })),
     squashed: plan.squashed.map(({ file }) => file.name),
     blocked: plan.partial.map(({ file }) => file.name),
+    renamed: plan.renamed.map(({ file, row }) => ({
+      from: row.name,
+      to: file.name,
+    })),
     current: plan.pending.length + plan.modified.length +
         plan.outOfOrder.length + plan.squashed.length +
-        plan.partial.length === 0,
+        plan.partial.length + plan.renamed.length === 0,
   };
 }
 

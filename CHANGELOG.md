@@ -4,7 +4,9 @@
 
 Tenant scopes (B260), the multi-tenant filter moved from every call site into
 the client; then the fifteenth assessment's findings (B282–B289): tenant scopes
-attacked, job queues and background work, and the hot path under a profiler.
+attacked, job queues and background work, and the hot path under a profiler;
+then the sixteenth's (B290–B298): randomized writes, a team on one schema, and
+observability in production.
 
 **Upgrading:** re-run `cosmo generate`. The artifact is format 3, which this
 cosmo writes and a format-2 artifact still reads; a cosmo before this release
@@ -14,7 +16,13 @@ a limit and an include compiles to a new statement text (window first, B282),
 and an `updateMany` / `deleteMany` / `restore` stream writes a slice of up to
 1,000 rows per statement (B285): a trigger or cascade one row of a slice fires
 that removes another row of the same slice now runs after both were written, as
-it does under the counting form.
+it does under the counting form. A lost connection rejects with a
+`ConnectionError` (B298) where the driver's own error passed through: its `code`
+is the one the driver's error carried and `cause` is that error, so a check of
+`error.code === 'CONNECTION_ENDED'` still holds, and one of
+`error.name === 'PostgresError'` for a class-`08` / `57P01` failure does not. A
+payload naming a foreign key beside its relation is refused on `update` /
+`upsert` too (B295), and `skipDuplicates` refuses a `BelongsTo` `create` (B290).
 
 ### Added
 
@@ -38,6 +46,26 @@ it does under the counting form.
   claim form and `createMany` included, so a claim's stamp and the reclaim that
   compares it read one clock. Type `DbNow`. A validator refuses it as it does a
   column reference.
+- **`cosmo migrate reset`** (B294): a development database rebuilt from this
+  checkout — every schema dropped (or, with `--database`, the database itself),
+  every file applied, the pull hand-off, then the seed `cosmo.json` names.
+  Refused without `--force` on a host that is not this machine or a ledger
+  another project shares.
+- **A renamed migration is recognized** (B293). A pending file with the checksum
+  of a missing ledger row — the same file, re-timed before a late merge — moves
+  the row to its new name and runs nothing; `status` lists it as `renamed`, and
+  `cosmo/migrate` reports `renamed` on both results.
+- **`ConnectionError`** (B298), a `DatabaseError` for a statement whose
+  connection failed, built where the caller awaited it: the message names the
+  model and verb, and the stack the call site. A failure inside `$transaction`
+  now carries the frames of the code that called it too.
+- **Working as a team** in [docs/migrations.md](docs/migrations.md) (B297):
+  merging the generated files by regenerating, late merges, one dev database
+  across branches, and the CI job that holds the base file to the migrations.
+- **A randomized write differential in the suite**
+  (`tests/integration/write_differential_test.ts`): seeded random writes with
+  every nested op over every relation kind, checked against a reference model of
+  the documented semantics.
 - **A guide to queues and background work** (B287,
   [docs/queues.md](docs/queues.md)): the claim, short claims, retries with
   backoff, reclaiming on the database clock, deadlocks, advisory locks (and the
@@ -73,6 +101,34 @@ it does under the counting form.
   an `integer`) is refused by `$scope`, not by Postgres at the first query; an
   inherited key is not read; a nested to-one update that misses another tenant's
   row says "or another tenant's" like every other scoped miss.
+- **Writes nested under a half of a payload that did not run were written**
+  (B290). An `upsert` that took its update branch inserted the labels under its
+  `create`; a connect-or-create that found its row still inserted the through
+  rows under its `create`, and checked its nested `connect`s (a missing one
+  failed the call); a row `skipDuplicates` skipped kept its through rows. Every
+  write under such a half now runs only where its parent row was written.
+- **Linking a row beside unlinking it gave the plan's answer** (B291). On a
+  many-to-many, `set: [l1, l2]` beside `disconnect` of `l1` re-created `l1`'s
+  join row with its columns reset, and `set: []` beside `connect: [l1]` left
+  nothing; they refuse now, as on a `HasMany`. An update of the join row beside
+  `set` keeping it is no conflict and runs.
+- **A `connect` or `set` list naming one row twice was refused** (B296) with
+  "split the call"; it links the row once, as a through relation's list always
+  did.
+- **A foreign key beside its relation in an `update`** (B295) reached Postgres
+  as a raw `42601`, or silently updated the new parent; refused at intake, in
+  create's words.
+- **The two branches of an `upsert` could refuse each other** as overlapping
+  writes, and a connect under a create that did not run could too.
+- **Live refreshes ran in the first subscriber's async context** (B292): every
+  refresh's hook event, and every subscription's listeners, ran in the
+  `AsyncLocalStorage` context of whichever request started the stream — a trace
+  parented every refresh under that request, and a `data` listener asking for
+  the current user got that request's. Refreshes now run in the `createClient`
+  call's context, and each subscription's listeners in its subscriber's.
+- **`cosmo migrate` pulled another branch's schema into this checkout** (B294)
+  when its dev database had run that branch's files. A ledger holding files this
+  checkout lacks now skips the pull hand-off and says why; `cosmo pull` warns.
 
 ## v0.15.0 — 2026-10-05
 

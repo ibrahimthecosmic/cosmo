@@ -106,6 +106,15 @@ both walkers reach their relations through that split:
 - a to-many connect-or-create pairs `create[i]` with `where[i]`: an entry may be
   left out (that `where` only connects), but a create past the last `where` is
   refused rather than dropped.
+- **a foreign key is written one way per payload (B295).** A `create` naming
+  `authorId` beside `Author` was always refused ("sets column 'author_id' both
+  directly and through a relation"); an `update` / `upsert` now refuses the same
+  pair, beside the relation's `connect` (two assignments to one column, which
+  used to reach Postgres as a raw `42601`) and beside its bare update (whose row
+  the column decides: it updated the _new_ parent, or raised `NotFoundError` on
+  `null`).
+- a `BelongsTo` `create` under a row `skipDuplicates` may skip is refused (B290,
+  "Writes: CTE chains" below).
 
 The shapes are one table in `relation-ops.ts`, shared with the payload
 validators (`validators.md`), so a payload the validators pass is one the
@@ -315,7 +324,38 @@ refusal came only after the whole statement was built — 2 s for a 300,000-entr
   a direct write's `where` — not their `RETURNING`: the losing write's
   `RETURNING` silently lacks the row. Ops that filter (`disconnect`, `update`,
   `delete`, `set`'s detach) see the rows as they were before the statement, so a
-  row created in the same payload is out of their reach.
+  row created in the same payload is out of their reach. Three refinements
+  (2026-10-06):
+  - **A link is a write to the link it meets (B291).** A through relation's
+    `set` or `connect` is an `insert … on conflict do nothing` into the join
+    table; against a join row that already exists it changes nothing, so beside
+    an update of that row it is no overlap — but beside a delete of it
+    (`disconnect`, `delete`, `set`'s detach) whether the link survives is the
+    plan's choice, and the pair refuses as on a `HasMany`. Its pick is the
+    existing join rows from this parent to the resolved target.
+  - **One listed op is one change (B296).** The entries of one `connect` / `set`
+    list naming one row twice (two selectors, or one written twice) apply once:
+    they share an overlap group, no pair within it is checked, and each entry's
+    must-match check reads the union of the list's `RETURNING`s, since Postgres
+    applies one of the two updates. A connect-or-create entry stays out of its
+    list's group — its create would run beside the update that lost.
+  - **Writes that cannot both run are no pair.** The two branches of an
+    `upsert`, and a write whose parent row was not written: a connect's pick
+    holds its rows only where its parent CTE has a row.
+- **Every write runs where its parent row was written (B290).** A payload has
+  halves that may not run — `upsert`'s branches, a connect-or-create's `create`
+  (only when the connect misses), a `skipDuplicates` row (skipped on a conflict)
+  — and everything nested under such a half holds under the same condition. A
+  child that copies a key from its parent's CTE is conditioned by construction;
+  the writes that copy none say so outright: a through relation's far row
+  (`exists (select 1 from <parent cte>)`), a `BelongsTo` parent created before
+  its child (the child's guards and a row in each CTE it copies keys from), a
+  connect's must-match check (gated, as `connectByFk`'s always was), and on the
+  update side a `BelongsTo` connect-or-create (resolved after `sel`, under a row
+  in it). The one shape a single statement cannot condition — a `BelongsTo`
+  `create` under a row `skipDuplicates` may skip, inserted before the row that
+  conflicts — is refused at intake; connect-or-create says "find it or create
+  it" and keeps the parent on purpose.
 - Ordering within a chain follows FK dependency order, computed from metadata's
   relation graph at compile time.
 - Lists are flat. A joined list of any length (`joinFragments`: `and`, `or`,

@@ -10,6 +10,7 @@ import postgres from 'postgres';
 import {
   CheckViolationError,
   ConcurrencyError,
+  ConnectionError,
   CosmoError,
   createClient,
   DatabaseError,
@@ -288,6 +289,40 @@ test('errors: typed database errors', async (t) => {
           assertSame(drift.model, 'label', 'the model');
           assertSame(drift.prop, 'name', 'the property the artifact declares');
           await admin.unsafe(`ALTER TABLE labels RENAME COLUMN label TO name`);
+        },
+      );
+
+      await t.step(
+        'a connection failure is a ConnectionError at the call site (B298)',
+        async () => {
+          // Nothing listens on port 1: the socket is refused at once.
+          const dead: Loose = createClient({
+            connection: url.replace(/:\d+\//, ':1/'),
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM as Loose,
+          });
+          async function listHandler() {
+            return await dead.label.findMany();
+          }
+          try {
+            const error: Loose = await thrown(listHandler);
+            const classes = [ConnectionError, DatabaseError].map((c) =>
+              error instanceof c
+            );
+            assertSame(classes, [true, true], `class: ${error}`);
+            assertSame(error.code, 'ECONNREFUSED', 'the errno');
+            assertSame(error.cause.code, 'ECONNREFUSED', 'the driver error');
+            assert(
+              error.message.startsWith(
+                'cosmo: label.findMany: the connection failed — ',
+              ),
+              error.message,
+            );
+            assert(error.stack.includes('listHandler'), error.stack);
+          } finally {
+            await dead.$disconnect();
+          }
         },
       );
 

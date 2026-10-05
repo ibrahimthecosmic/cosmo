@@ -11,6 +11,7 @@ import type { QueryEvent } from '../types/client.ts';
 import type { Ctx, TenantScope } from './context.ts';
 import {
   ConcurrencyError,
+  ConnectionError,
   CosmoError,
   mapError,
   NotFoundError,
@@ -26,7 +27,7 @@ import { scopeReaches } from './tenancy.ts';
 import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
 import { type Counters, poolMetrics } from './metrics.ts';
-import type { ReplicaRouter } from './replicas.ts';
+import { isConnectionError, type ReplicaRouter } from './replicas.ts';
 import type { Verification } from './verify.ts';
 
 type Rec = Record<string, unknown>;
@@ -166,7 +167,10 @@ export async function runStatement<T extends unknown[]>(
     core.settings?.();
   } catch (raised) {
     failed = true;
-    error = remap?.(raised) ?? mapError(core.schema, raised, op.model);
+    error = connectionLost(
+      remap?.(raised) ?? mapError(core.schema, raised, op.model),
+      op,
+    );
     if (core.ended !== undefined) {
       error = aborted(core.ended, error);
       if (!(error instanceof TransactionAbortedError)) {
@@ -201,6 +205,25 @@ export async function runStatement<T extends unknown[]>(
   }
   if (failed) throw error;
   return rows!;
+}
+
+/** A connection failure in cosmo's words (B298, specs/errors.md
+ * "Connection failures"): built here, inside the caller's await, so its
+ * stack carries the call site, and named for the statement it cost. */
+function connectionLost(error: unknown, op: Op): unknown {
+  if (error instanceof CosmoError || !isConnectionError(error)) return error;
+  const raised = error as Error & { code?: unknown };
+  // Every shape isConnectionError admits carries a string code: Node stamps
+  // the errno beside the `syscall`.
+  const code = String(raised.code);
+  return new ConnectionError({
+    code,
+    model: op.model,
+    message: `cosmo: ${op.model}.${op.verb}: the connection failed — ${
+      raised.message || code
+    } (${code})`,
+    cause: raised,
+  });
 }
 
 /** One settled statement's time, split where the driver says it started

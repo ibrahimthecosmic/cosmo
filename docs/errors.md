@@ -4,9 +4,10 @@ Every failure cosmo raises on purpose is a `CosmoError`. The database failures
 an application is expected to handle — a duplicate value, a foreign key to a
 missing row, a serialization failure under `serializable` — arrive as typed
 subclasses that name the model and properties involved, with the driver's error
-kept as `cause`. Everything else the driver raises (connection loss, a syntax
-error in `$execute`, a privilege problem) passes through untouched. The contract
-is [`specs/errors.md`](../specs/errors.md); the snippets run against
+kept as `cause`. A lost connection is a `ConnectionError` that names the query.
+Everything else the driver raises (a syntax error in `$execute`, a privilege
+problem) passes through untouched. The contract is
+[`specs/errors.md`](../specs/errors.md); the snippets run against
 [`examples/blog/`](../examples/blog/).
 
 ```ts
@@ -42,6 +43,7 @@ CosmoError
     ├── QueryCancelledError    57014: the server stopped the statement
     ├── LockTimeoutError       55P03: a lock wait gave up
     ├── ReadOnlyError          25006: a write reached a read-only server
+    ├── ConnectionError        the connection failed: ECONNREFUSED, CONNECTION_CLOSED, …
     ├── SchemaDriftError       42703 / 42P01: the artifact names what the DB lacks
     ├── ViewNotPopulatedError  55000: a materialized view never refreshed
     └── DataError              class 22: a value Postgres rejected
@@ -311,12 +313,26 @@ try {
 }
 ```
 
+## When the connection fails
+
+A statement whose connection failed — the server refused it or went away, DNS
+found nothing, the pool was ended by `$disconnect` — rejects with a
+`ConnectionError`. `code` is what the driver reported (`ECONNREFUSED`,
+`CONNECTION_CLOSED`, `CONNECTION_ENDED`, `57P01`, …), `cause` is the driver's
+error, and the message names the query:
+`cosmo: post.findMany: the connection
+failed — connect ECONNREFUSED 127.0.0.1:5432 (ECONNREFUSED)`.
+Its stack names the code that awaited the query, which the driver's socket error
+never did, so an error tracker groups an outage by where it hurt.
+
+Whether a write that lost its connection committed is unknown; a
+`ConnectionError` is not `retryable`.
+
 ## What passes through
 
 - Anything raised by `$execute`: it is the driver's tagged template, cosmo never
   sees its statements — including its `42703`s, whose identifiers are yours.
-- SQLSTATE classes not listed above — `28000` authentication, the driver's own
-  `CONNECTION_ENDED` and `CONNECTION_CLOSED`.
+- SQLSTATE classes not listed above — `28000` authentication, `42601` syntax.
 
 Those keep the driver's shape: `error.code` is the SQLSTATE or the driver's
 string code, `error.name` is `PostgresError` for server errors.

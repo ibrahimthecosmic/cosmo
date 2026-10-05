@@ -6,7 +6,10 @@
 // B72), over a driver stand-in that records what reached it.
 import type { Sql } from 'postgres';
 import { test } from '../runtime.ts';
-import { asyncContext } from '../../src/runtime/async-context.ts';
+import {
+  asyncContext,
+  captureContext,
+} from '../../src/runtime/async-context.ts';
 import { callbackScope, type Mark } from '../../src/client/callback-scope.ts';
 import { assert, assertEq, assertThrowsMessage, SCHEMA } from './util.ts';
 import {
@@ -540,6 +543,16 @@ test('transaction: a savepoint name is a non-empty string, and any string is quo
   assertEq(calls.at(-1), 'savepoint "before ""import"""', 'quoted');
   await tx.$savepoint();
   assertEq(calls.at(-1), 'savepoint "cosmo_sp_0"', 'generated');
+});
+
+test('live: a context capture without an async context just calls (B292)', () => {
+  for (
+    const host of [{}, { process: {} }, {
+      process: { getBuiltinModule: () => undefined },
+    }]
+  ) {
+    assertEq(captureContext(host)(() => 7), 7, JSON.stringify(host));
+  }
 });
 
 test('transaction: the callback mark needs an async context (B213)', async () => {

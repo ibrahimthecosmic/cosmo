@@ -238,6 +238,10 @@ export interface Plan {
   /** Squash files the ledger holds only part of the range for: the ends it
    * lacks. */
   partial: { file: MigrationFile; lacking: string[] }[];
+  /** Files renamed since they applied (B293): a file with no ledger row
+   * whose checksum is a missing row's, one to one — the usual re-timing of
+   * a late-merged migration. Re-recorded under the new name, no SQL run. */
+  renamed: { file: MigrationFile; row: LedgerRow }[];
 }
 
 export function planMigrations(
@@ -260,8 +264,40 @@ export function planMigrations(
     ),
     squashed: [],
     partial: [],
+    renamed: [],
   };
+  // A checksum names a rename only when exactly one missing row and one
+  // unrecorded file carry it: two files with one body (an empty migration)
+  // say nothing about which is which.
+  const unrecorded = files.filter((file) =>
+    !byName.has(file.name) && file.squashes === undefined
+  );
+  const once = <T>(items: T[], checksum: (item: T) => string) => {
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      counts.set(checksum(item), (counts.get(checksum(item)) ?? 0) + 1);
+    }
+    return (sum: string) => counts.get(sum) === 1;
+  };
+  const oneFile = once(unrecorded, (file) => file.checksum);
+  const oneRow = once(plan.missing, (row) => row.checksum);
+  const renamedFrom = new Map<string, LedgerRow>();
+  for (const row of plan.missing) {
+    if (oneRow(row.checksum) && oneFile(row.checksum)) {
+      renamedFrom.set(row.checksum, row);
+    }
+  }
+  plan.missing = plan.missing.filter((row) => !renamedFrom.has(row.checksum));
   for (const file of files) {
+    const from = byName.has(file.name)
+      ? undefined
+      : renamedFrom.get(file.checksum);
+    // The same checksum is the same body, squash header and all: a squash
+    // never matches a plain file.
+    if (from !== undefined) {
+      plan.renamed.push({ file, row: from });
+      continue;
+    }
     const row = byName.get(file.name);
     if (row === undefined && file.squashes !== undefined) {
       // A squash is never out-of-order: on a database that ran its range
@@ -466,6 +502,8 @@ export interface ApplyResult {
   missing: LedgerRow[];
   /** Squash files recorded as applied, their ranges' rows retired (B216). */
   squashed: string[];
+  /** Files re-recorded under a new name, no SQL run (B293). */
+  renamed: { from: string; to: string }[];
 }
 
 /** Apply the pending files (specs/migrations.md "`cosmo migrate`"). Every
@@ -481,6 +519,7 @@ export async function applyMigrations(
     wouldApply: [],
     missing: [],
     squashed: [],
+    renamed: [],
   };
   try {
     await ensureLedger(sql, ledger, options.project);
@@ -488,6 +527,17 @@ export async function applyMigrations(
     const plan = planMigrations(files, rows);
     warnMissing(plan, options);
     result.missing = plan.missing;
+    if (plan.renamed.length > 0 && !options.dryRun) {
+      await renameRows(session, plan.renamed);
+    }
+    for (const { file, row } of plan.renamed) {
+      result.renamed.push({ from: row.name, to: file.name });
+      options.log(
+        `${
+          options.dryRun ? 'would record' : 'renamed'
+        } ${row.name} → ${file.name} (the same file, applied under its old name; no SQL runs)`,
+      );
+    }
 
     if (options.repair) {
       for (const { file } of plan.modified) {
@@ -610,6 +660,26 @@ export async function applyMigrations(
   return result;
 }
 
+/** Re-record renamed files under their new names, in one transaction
+ * (B293): the ledger's key is the name, and a file renamed after it
+ * applied is the same file. */
+async function renameRows(
+  session: Session,
+  renamed: Plan['renamed'],
+): Promise<void> {
+  const { sql, guard, ledger } = session;
+  await sql.begin(async (tx) => {
+    for (const { file, row } of renamed) {
+      await guard.run(
+        tx.unsafe(`UPDATE ${ledger} SET name = $1 WHERE name = $2`, [
+          file.name,
+          row.name,
+        ]),
+      );
+    }
+  });
+}
+
 /** Record a squash file as applied on a database that ran everything it
  * squashes, and retire those rows, in one transaction: no SQL of the
  * file's runs — the schema it builds is already there (B216). */
@@ -684,9 +754,170 @@ export async function migrate(options: MigrateOptions): Promise<number> {
     await options.afterRun();
   }
   if (result.applied.length > 0 && options.afterApply !== undefined) {
-    await options.afterApply();
+    // The database is ahead of this checkout — another branch migrated it —
+    // and a pull would carry that branch's schema into this one's files
+    // (B294).
+    if (result.missing.length > 0) {
+      options.warn(aheadMessage('cosmo migrate', result.missing));
+    } else await options.afterApply();
   }
   return 0;
+}
+
+/** The line `migrate` and `pull` say when the ledger holds files this
+ * checkout lacks (B294). */
+export function aheadMessage(command: string, missing: LedgerRow[]): string {
+  return `${command}: the database has migrations this checkout lacks (${
+    missing.map((row) => row.name).join(', ')
+  }); ${
+    command === 'cosmo pull'
+      ? 'pulling carries their schema into this checkout'
+      : 'not pulling'
+  } — \`cosmo migrate reset\` rebuilds it from this checkout's files`;
+}
+
+/** The ledger rows this checkout has no file for: what `pull` warns about
+ * (B294). None when there is no migrations directory or no ledger yet — and
+ * when the check itself fails (an invalid file, an unreachable server): a
+ * warning is no reason to stop a pull, which reports the server itself. */
+export async function ledgerAhead(
+  options: Pick<ConnectionOptions, 'url' | 'dir' | 'table' | 'project'>,
+): Promise<LedgerRow[]> {
+  if (!existsSync(options.dir)) return [];
+  try {
+    return (await readStatus(options)).missing;
+  } catch {
+    return [];
+  }
+}
+
+export interface ResetOptions extends MigrateOptions {
+  /** Drop and recreate the database itself, not its schemas. */
+  database: boolean;
+  /** Reset a database on a host that is not this machine, or one whose
+   * ledger another project shares. */
+  force: boolean;
+  /** `cosmo seed`, when cosmo.json names a seed module. */
+  seed?: () => Promise<number>;
+}
+
+/** Where a URL points this machine: a loopback host or a socket. */
+export function localUrl(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  const host = parsed.searchParams.get('host') ?? parsed.hostname;
+  return host === '' || host.startsWith('/') ||
+    ['localhost', '127.0.0.1', '[::1]', '::1'].includes(host);
+}
+
+/** `cosmo migrate reset` (B294, specs/migrations.md "Reset"): a development
+ * database rebuilt from this checkout's files — every schema dropped and
+ * `public` recreated (or, with `database`, the database dropped and created
+ * again), every file applied as `migrate` applies it, hand-off included,
+ * then the seed. A database that is not on this machine, or whose ledger
+ * another project shares, needs `force`. */
+export async function migrateReset(options: ResetOptions): Promise<number> {
+  const files = loadMigrationFiles(options.dir);
+  if (!options.force && !localUrl(options.url)) {
+    throw new CliError(
+      'cosmo migrate reset: the database is not on this machine — reset drops everything in it; pass --force if that is what you mean',
+    );
+  }
+  const sql = connect(options.url);
+  try {
+    await sql.unsafe(CHECK_CONNECTION);
+    const rows = await readLedger(
+      sql,
+      await resolveLedger(sql, options.table),
+    );
+    const own = ownRows(rows, options.project);
+    const others = [
+      ...new Set(
+        rows.filter((row) => !own.includes(row)).map((row) => row.project),
+      ),
+    ];
+    if (others.length > 0 && !options.force) {
+      throw new CliError(
+        `cosmo migrate reset: this database's ledger holds project ${
+          others.map((name) => `"${name}"`).join(', ')
+        }'s migrations too, and reset drops them — pass --force if that is what you mean`,
+      );
+    }
+    if (options.database) {
+      await recreateDatabase(sql, options);
+    } else {
+      const schemas = await dropSchemas(sql);
+      options.log(
+        `cosmo migrate reset: dropped every schema (${
+          schemas.join(', ')
+        }) and recreated public`,
+      );
+    }
+  } finally {
+    await sql.end();
+  }
+  options.log(`cosmo migrate reset: applying ${files.length} files`);
+  await migrate({ ...options, dryRun: false, repair: false });
+  return options.seed === undefined ? 0 : await options.seed();
+}
+
+/** `public` as `initdb` makes it, decided by the server: Postgres 15 gave
+ * it to `pg_database_owner` and took `CREATE` from everyone. */
+const FRESH_PUBLIC = `DO $$ BEGIN
+  IF current_setting('server_version_num')::int >= 150000 THEN
+    CREATE SCHEMA public AUTHORIZATION pg_database_owner;
+    GRANT USAGE ON SCHEMA public TO PUBLIC;
+  ELSE
+    CREATE SCHEMA public;
+    GRANT ALL ON SCHEMA public TO PUBLIC;
+  END IF;
+END $$`;
+
+/** Every schema but the system's dropped, in one transaction, and `public`
+ * created as a fresh database has it: `pg_database_owner`'s from Postgres
+ * 15, with `USAGE` for everyone; before that the connecting role's, open to
+ * everyone. */
+async function dropSchemas(sql: Sql): Promise<string[]> {
+  const rows = await sql.unsafe(`
+    SELECT nspname AS name FROM pg_namespace
+    WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+      AND nspname NOT LIKE 'pg\\_temp\\_%' AND nspname NOT LIKE 'pg\\_toast\\_temp\\_%'
+    ORDER BY nspname
+  `);
+  const names = rows.map((row) => row.name as string);
+  await sql.begin(async (tx) => {
+    for (const name of names) {
+      await tx.unsafe(`DROP SCHEMA "${name.replaceAll('"', '""')}" CASCADE`);
+    }
+    await tx.unsafe(FRESH_PUBLIC);
+  });
+  return names;
+}
+
+/** `DROP DATABASE … WITH (FORCE)` and `CREATE DATABASE`, from the server's
+ * maintenance database, `postgres` — which cannot reset itself this way,
+ * and says so. */
+async function recreateDatabase(
+  sql: Sql,
+  options: ResetOptions,
+): Promise<void> {
+  const [{ name }] = await sql.unsafe('SELECT current_database() AS name');
+  await sql.end();
+  const url = new URL(options.url);
+  url.pathname = '/postgres';
+  const admin = connect(url.toString());
+  const quoted = `"${(name as string).replaceAll('"', '""')}"`;
+  try {
+    await admin.unsafe(`DROP DATABASE ${quoted} WITH (FORCE)`);
+    await admin.unsafe(`CREATE DATABASE ${quoted}`);
+  } finally {
+    await admin.end();
+  }
+  options.log(`cosmo migrate reset: dropped and created database ${quoted}`);
 }
 
 /** One file: its statements then the ledger row, inside one transaction
@@ -1042,6 +1273,14 @@ export async function migrateStatus(
         })`,
     });
   }
+  for (const { file, row } of plan.renamed) {
+    lines.push({
+      name: file.name,
+      text: `renamed       ${file.name}  (applied as ${row.name} ${
+        at(row)
+      }; \`cosmo migrate\` re-records it)`,
+    });
+  }
   for (const row of plan.missing) {
     lines.push({
       name: row.name,
@@ -1053,11 +1292,13 @@ export async function migrateStatus(
   lines.sort(byName);
   for (const line of lines) options.log(line.text);
   const blocking = plan.pending.length + plan.modified.length +
-    plan.outOfOrder.length + plan.squashed.length + plan.partial.length;
+    plan.outOfOrder.length + plan.squashed.length + plan.partial.length +
+    plan.renamed.length;
   options.log(
     `cosmo migrate status: ${plan.applied.length} applied, ` +
       `${plan.pending.length} pending, ${plan.modified.length} modified, ` +
-      `${plan.outOfOrder.length} out-of-order, ${plan.missing.length} missing`,
+      `${plan.outOfOrder.length} out-of-order, ${plan.missing.length} missing` +
+      (plan.renamed.length === 0 ? '' : `, ${plan.renamed.length} renamed`),
   );
   return blocking === 0 ? 0 : 1;
 }

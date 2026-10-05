@@ -467,7 +467,9 @@ Three more commands share this file's config and URL chain:
 - **`cosmo migrate`** applies hand-written SQL files in order and records each
   in a ledger table; there is no models-to-database direction and no diff engine
   — the SQL you review is the SQL that runs, and `migrate` hands off to `pull`
-  afterwards so the base file follows. See [Migrations](migrations.md).
+  afterwards so the base file follows. See [Migrations](migrations.md), and its
+  "Working as a team" for merges, late migrations and a dev database shared
+  across branches (`cosmo migrate reset`).
 - **`cosmo seed`** builds a client from this same config and hands it to one
   module, which writes rows. See [Seeding a database](seeding.md).
 

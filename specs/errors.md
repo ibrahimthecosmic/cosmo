@@ -13,9 +13,10 @@ foreign key to a row that is gone, a serialization failure under `serializable`
 This spec adds a small hierarchy of error classes for the failures an
 application is expected to handle, each carrying the model-level facts cosmo can
 recover from the driver's error and the metadata artifact, with the driver's
-error kept as `cause`. Everything else keeps passing through: connection loss,
-syntax errors, privilege errors, and anything raised through `$execute` are not
-cosmo's to reword.
+error kept as `cause`. Everything else keeps passing through: syntax errors,
+privilege errors, and anything raised through `$execute` are not cosmo's to
+reword. Connection loss passed through too until B298 (2026-10-06): it is a
+`ConnectionError` now, for the call site its stack carries.
 
 ## Goals
 
@@ -92,6 +93,7 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── LockTimeoutError       55P03   a lock wait gave up
       ├── ReadOnlyError          25006   the server refused a write (B150)
       ├── TransactionAbortedError 25P02  an earlier statement aborted the transaction (B224)
+      ├── ConnectionError        errno | driver code | 08xxx | 57P01–3   the connection failed (B298)
       ├── SchemaDriftError       42703 | 42P01 | 22P02 (enum)  prop?, column?, relation?
       ├── ViewNotPopulatedError  55000   a materialized view never refreshed (B118)
       └── DataError              22xxx (data exception class)
@@ -154,6 +156,19 @@ Field rules:
   the driver's own retry of a stale cached plan failing this way — `cause` is
   the driver's, which the stale-plan retry predicate reads (`transactions.md`,
   B224).
+- `ConnectionError` (B298) is a statement that got no answer because its
+  connection did not: the socket or DNS failed (`ECONNREFUSED`, `ENOTFOUND`,
+  `ECONNRESET`, `EPIPE`, …), the driver lost or ended its connection
+  (`CONNECTION_CLOSED`, `CONNECTION_ENDED`, `CONNECT_TIMEOUT`), or the server
+  said the node is going (SQLSTATE class `08`, `57P01`–`57P03`) — the shapes
+  `read-replicas.md` fails over on. `code` is what the driver's error carried
+  (the errno, the driver's code or the SQLSTATE), `cause` is that error, and the
+  message names the model and verb:
+  `cosmo: post.findMany: the connection failed — connect ECONNREFUSED 127.0.0.1:5432 (ECONNREFUSED)`.
+  It is built in `runStatement`, inside the caller's await, so its stack carries
+  the call site; the driver's error has only `node:net` frames, and an error
+  tracker grouped every outage as one issue with no call site. It is not
+  `retryable`: whether a write that lost its connection committed is unknown.
 - `SchemaDriftError` (`42703`, `42P01`) is the artifact naming something the
   database does not have. So is a `22P02` "invalid input value for enum" whose
   label the artifact's enum lists (B215): renamed or dropped since `generate`,

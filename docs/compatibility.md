@@ -25,6 +25,7 @@ classes.
 ```text
 CheckViolationError
 ConcurrencyError
+ConnectionError
 CosmoError
 createClient
 createValidators

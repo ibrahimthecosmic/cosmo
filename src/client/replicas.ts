@@ -7,6 +7,7 @@
 // happened.
 import type { Sql } from 'postgres';
 import type { ReplicaMetrics } from '../types/client.ts';
+import { ConnectionError } from './errors.ts';
 import { poolMetrics } from './metrics.ts';
 
 /** Defaults for the three knobs on `connection` (specs/read-replicas.md
@@ -111,10 +112,14 @@ const NODE_GONE = /^(08[0-9A-Z]{3}|57P0[123])$/;
  *   statement hands that statement the server's `57P01`, where it used to
  *   get `CONNECTION_CLOSED` (backlog B110).
  *
+ * And any of those as `runStatement` hands it on: a `ConnectionError`
+ * (B298), whatever its code.
+ *
  * Every other server answer is excluded: a `PostgresError` — and the cosmo
  * class `mapError` turns it into — carries a five-character SQLSTATE and no
  * `syscall`, and the same statement gets the same answer on every node. */
 export function isConnectionError(error: unknown): boolean {
+  if (error instanceof ConnectionError) return true;
   if (typeof error !== 'object' || error === null) return false;
   if (typeof (error as { syscall?: unknown }).syscall === 'string') return true;
   const code = (error as { code?: unknown }).code;
