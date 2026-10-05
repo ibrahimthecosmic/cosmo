@@ -51,7 +51,8 @@ import {
   isPublicationName,
   PUBLICATION_RULE,
 } from './transport.ts';
-import { showValue } from './context.ts';
+import { showValue, type TenantScope } from './context.ts';
+import { scopeValue } from './tenancy.ts';
 import {
   type RelayClientOptions,
   RelayTransport,
@@ -620,6 +621,11 @@ export function createClient<
   // `readers` is deliberately *not* threaded here: a transaction is one
   // connection and may write, so every scope this builds stays on the
   // primary (specs/read-replicas.md "Routing").
+  // Whether the artifact has tenant-scoped models (specs/tenant-scopes.md):
+  // then the root client leaves them out, and every root-flavored client
+  // — the client itself and its transactions' — offers `$scope` and
+  // `$unscoped`.
+  const tenancy = schema.metadata.tenantKey !== undefined;
   const base = (
     connection: Sql,
     scope: SelfWriteContext | undefined,
@@ -627,8 +633,9 @@ export function createClient<
     route?: ReplicaRouter,
     transaction?: boolean,
     ended?: Ended,
-  ) =>
-    buildBaseClient(
+    tenant?: TenantScope | 'unscoped',
+  ): Record<string, unknown> => {
+    const built = buildBaseClient(
       {
         sql: connection,
         schema,
@@ -647,26 +654,72 @@ export function createClient<
         name: options.name,
         warn,
         ...(ended === undefined ? {} : { ended }),
+        ...(tenant === undefined ? {} : { tenant }),
       },
       live,
     );
-  const client = base(sql, selfWrite, undefined, readers);
-  // $primary (specs/read-replicas.md): the same models on the primary, for
-  // read-your-writes. Without replicas every read is already on the primary,
-  // so the client is its own.
-  client.$primary = readers === undefined ? client : base(sql, selfWrite);
+    // A root transaction's `$scope` / `$unscoped`: the same connection,
+    // another tenancy. The client's own are attached below, with the
+    // members a client has beyond its models.
+    if (tenancy && tenant === undefined && transaction === true) {
+      built.$scope = (value: unknown) =>
+        base(
+          connection,
+          scope,
+          signal,
+          route,
+          true,
+          ended,
+          scopeValue(schema, value),
+        );
+      lazily(
+        built,
+        '$unscoped',
+        () => base(connection, scope, signal, route, true, ended, 'unscoped'),
+      );
+    }
+    return built;
+  };
   // A transaction's scopes are marked (specs/row-locking.md): `lock` on a
   // read is accepted there and nowhere else.
   const openTransactions: OpenTransactions = new Set();
-  client.$transaction = makeTransaction(
-    sql,
-    schema,
-    (connection, scope, signal, ended) =>
-      base(connection, scope, signal, undefined, true, ended),
-    selfWrite,
-    counters,
-    openTransactions,
-  );
+  /** A client over the pool with its `$primary` and `$transaction`, under
+   * one tenancy (specs/tenant-scopes.md): the root client, a `$scope`
+   * client, `$unscoped`. */
+  const withMembers = (tenant?: TenantScope | 'unscoped') => {
+    const built = base(
+      sql,
+      selfWrite,
+      undefined,
+      readers,
+      undefined,
+      undefined,
+      tenant,
+    );
+    // $primary (specs/read-replicas.md): the same models on the primary, for
+    // read-your-writes. Without replicas every read is already on the
+    // primary, so the client is its own.
+    built.$primary = readers === undefined ? built : base(
+      sql,
+      selfWrite,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      tenant,
+    );
+    built.$transaction = makeTransaction(
+      sql,
+      schema,
+      (connection, scope, signal, ended) =>
+        base(connection, scope, signal, undefined, true, ended, tenant),
+      selfWrite,
+      counters,
+      openTransactions,
+    );
+    return built;
+  };
+  const client = withMembers();
   // $verify (specs/metadata.md "Schema verification"): the same check
   // `verifySchema` makes, run on demand and reported to the caller. Always
   // present — whether it is worth asking is the caller's call, not a
@@ -722,6 +775,46 @@ export function createClient<
     })();
     return disconnected;
   };
+  if (tenancy) {
+    // `$scope` builds one client per call — a request's — whose model
+    // clients compile with the tenant bound (specs/tenant-scopes.md).
+    client.$scope = (value: unknown) => withMembers(scopeValue(schema, value));
+    // `$unscoped` is today's client: every model, and the lifecycle members
+    // of the client it belongs to.
+    lazily(client, '$unscoped', () => {
+      const unscoped = withMembers('unscoped');
+      for (
+        const member of [
+          '$disconnect',
+          '$metrics',
+          '$cache',
+          '$verify',
+          '$ready',
+        ]
+      ) {
+        unscoped[member] = client[member];
+      }
+      return unscoped;
+    });
+  }
   if (cache !== undefined) attachCache(client, cache);
   return client as unknown as Client<M, L>;
+}
+
+/** `target[key]`, built on first read and kept: `$unscoped` costs a client
+ * build only for the code that uses it. */
+function lazily(
+  target: Record<string, unknown>,
+  key: string,
+  build: () => unknown,
+): void {
+  Object.defineProperty(target, key, {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const value = build();
+      Object.defineProperty(target, key, { value, enumerable: true });
+      return value;
+    },
+  });
 }

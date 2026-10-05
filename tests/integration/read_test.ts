@@ -7,6 +7,7 @@ import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
+import { ARTIFACT_FORMAT } from '../../src/client/schema.ts';
 import {
   assert,
   CACHE_OPTIONS,
@@ -2465,7 +2466,8 @@ test('M2 read path', async (t) => {
             );
           };
           await attempt(
-            (doctored) => (doctored as { version: number }).version = 3,
+            (doctored) =>
+              (doctored as { version: number }).version = ARTIFACT_FORMAT + 1,
             'unsupported metadata version',
             'version gate',
           );

@@ -21,10 +21,10 @@ import {
   type Scope,
   scopeFrom,
   showPath,
-  softDeletePredicate,
   type Term,
   termClause,
   undefinedFilter,
+  visibilityPredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import {
@@ -172,7 +172,7 @@ export function compileAggregate(
     });
   }
   const preds: Fragment[] = [];
-  const softDelete = softDeletePredicate(ctx, scope, query);
+  const softDelete = visibilityPredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
   const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
     'where',
@@ -482,7 +482,7 @@ export function compileGroupBy(
   const entries = aggEntries(ctx, scope, query);
 
   const preds: Fragment[] = [];
-  const softDelete = softDeletePredicate(ctx, scope, query);
+  const softDelete = visibilityPredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
   const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
     'where',
@@ -593,7 +593,7 @@ export function compileGroupByLive(
   ctx.neutral = undefined;
 
   const preds: Fragment[] = [];
-  const softDelete = softDeletePredicate(ctx, scope, query);
+  const softDelete = visibilityPredicate(ctx, scope, query);
   if (softDelete !== undefined) preds.push(softDelete);
   const where = compileWhere(ctx, scope, query.where as Rec | undefined, [
     'where',

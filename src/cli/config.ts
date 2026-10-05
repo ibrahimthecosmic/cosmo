@@ -33,10 +33,16 @@ export interface CosmoConfig {
    * tags its rows, so another project's history is not this one's. Unset,
    * neither is told apart — one app per database. */
   project?: string;
+  /** The tenant column (specs/tenant-scopes.md, B260): `pull` tags it
+   * `Tenant<…>` on every table that has it NOT NULL, so `db.$scope(…)`
+   * filters and stamps those models and the root client refuses them. It
+   * implies `subscription.tenantKey`. */
+  tenantKey?: string;
   /** `subscription-setup` provisioning knobs (specs/cli.md). */
   subscription?: {
     /** Tenant column exposed through `REPLICA IDENTITY USING INDEX` over
-     * `(pk…, <column>)` on every table carrying it. */
+     * `(pk…, <column>)` on every table carrying it. Replica identity only:
+     * the top-level `tenantKey` also scopes the client. */
     tenantKey?: string;
   };
   /** Import specifier emitted for cosmo types (default `cosmo`). */
@@ -115,6 +121,7 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
     'seed',
     'publication',
     'project',
+    'tenantKey',
     'subscription',
     'import',
     'pull',
@@ -196,6 +203,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       'seed',
       'publication',
       'project',
+      'tenantKey',
       'import',
     ] as const
   ) {
@@ -240,7 +248,22 @@ function parseConfig(text: string, path: string): CosmoConfig {
     if (sub.tenantKey !== undefined && typeof sub.tenantKey !== 'string') {
       bad('subscription.tenantKey');
     }
+    // The top-level key implies this one; two different columns would
+    // scope the client by one and give the other the replica identity.
+    if (
+      config.tenantKey !== undefined && sub.tenantKey !== undefined &&
+      sub.tenantKey !== config.tenantKey
+    ) {
+      throw new UsageError(
+        `cosmo: ${path}: tenantKey ${
+          JSON.stringify(config.tenantKey)
+        } and subscription.tenantKey ${
+          JSON.stringify(sub.tenantKey)
+        } name different columns — tenantKey implies subscription.tenantKey; keep one`,
+      );
+    }
   }
+  if (config.tenantKey === '') bad('tenantKey');
   if (config.pull !== undefined) {
     const pull = config.pull;
     if (pull === null || typeof pull !== 'object' || Array.isArray(pull)) {
@@ -335,6 +358,13 @@ function parseConfig(text: string, path: string): CosmoConfig {
     }
   }
   return config as CosmoConfig;
+}
+
+/** The column `subscription-setup` gives the tenant-key replica identity:
+ * `subscription.tenantKey`, or the top-level `tenantKey` that implies it
+ * (specs/tenant-scopes.md). */
+export function replicaTenantKey(config: CosmoConfig): string | undefined {
+  return config.subscription?.tenantKey ?? config.tenantKey;
 }
 
 /** Search for `cosmo.json` upward from `cwd`; `configPath` (--config)

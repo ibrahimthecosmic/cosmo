@@ -118,10 +118,11 @@ because JSON quotes its keys.
 
 ```ts
 type CosmoMetadata = {
-  version: 2; // the artifact format; a runtime reads a range and refuses the rest
+  version: 3; // the artifact format; a runtime reads a range and refuses the rest
   generatedBy: string; // the cosmo version whose generate wrote it
   sourceHash: string; // hash over the model source files generate read
   publication?: string; // cosmo.json#publication, for createClient
+  tenantKey?: { column: string; prop: string }; // cosmo.json#tenantKey, when a model is tagged Tenant
   models: Record<string, ModelMeta>; // keyed by model (interface) name
   enums: Record<string, EnumMeta>; // native enums + domains
 };
@@ -145,17 +146,22 @@ type CosmoMetadata = {
   stands and a pre-existing artifact is not drift. It sits outside `sourceHash`
   (which fingerprints the extracted schema); `--check` catches a change to it
   the same way it catches any other, by diffing the rendered artifact.
+- `tenantKey` (format 3, B260) names the tenant column and the property `$scope`
+  takes, present when some model carries a `Tenant` column (`tenant-scopes.md`).
+  Its presence is what gives the root client `$scope` and `$unscoped` and takes
+  the tagged models off it.
 
 ### Format version
 
 `version` is the artifact format, and `generatedBy` the cosmo that wrote it
-(B226). Each cosmo writes one format (`ARTIFACT_FORMAT`, 2 since 0.15) and reads
-a range, from the oldest it trusts (`OLDEST_ARTIFACT_FORMAT`) up to its own.
-`createClient`, `createValidators` and the CLI's artifact loader
-(`subscription-setup`, `seed`) refuse anything outside it, naming both versions:
+(B226). Each cosmo writes one format (`ARTIFACT_FORMAT`: 2 in 0.15, 3 since
+tenant scopes, B260) and reads a range, from the oldest it trusts
+(`OLDEST_ARTIFACT_FORMAT`) up to its own. `createClient`, `createValidators` and
+the CLI's artifact loader (`subscription-setup`, `seed`) refuse anything outside
+it, naming both versions:
 
 ```
-cosmo: unsupported metadata version 1: the artifact was written by a cosmo older than 0.15, and cosmo 0.15.0 reads format 2 — re-run `cosmo generate` (after `cosmo pull`, if the schema moved)
+cosmo: unsupported metadata version 1: the artifact was written by a cosmo older than 0.15, and cosmo 0.16.0 reads format 2–3 — re-run `cosmo generate` (after `cosmo pull`, if the schema moved)
 ```
 
 The rules for moving the numbers:
@@ -204,7 +210,8 @@ passed this gate.
   `liveUniques` (the labels the database holds unique among live rows only — a
   partial index `WHERE <the DeletedAt column> IS NULL`, B251; absent when none),
   `partitionKey` (when `PartitionKey` is tagged), `deletedAt` (the soft-delete
-  column key, when `DeletedAt` is tagged), `updatedAt` / `version` (the
+  column key, when `DeletedAt` is tagged), `tenant` (the tenant column key, when
+  `Tenant` is tagged — `tenant-scopes.md`), `updatedAt` / `version` (the
   cosmo-maintained column keys, when `UpdatedAt` / `Version` are tagged —
   `timestamps-versions.md`).
 - **Relations** (`RelationMeta`, keyed by relation property name): `kind`

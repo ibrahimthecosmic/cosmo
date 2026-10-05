@@ -31,9 +31,12 @@ import {
   shadowRead,
   showPath,
   showValue,
-  softDeletePredicate,
   tableRef,
+  tenantOf,
+  tenantPredicate,
+  type TenantScope,
   undefinedFilter,
+  visibilityPredicate,
   withArm,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
@@ -45,7 +48,7 @@ import {
   orderSuffix,
 } from './compile.ts';
 import { batchColumn, updateValue, writeValue } from './payload.ts';
-import { paramCast } from './qualify.ts';
+import { filterCast, paramCast } from './qualify.ts';
 import { checkRelationOp, joinArms, type Verb } from './relation-ops.ts';
 import { isNaiveTimestamp, type RowPlan } from './decode.ts';
 import { typesOf } from './footprint.ts';
@@ -313,8 +316,48 @@ function partitionData(
             Object.hasOwn(meta.relations, key);
         },
       );
+      // Re-pointing the tenant column through its relation would move the
+      // row to another tenant (specs/tenant-scopes.md "Payloads").
+      if (
+        verb === 'update' && relation.kind === 'belongsTo' &&
+        (value as Rec).connect !== undefined &&
+        relation.pairs.some(([local]) => local === model.meta.tenant)
+      ) {
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${model.key} update: ${
+            showPath([...at, prop, 'connect'])
+          } re-points ${model.meta.tenant}, the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
+        });
+      }
+      // From the parent's side too: linking or unlinking a child through a
+      // key that holds the child's tenant column moves the child.
+      const child = modelOf(ctx, relation.target).meta.tenant;
+      const linking = ['connect', 'set', 'disconnect'].find((op) =>
+        (value as Rec)[op] !== undefined
+      );
+      if (
+        relation.kind !== 'belongsTo' && relation.through === undefined &&
+        linking !== undefined && child !== undefined &&
+        relation.pairs.some(([, targetProp]) => targetProp === child)
+      ) {
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: ${model.key} ${verb}: ${
+            showPath([...at, prop, linking])
+          } re-points ${relation.target}.${child}, the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
+        });
+      }
       partition.relations.push([prop, relation, value]);
       continue;
+    }
+    if (verb === 'update' && prop === model.meta.tenant) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${model.key} update: ${
+          showPath([...at, prop])
+        } is the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
+      });
     }
     const column = columnOf(model, prop);
     if (column.custom !== undefined) {
@@ -409,6 +452,82 @@ function ownedSets(ctx: Ctx, model: RuntimeModel, alias: string): Fragment[] {
   return out;
 }
 
+// ---------------------- tenant scopes ----------------------
+
+/** The scope's value as a typed operand (specs/tenant-scopes.md): the
+ * parameter at the reserved `['$scope', prop]` path, cast to the column. */
+function scopeOperand(
+  ctx: Ctx,
+  model: RuntimeModel,
+  tenant: TenantScope,
+): Fragment {
+  const column = columnOf(model, model.meta.tenant!);
+  return ctx.sql`${param(ctx, ['$scope', tenant.prop], tenant.value)}::${
+    ctx.sql.unsafe(filterCast(ctx, column))
+  }`;
+}
+
+/** True when `value` is the scope's tenant; otherwise the statement raises
+ * (the `22P02` marker trick of B121's checks, execute.ts#markerError) and
+ * writes nothing. Compiled into the statement rather than compared while
+ * compiling: the statement cache binds a hit's values into a compile that
+ * never saw them, and the value may be a row's — a parent's key, a
+ * connected row's — which no compile sees at all. */
+function tenantGuard(
+  ctx: Ctx,
+  value: Fragment,
+  scope: Fragment,
+  label: string,
+): Fragment {
+  const { sql } = ctx;
+  const marker = sql.unsafe(`'cosmo:tenant:${label.replaceAll("'", "''")}'`);
+  return sql`(case when ${value} = ${scope} then true else ((select ${marker}::text)::int)::boolean end)`;
+}
+
+/** A create on `$unscoped` that does not name its tenant: nothing stamps
+ * one there, and the database would refuse the NOT NULL column. */
+function unscopedCreate(model: RuntimeModel, at: Path): never {
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model.key} create on $unscoped needs ${
+      showPath(at)
+    } — $unscoped stamps no tenant; name it, or create through db.$scope({ ${model.meta.tenant} }) (specs/tenant-scopes.md)`,
+  });
+}
+
+/** The tenant column of a create (specs/tenant-scopes.md "Writes"). Under a
+ * scope it is stamped with the scope's value, and a value the row gets any
+ * other way — the caller's, a parent's key, a connected row's — must be
+ * that value (`tenantGuard`). On `$unscoped` nothing stamps it: the row
+ * names its tenant itself. */
+function stampTenant(
+  ctx: Ctx,
+  model: RuntimeModel,
+  columns: string[],
+  values: Fragment[],
+  guards: Fragment[],
+  at: Path,
+): void {
+  const prop = model.meta.tenant;
+  if (prop === undefined) return;
+  const column = columnOf(model, prop).column;
+  const index = columns.indexOf(column);
+  const tenant = tenantOf(ctx, model);
+  if (tenant === undefined) {
+    if (index !== -1) return;
+    unscopedCreate(model, [...at, prop]);
+  }
+  const scope = scopeOperand(ctx, model, tenant);
+  if (index === -1) {
+    columns.push(column);
+    values.push(scope);
+    return;
+  }
+  guards.push(
+    tenantGuard(ctx, values[index], scope, `${model.key}.${prop}`),
+  );
+}
+
 // ---------------------- unique where ----------------------
 
 /** The AND of a UniqueWhere's entries. The type layer guarantees exactly one
@@ -430,7 +549,11 @@ function uniquePredicate(
       }),
     );
   }
+  const unique = tenantUnique(ctx, scope.model, where, at);
   if (preds.length === 0) {
+    // A unique on the tenant column alone (one settings row per tenant):
+    // inside a scope, the scope's equality is the whole selector.
+    if (unique) return ctx.sql`true`;
     throw new CosmoError({
       reason: 'invalid-query',
       message: 'cosmo: a unique `where` cannot be empty',
@@ -439,18 +562,63 @@ function uniquePredicate(
   return joinFragments(ctx, preds, ' and ');
 }
 
+/** `where` names a unique group of a tenant-scoped model only with the
+ * tenant column it leaves out: no group without it, some group with it. */
+function completedByTenant(model: RuntimeModel, where: Rec): boolean {
+  const prop = model.meta.tenant;
+  if (prop === undefined || where[prop] !== undefined) return false;
+  const named = new Set(
+    Object.keys(where).filter((key) => where[key] !== undefined),
+  );
+  const groups = [model.meta.primaryKey, ...Object.values(model.meta.uniques)]
+    .filter((group) => group.length > 0);
+  const covers = (extra?: string) =>
+    groups.some((group) =>
+      group.every((key) => named.has(key) || key === extra)
+    );
+  return !covers() && covers(prop);
+}
+
+/** Whether a scope's equality completes `where` into a unique selector
+ * (specs/tenant-scopes.md "Payloads and selectors"): the type layer makes
+ * the tenant key optional in every branch, so `{ number }` names a row
+ * through `(workspace_id, number)`. On `$unscoped` no scope completes it:
+ * a selector unique only with the tenant column must name it. */
+function tenantUnique(
+  ctx: Ctx,
+  model: RuntimeModel,
+  where: Rec,
+  at: Path,
+): boolean {
+  if (!completedByTenant(model, where)) return false;
+  const prop = model.meta.tenant!;
+  if (tenantOf(ctx, model) !== undefined) return true;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model.key}: ${
+      showPath(at)
+    } is unique only with ${prop}, and $unscoped has no tenant to supply it — name ${prop} (specs/tenant-scopes.md)`,
+  });
+}
+
 // ---------------------- connect resolution ----------------------
 
 /** Register the unique `where` names as one a lost insert race can hit
  * (B122). Soft-delete can hide a row from the lookup, and a `23505` may
  * then be that hidden row: such a race is not `certain`. */
 function addRace(
+  ctx: Ctx,
   chain: Chain,
   model: RuntimeModel,
   where: Rec,
   withDeleted = false,
 ): void {
   const props = Object.keys(where).filter((prop) => where[prop] !== undefined);
+  // A scope completes the selector (`tenantUnique`): the unique a racing
+  // insert hits holds the tenant column too.
+  if (completedByTenant(model, where) && tenantOf(ctx, model) !== undefined) {
+    props.push(model.meta.tenant!);
+  }
   chain.races.push({
     model: model.key,
     props,
@@ -477,7 +645,7 @@ function resolveConnect(
     uniquePredicate(ctx, scope, connect.where, at.where),
   ];
   // Connect targets live rows only (specs/soft-delete.md edge cases).
-  const soft = softDeletePredicate(ctx, scope, {});
+  const soft = visibilityPredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   const sel = addCte(
     ctx,
@@ -487,11 +655,11 @@ function resolveConnect(
     } where ${joinFragments(ctx, preds, ' and ')}`,
   );
   if (connect.create === undefined) {
-    addCheck(ctx, chain, sel, 1, label);
+    addCheck(ctx, chain, sel, 1, label, tenantHint(ctx, target));
     guards.push(sql`exists (select 1 from ${ident(sql, sel)})`);
     return sel;
   }
-  addRace(chain, target, connect.where);
+  addRace(ctx, chain, target, connect.where);
   const created = createChain(
     ctx,
     chain,
@@ -723,6 +891,7 @@ function createChain(
     }
   });
 
+  stampTenant(ctx, model, columns, values, guards, at);
   for (const [column, value] of ownedInserts(ctx, model)) {
     columns.push(column);
     values.push(value);
@@ -917,6 +1086,12 @@ function armHint(relation: RuntimeRelation): string | undefined {
     : `its ${arm.column} is not ${showArm(arm)}`;
 }
 
+/** The refusal a connect's must-match check adds under a tenant scope
+ * (specs/tenant-scopes.md): another tenant's row is not found. */
+function tenantHint(ctx: Ctx, target: RuntimeModel): string | undefined {
+  return tenantOf(ctx, target) === undefined ? undefined : "another tenant's";
+}
+
 /** A direct child's stamp: its one arm, when the relation has one. */
 function childStamp(
   label: string,
@@ -947,7 +1122,7 @@ function connectByFk(
     } from ${ident(sql, parentCte)})`
   );
   const preds: Fragment[] = [uniquePredicate(ctx, scope, where, whereAt)];
-  const soft = softDeletePredicate(ctx, scope, {});
+  const soft = visibilityPredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
   // No parent row, no attach: the FK would be set to NULL.
@@ -974,7 +1149,17 @@ function connectByFk(
         (scope) => connectPreds(ctx, scope, relation, where, whereAt),
       ),
   });
-  addCheck(ctx, chain, cte, 1, label, armHint(relation));
+  const hints = [armHint(relation), tenantHint(ctx, target)].filter((hint) =>
+    hint !== undefined
+  );
+  addCheck(
+    ctx,
+    chain,
+    cte,
+    1,
+    label,
+    hints.length === 0 ? undefined : hints.join(', or '),
+  );
   // With no parent row the root reports the miss, not the connect.
   gateChecks(ctx, chain, chain.checks.length - 1, parent);
   return cte;
@@ -990,7 +1175,7 @@ function connectPreds(
   whereAt: Path,
 ): Fragment[] {
   const preds: Fragment[] = [uniquePredicate(ctx, scope, where, whereAt)];
-  const soft = softDeletePredicate(ctx, scope, {});
+  const soft = visibilityPredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   if (relation.arm !== undefined && relation.arm.values.length > 1) {
     preds.push(armPredicate(ctx, scope, relation.arm));
@@ -1273,7 +1458,7 @@ function connectOrCreateByFk(
   const preds: Fragment[] = [
     uniquePredicate(ctx, scope, connect.where, at.where),
   ];
-  const soft = softDeletePredicate(ctx, scope, {});
+  const soft = visibilityPredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
   preds.push(sql`exists (select 1 from ${ident(sql, root)})`);
@@ -1298,7 +1483,7 @@ function connectOrCreateByFk(
         (scope) => connectPreds(ctx, scope, relation, connect.where, at.where),
       ),
   });
-  addRace(chain, target, connect.where);
+  addRace(ctx, chain, target, connect.where);
   createChain(ctx, chain, target, connect.create, at.create, {
     parents: [childLink(root, model, relation)],
     guards: [sql`not exists (select 1 from ${ident(sql, updated)})`],
@@ -1522,8 +1707,10 @@ function mutateRows(
       preds.push(
         sql`${colRef(ctx, scope, model.meta.deletedAt!)} is not null`,
       );
+      const tenant = tenantPredicate(ctx, scope);
+      if (tenant !== undefined) preds.push(tenant);
     } else {
-      const soft = softDeletePredicate(ctx, scope, options.flags);
+      const soft = visibilityPredicate(ctx, scope, options.flags);
       if (soft !== undefined) preds.push(soft);
     }
     const where = compileWhere(
@@ -1999,7 +2186,7 @@ function applyUpdateRelationOp(
     if (entry.disconnect !== undefined) {
       detachChildren(ctx, chain, relation, target, (scope) => {
         const preds = [parentJoin(scope)];
-        const soft = softDeletePredicate(ctx, scope, {});
+        const soft = visibilityPredicate(ctx, scope, {});
         if (soft !== undefined) preds.push(soft);
         const where = compileWhere(ctx, scope, entry.disconnect, [
           ...at,
@@ -2079,7 +2266,7 @@ function applyUpdateRelationOp(
         isScoped ? [...at, 'update', 'data'] : [...at, 'update'],
         (scope) => {
           const preds = [parentJoin(scope)];
-          const soft = softDeletePredicate(ctx, scope, {});
+          const soft = visibilityPredicate(ctx, scope, {});
           if (soft !== undefined) preds.push(soft);
           return preds;
         },
@@ -2122,11 +2309,18 @@ function applyUpdateRelationOp(
   // polymorphic — only the ones naming the owner's and the target's types.
   // Every join-row selection below starts here, so a `set` or a delete
   // never reaches another arm's rows that share the key.
+  // Every join-row predicate: its arms, and the join table's tenant
+  // (specs/tenant-scopes.md) — another tenant's link is no link.
   const withJoinArms = (joined: Fragment, scope: Scope) => {
     for (const arm of joinArms(relation)) {
       joined = withArm(ctx, joined, scope, arm);
     }
-    return joined;
+    const parts = [joined, tenantPredicate(ctx, scope)];
+    return joinFragments(
+      ctx,
+      parts.filter((part): part is Fragment => part !== undefined),
+      ' and ',
+    );
   };
   const throughParentJoin = (scope: Scope) =>
     withJoinArms(
@@ -2157,7 +2351,7 @@ function applyUpdateRelationOp(
     (where: Rec | undefined, whereAt: Path) => (joinScope: Scope) => {
       const targetScope = newScope(ctx, target);
       const targetPreds: Fragment[] = [farJoin(joinScope, targetScope)];
-      const soft = softDeletePredicate(ctx, targetScope, {});
+      const soft = visibilityPredicate(ctx, targetScope, {});
       if (soft !== undefined) targetPreds.push(soft);
       const compiled = compileWhere(ctx, targetScope, where, whereAt);
       if (compiled !== undefined) targetPreds.push(compiled);
@@ -2329,7 +2523,7 @@ function applyUpdateRelationOp(
     const targetMutation = mutateRows(ctx, chain, target, {
       extra: (scope) => {
         const preds = reachableTargets(scope);
-        const soft = softDeletePredicate(ctx, scope, {});
+        const soft = visibilityPredicate(ctx, scope, {});
         if (soft !== undefined) preds.push(soft);
         return preds;
       },
@@ -2416,7 +2610,7 @@ function applyUpdateRelationOp(
       mutateRows(ctx, chain, target, {
         extra: (scope) => {
           const preds = reachableTargets(scope);
-          const soft = softDeletePredicate(ctx, scope, {});
+          const soft = visibilityPredicate(ctx, scope, {});
           if (soft !== undefined) preds.push(soft);
           return preds;
         },
@@ -2922,7 +3116,7 @@ export function compileUpsert(
   gateChecks(ctx, chain, created, sql`not ${taken}`);
   // Two upserts racing on one new key both take the create branch; the
   // loser's insert hits the selector's own unique (B122).
-  addRace(chain, model, query.where as Rec, query.withDeleted === true);
+  addRace(ctx, chain, model, query.where as Rec, query.withDeleted === true);
   const cols = physicalColumns(ctx, model);
   return closeSingular(
     ctx,
@@ -3111,6 +3305,27 @@ function batchInsert(
       sql`u.${ident(sql, name)}${sql.unsafe(`::${paramCast(column)}`)}`,
     );
   });
+  // The tenant column (specs/tenant-scopes.md): stamped, or each row's
+  // value guarded against the scope's.
+  let guard = sql``;
+  const prop = model.meta.tenant;
+  if (prop !== undefined) {
+    const tenant = tenantOf(ctx, model);
+    const position = props.indexOf(prop);
+    if (tenant === undefined) {
+      if (position === -1) unscopedCreate(model, ['data', indices[0], prop]);
+    } else {
+      const scope = scopeOperand(ctx, model, tenant);
+      if (position === -1) {
+        columns.push(sql`${ident(sql, columnOf(model, prop).column)}`);
+        values.push(scope);
+      } else {
+        guard = sql` where ${
+          tenantGuard(ctx, values[position], scope, `${model.key}.${prop}`)
+        }`;
+      }
+    }
+  }
   for (const [column, value] of ownedInserts(ctx, model)) {
     columns.push(sql`${ident(sql, column)}`);
     values.push(value);
@@ -3131,7 +3346,7 @@ function batchInsert(
       joinFragments(ctx, values, ', ')
     } from unnest(${joinFragments(ctx, arrays, ', ')}) as u(${
       joinFragments(ctx, names, ', ')
-    })${conflict} returning *`,
+    })${guard}${conflict} returning *`,
   );
   recordWrite(chain, model.meta.schema, model.meta.table, {
     cte: root,
@@ -3220,12 +3435,27 @@ function upsertClause(
     ? undefined
     : ident(sql, columnOf(model, model.meta.deletedAt).column);
   const live = deletedAt !== undefined && liveGroupOf(model, target);
+  // The row a conflict would update must be visible: live, and — under a
+  // tenant scope — this tenant's. Postgres neither updates nor inserts a
+  // conflicting row the WHERE rejects, and leaves it out of RETURNING, so
+  // the count leaves it out too (specs/tenant-scopes.md "Writes").
+  const conditions: Fragment[] = [];
+  if (deletedAt !== undefined) {
+    conditions.push(sql`${ident(sql, UPSERT_ALIAS)}.${deletedAt} is null`);
+  }
+  const tenant = tenantOf(ctx, model);
+  if (tenant !== undefined) {
+    conditions.push(
+      sql`${ident(sql, UPSERT_ALIAS)}.${
+        ident(sql, columnOf(model, model.meta.tenant!).column)
+      } = ${scopeOperand(ctx, model, tenant)}`,
+    );
+  }
+  const visible = allOf(ctx, conditions);
   return sql` on conflict (${columns})${
     live ? sql` where ${deletedAt} is null` : sql``
   } do update set ${joinFragments(ctx, sets, ', ')}${
-    deletedAt === undefined
-      ? sql``
-      : sql` where ${ident(sql, UPSERT_ALIAS)}.${deletedAt} is null`
+    visible === undefined ? sql`` : sql` where ${visible}`
   }`;
 }
 
@@ -3543,7 +3773,7 @@ function parentPkSelect(
 ): { cte: Fragment; pkColumn: string } {
   const scope = newScope(ctx, model);
   const preds: Fragment[] = [uniquePredicate(ctx, scope, where, ['where'])];
-  const soft = softDeletePredicate(ctx, scope, {});
+  const soft = visibilityPredicate(ctx, scope, {});
   if (soft !== undefined) preds.push(soft);
   const pkColumn = columnOf(model, model.meta.primaryKey[0]).column;
   return {

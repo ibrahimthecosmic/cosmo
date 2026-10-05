@@ -7886,3 +7886,122 @@ void client.user.createMany({
   // @ts-expect-error beside a stream
   stream: true,
 });
+
+// ---------------------------------------------------------------------------
+// Tenant scopes (specs/tenant-scopes.md; backlog B260). A `Tenant<…>` column
+// takes its model off the root client; `$scope({ prop: value })` binds one
+// tenant, `$unscoped` reaches every tenant's rows. Inside a scope the tenant
+// key is optional in every unique selector and in a create, and never
+// writable in an update.
+import type {
+  ScopedClient,
+  ScopeValue,
+  Tenancy,
+  Tenant,
+  TenantKey,
+} from '../src/mod.ts';
+
+interface TenWorkspace {
+  (table: never): 'public.workspaces';
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+  Tasks: HasMany<TenTask, 'Workspace'>;
+}
+interface TenTask {
+  (table: never): 'public.tasks';
+  id: PKey<Auto<Numeric<number>>>;
+  workspaceId: Tenant<Unique<FKey<Numeric<number>>, 'wsNumber'>>;
+  number: Unique<Numeric<number>, 'wsNumber'>;
+  title: string;
+  Workspace: BelongsTo<TenWorkspace, 'id', 'Tasks', TenTask, 'workspaceId'>;
+}
+interface TenMember {
+  (table: never): 'public.members';
+  workspaceId: Tenant<PKey<Numeric<number>>>;
+  userId: PKey<Numeric<number>>;
+  role: string;
+}
+type TenModels = {
+  workspace: ModelEntry<TenWorkspace>;
+  task: ModelEntry<TenTask>;
+  member: ModelEntry<TenMember>;
+};
+declare const tenDb: Client<TenModels>;
+
+type _ten1 = Expect<Eq<TenantKey<TenTask>, 'workspaceId'>>;
+type _ten2 = Expect<Eq<TenantKey<TenWorkspace>, never>>;
+type _ten3 = Expect<Eq<ScopeValue<TenModels>, { workspaceId: number }>>;
+type _ten4 = Expect<Eq<Tenancy, 'root' | 'scoped' | 'unscoped'>>;
+type _ten5 = Expect<
+  Eq<
+    NonNullable<UpdatePayload<TenTask>['workspaceId']>,
+    'not writable: the tenant column — rows never move between tenants through cosmo; $execute does it'
+  >
+>;
+
+// The root client: untagged models only.
+void tenDb.workspace.findMany();
+// @ts-expect-error task is tenant-scoped: not on the root client
+void tenDb.task.findMany();
+const tenScoped: ScopedClient<TenModels> = tenDb.$scope({ workspaceId: 7 });
+// @ts-expect-error the tenant value's type
+tenDb.$scope({ workspaceId: 'x' });
+// @ts-expect-error not the tenant key
+tenDb.$scope({ orgId: 7 });
+
+void tenScoped.task.findMany({ where: { title: 'x' } });
+// The scope completes a unique group: `number` alone selects one row.
+void tenScoped.task.delete({ where: { number: 3 } });
+void tenScoped.task.delete({ where: { number: 3, workspaceId: 7 } });
+void tenScoped.task.delete({ where: { id: 3 } });
+void tenScoped.member.delete({ where: { userId: 3 } });
+// @ts-expect-error title is not unique
+void tenScoped.task.delete({ where: { title: 'x' } });
+// @ts-expect-error id beside number mixes two selectors
+void tenScoped.task.delete({ where: { id: 1, number: 3 } });
+// @ts-expect-error the tenant key alone selects nothing
+void tenScoped.task.delete({ where: { workspaceId: 7 } });
+// A create stamps the tenant; naming it is allowed (the guard checks it).
+void tenScoped.task.create({ data: { number: 1, title: 'a' } });
+void tenScoped.task.create({ data: { number: 1, title: 'a', workspaceId: 7 } });
+void tenScoped.task.update({ where: { id: 1 }, data: { title: 'b' } });
+// @ts-expect-error the tenant column is not updatable
+void tenScoped.task.update({ where: { id: 1 }, data: { workspaceId: 9 } });
+
+// A scoped client has no $scope, $unscoped or $disconnect: it is a view.
+// @ts-expect-error no $scope on a scoped client
+tenScoped.$scope({ workspaceId: 1 });
+// @ts-expect-error no $unscoped on a scoped client
+void tenScoped.$unscoped;
+// @ts-expect-error the root owns the pool
+void tenScoped.$disconnect();
+void tenScoped.$primary.task.findMany();
+void tenScoped.$transaction(async (tx) => {
+  await tx.task.findMany();
+  // @ts-expect-error a scoped transaction stays in its scope
+  void tx.$scope;
+});
+
+void tenDb.$unscoped.task.findMany();
+void tenDb.$unscoped.$transaction(async (tx) => {
+  await tx.task.findMany();
+});
+void tenDb.$transaction(async (tx) => {
+  // @ts-expect-error a root transaction refuses tagged models too
+  await tx.task.findMany();
+  await tx.$scope({ workspaceId: 1 }).task.findMany();
+  await tx.$unscoped.task.findMany();
+});
+void (async () => {
+  const manual = await tenDb.$transaction();
+  // @ts-expect-error a manual root transaction refuses them as well
+  void manual.task.findMany();
+  await manual.$scope({ workspaceId: 1 }).task.findMany();
+  await manual.$commit();
+});
+
+// A schema without a tenant column has no $scope.
+declare const tenPlain: Client<{ workspace: ModelEntry<TenWorkspace> }>;
+// @ts-expect-error no $scope without tenancy
+void tenPlain.$scope;
+void tenPlain.workspace.findMany();

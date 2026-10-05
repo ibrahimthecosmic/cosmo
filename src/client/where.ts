@@ -33,7 +33,6 @@ import {
   type Scope,
   showPath,
   showValue,
-  softDeletePredicate,
   subjectAt,
   type Term,
   termClause,
@@ -41,6 +40,7 @@ import {
   underNot,
   unorderable,
   userFragment,
+  visibilityPredicate,
 } from './context.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
 import { recordAllColumns, typesOf } from './footprint.ts';
@@ -2005,7 +2005,7 @@ function existsRelation(
   );
   enclose(target, scope);
   const preds: Fragment[] = [joined];
-  const softDelete = softDeletePredicate(ctx, target, {});
+  const softDelete = visibilityPredicate(ctx, target, {});
   if (softDelete !== undefined) preds.push(softDelete);
   const inner = options.negateInner === true
     ? underNot(ctx, () => compileWhere(ctx, target, innerWhere, at))
@@ -2097,7 +2097,7 @@ function aggregateTerm(
   );
   enclose(target, scope);
   const preds: Fragment[] = [joined];
-  const softDelete = softDeletePredicate(ctx, target, rows);
+  const softDelete = visibilityPredicate(ctx, target, rows);
   if (softDelete !== undefined) preds.push(softDelete);
   const inner = compileWhere(
     ctx,

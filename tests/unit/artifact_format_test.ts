@@ -19,6 +19,12 @@ import { loadMetadata } from '../../src/cli/metadata.ts';
 import { VERSION } from '../../src/version.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 
+/** The range as the messages say it: `format 3`, or `format 2–3` while the
+ * floor trails the format. */
+const READS = `format ${
+  [...new Set([OLDEST_ARTIFACT_FORMAT, ARTIFACT_FORMAT])].join('–')
+}`;
+
 const at = (version: unknown, generatedBy?: string) =>
   ({ ...METADATA, version, generatedBy }) as unknown as CosmoMetadata;
 
@@ -45,7 +51,7 @@ test('artifact format: the range this cosmo reads', async (t) => {
     const older = OLDEST_ARTIFACT_FORMAT - 1;
     assertThrowsMessage(
       () => buildSchema(at(older, '0.13.0'), {}),
-      `cosmo: unsupported metadata version ${older}: the artifact was written by cosmo 0.13.0, and cosmo ${VERSION} reads format ${ARTIFACT_FORMAT} — re-run \`cosmo generate\``,
+      `cosmo: unsupported metadata version ${older}: the artifact was written by cosmo 0.13.0, and cosmo ${VERSION} reads ${READS} — re-run \`cosmo generate\``,
       'older, with a writer',
     );
     // Format 1 recorded no writer.
@@ -60,7 +66,7 @@ test('artifact format: the range this cosmo reads', async (t) => {
     const newer = ARTIFACT_FORMAT + 1;
     assertThrowsMessage(
       () => buildSchema(at(newer, '9.0.0'), {}),
-      `unsupported metadata version ${newer}: the artifact was written by cosmo 9.0.0, newer than this one (cosmo ${VERSION} reads format ${ARTIFACT_FORMAT}) — run the cosmo version that generated it`,
+      `unsupported metadata version ${newer}: the artifact was written by cosmo 9.0.0, newer than this one (cosmo ${VERSION} reads ${READS}) — run the cosmo version that generated it`,
       'newer',
     );
     assertThrowsMessage(

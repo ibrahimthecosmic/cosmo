@@ -9,7 +9,70 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
-## Filed while building the thirteenth round (2026-10-02; B261 landed 2026-10-05)
+## Filed while building the thirteenth round (2026-10-02; landed 2026-10-05)
+
+### B260 — tenant scopes: a default `where` per model, stamped on create (landed 2026-10-05)
+
+- **Where from:** B258's decision (2026-10-02): tenancy stays by hand for now,
+  and the "scopes" alternative the RLS brainstorm (2026-09-27, kept closed)
+  floated gets a spec of its own.
+- **What a user hits:** a multi-tenant app writes the tenant `where` at every
+  call site; `examples/tasks/src/tenancy.ts` concentrates it in bound helpers,
+  and one forgotten call site reads another tenant's rows.
+- **Candidate:** a client-side scope per model — a `where` ANDed into every read
+  and write, a column stamped on every create (like soft delete's visibility and
+  `UpdatedAt`'s stamp) — with exact live matching and no transaction per read,
+  but not enforced by the database. Open questions for the spec: how a scope is
+  bound (a scoped client, `db.$scope({ workspaceId })`), its interaction with
+  relations into unscoped models, `$raw`, the read cache key, and the self-write
+  images.
+- **Specified (2026-10-03):** `specs/tenant-scopes.md`, with the user's four
+  decisions: a `Tenant<…>` tag `pull` writes from `cosmo.json#tenantKey`; the
+  root client refuses tagged models (`$unscoped` is the escape); direct column
+  only (`generate` warns about a child without it); one value per scope. Next:
+  the four-stage build in the spec's "Build plan", in a fresh session.
+- **Landed (2026-10-05):** built on one branch (`b260-tenant-scopes`) rather
+  than the four stages the spec planned, merged into `main` toward v0.16.0 (not
+  cut). Everything in the spec's "Goals", "Writes" and "Edge cases" is built.
+  The changes the build made to the spec are corrected in it:
+  - **Live share groups:** tenants share the statement-cache entry and the
+    prepared statement, but not a share group. A share key includes the query's
+    values, so each tenant's group refreshes on its own tenant's writes only.
+  - **A nested create under a parent created in the same statement:** it meets
+    the in-statement guard (the `22P02` marker of B121's checks, mapped to "…is
+    not the scope's tenant — …nothing was written"), so it is not refused before
+    SQL.
+  - **Number markers:** the cache keeps 0, 1 and negative numbers apart, so
+    tenant ids 0 and 1 each hold an entry of their own (`docs/tenancy.md` says
+    so).
+
+  Two things the bench found, beyond the spec:
+  - **Model clients are now built on first read**, through one prototype per
+    schema (`model-client.ts#modelsOf`), for every client. `$scope` went from 23
+    µs to 1.3 µs on the eight-model fixture, and every `$transaction` client's
+    build drops the same way: it used to build all of a schema's model clients
+    each time.
+  - **The client-shaping tags share one `Extract`** over each model's value
+    union (`ClientTagged`: Custom, CustomSql and Tenant). A `TenantKey` per
+    model cost `createClient` 110.8K instantiations at 200 tables; a second
+    `Extract` cost 100.4K; the shared one costs 96.9K, against 93.3K before.
+
+  The `examples/tasks` migration is deferred to B280, by the user's decision
+  (2026-10-05), as B261 was.
+
+  Pins:
+  - `tests/unit/tenant_test.ts`: the SQL of every read surface, the writes, the
+    refusals and the root's getter;
+  - `tests/integration/tenant_test.ts`: the leak matrix, with two workspaces and
+    every read surface and write verb called from scope A against B's rows. It
+    also covers the transactions, `$primary`, the shared compile, the live
+    two-tenant test, and `subscription-setup` from `tenantKey`;
+  - `tests/integration/config_test.ts`: `tenantKey` and its conflict with
+    `subscription.tenantKey`;
+  - `tests/type-tests.ts` "Tenant scopes": both directions of every selector,
+    payload and client-surface bullet;
+  - `bench/tenant_bench.ts`;
+  - `docs/tenancy.md`, type-checked by `check:docs`.
 
 ### B261 — `examples/blog`'s slug index goes partial at the v0.15.0 re-pin (landed 2026-10-05)
 

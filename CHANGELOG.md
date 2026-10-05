@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+Tenant scopes (B260), the multi-tenant filter moved from every call site into
+the client.
+
+**Upgrading:** re-run `cosmo generate`. The artifact is format 3, which this
+cosmo writes and a format-2 artifact still reads; a cosmo before this release
+refuses a format-3 artifact by name, so deploy the runtime with the artifact.
+Nothing else changes unless you set `cosmo.json#tenantKey`.
+
+### Added
+
+- **Tenant scopes** (B260, [docs/tenancy.md](docs/tenancy.md)).
+  `cosmo.json#tenantKey` names the tenant column, and `cosmo pull` tags it
+  `Tenant<…>` on every table where it is NOT NULL. The tagged models leave the
+  root client, in its type and at runtime. `db.$scope({ workspaceId })` returns
+  a client that ANDs the tenant equality into every read and write at every
+  level a statement reaches a tagged model, stamps the column on every create,
+  and refuses a different tenant value inside the statement. `db.$unscoped`
+  reaches every tenant's rows. Inside a scope a unique selector may leave the
+  tenant column out (`{ number }` through a `(workspace_id, number)` unique),
+  and an update cannot move a row between tenants. Tenants share one compiled
+  statement per shape, and live queries stay exact: a write in one tenant never
+  refreshes another's. `cosmo generate` warns about a table that belongs to a
+  tenant-scoped one without the column. The types `Tenant`, `TenantKey`,
+  `ScopedClient`, `ScopeValue`, `Tenancy` and `TenancyClient`; `Client` takes
+  the tenancy as an optional third parameter.
+
 ## v0.15.0 — 2026-10-05
 
 The tenth to fourteenth assessments, B206–B278 (with B243 and B262). These need

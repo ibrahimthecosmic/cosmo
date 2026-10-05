@@ -21,6 +21,9 @@ export interface CacheColumn {
   dims?: number;
   /** Under a nondeterministic collation (backlog B106). */
   nondeterministic?: boolean;
+  /** `pull` tagged it `Tenant<…>` (specs/tenant-scopes.md): `generate`
+   * refuses an entry that re-declares it without the tag. */
+  tenant?: boolean;
   /** The type spelled schema-qualified, and its `=` operator's schema
    * (backlog B142; `introspect.ts#introspectCasts`). */
   cast?: string;

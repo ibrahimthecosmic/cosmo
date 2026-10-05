@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, relative, resolve } from 'node:path';
-import type { CosmoMetadata } from '../types/metadata.ts';
+import type { CosmoMetadata, ModelMeta } from '../types/metadata.ts';
 import { parseCache, type PullCache } from './cache.ts';
 import { CliError, UsageError } from './config.ts';
 import { extractModels } from './extract.ts';
@@ -33,10 +33,73 @@ export interface GenerateOptions {
    * to configure it (backlog B48). Undefined = unconfigured; the client's
    * own default stands. */
   publication?: string;
+  /** `cosmo.json#tenantKey` (specs/tenant-scopes.md): the one column a
+   * `Tenant` tag may sit on. */
+  tenantKey?: string;
   log: (line: string) => void;
   /** Advisories (B162) — stderr, so ad-hoc mode's JSON on stdout stays
    * clean. */
   warn: (line: string) => void;
+}
+
+/** The artifact's `tenantKey` (specs/tenant-scopes.md), after the checks
+ * that keep it one column: every `Tenant` tag on the column
+ * `cosmo.json#tenantKey` names, under one property name. */
+function tenantColumn(
+  models: Record<string, ModelMeta>,
+  configured: string | undefined,
+): { column: string; prop: string } | undefined {
+  let found: { column: string; prop: string; model: string } | undefined;
+  for (const [key, model] of Object.entries(models)) {
+    if (model.tenant === undefined) continue;
+    const column = model.columns[model.tenant].column;
+    if (column !== configured) {
+      throw new CliError(
+        `cosmo: ${key}.${model.tenant}: Tenant on column ${column}, but ${
+          configured === undefined
+            ? 'cosmo.json sets no tenantKey'
+            : `cosmo.json tenantKey is ${configured}`
+        } — one column scopes every model (specs/tenant-scopes.md)`,
+      );
+    }
+    if (found !== undefined && found.prop !== model.tenant) {
+      throw new CliError(
+        `cosmo: ${key}.${model.tenant} and ${found.model}.${found.prop} name the tenant column ${column} differently — \`$scope\` takes one property; rename one in the entry file`,
+      );
+    }
+    found ??= { column, prop: model.tenant, model: key };
+  }
+  return found === undefined
+    ? undefined
+    : { column: found.column, prop: found.prop };
+}
+
+/** An untagged model that belongs to a tagged one reads every tenant's rows
+ * by its own key from a scoped client (specs/tenant-scopes.md "Non-goals":
+ * no scope through a parent) — said, not refused. */
+function unscopedChildren(models: Record<string, ModelMeta>): string[] {
+  const lines: string[] = [];
+  for (const [key, model] of Object.entries(models)) {
+    if (model.tenant !== undefined) continue;
+    for (const relation of Object.values(model.relations)) {
+      if (relation.kind !== 'belongsTo') continue;
+      const target = models[relation.target];
+      if (target?.tenant === undefined) continue;
+      const column = target.columns[target.tenant].column;
+      const has = Object.values(model.columns).some((meta) =>
+        meta.column === column
+      );
+      lines.push(
+        `cosmo generate: ${key}: belongs to ${relation.target} (tenant-scoped by ${column}) but ${
+          has ? `its ${column} is not tagged Tenant` : `has no ${column}`
+        } — it is not scoped, and a scoped client reads every tenant's ${key} rows by their own key; ${
+          has ? 'make the column NOT NULL and re-pull' : 'add the column'
+        } (docs/tenancy.md)`,
+      );
+      break;
+    }
+  }
+  return lines;
 }
 
 export function generate(options: GenerateOptions): number {
@@ -61,6 +124,8 @@ export function generate(options: GenerateOptions): number {
   );
   reportUnregistered(unregistered, cache, options.warn);
   for (const line of warnings) options.warn(line);
+  const tenantKey = tenantColumn(models, options.tenantKey);
+  for (const line of unscopedChildren(models)) options.warn(line);
   const sourceHash = hashMetadata(models, enums);
   const metadata: CosmoMetadata = {
     version: ARTIFACT_FORMAT as CosmoMetadata['version'],
@@ -72,6 +137,7 @@ export function generate(options: GenerateOptions): number {
     ...(options.publication !== undefined
       ? { publication: options.publication }
       : {}),
+    ...(tenantKey !== undefined ? { tenantKey } : {}),
     models,
     enums,
     ...(cache.extensions !== undefined ? { extensions: cache.extensions } : {}),

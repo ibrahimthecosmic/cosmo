@@ -27,8 +27,9 @@ contract, extension workloads, the 3am incident; B233–B242), the thirteenth (a
 patterns under races, porting from Drizzle, bulk data, Postgres beyond plain
 tables; B244–B259) and the fourteenth (randomized differential, porting from
 Kysely, many databases in one process, the docs executed; B263–B278) are built
-and released in v0.15.0. `docs/compatibility.md` is the draft of what 1.0
-promises, held by `tests/unit/surface_test.ts`.
+and released in v0.15.0. Tenant scopes (B260) are built since, on `main`.
+`docs/compatibility.md` is the draft of what 1.0 promises, held by
+`tests/unit/surface_test.ts`.
 
 - **Latest release:** v0.15.0 (2026-10-05; B206–B278, rounds ten to fourteen,
   with B243 and B262). `CHANGELOG.md` is the record; it needs driver fork
@@ -40,12 +41,17 @@ promises, held by `tests/unit/surface_test.ts`.
 
 ## In flight
 
-v0.15.0 is tagged and pushed (2026-10-05). In this pass: B261 (the blog's
-partial slug index, the re-pin commit after the tag), B279 (the durable-slot
-step that timed out once under load) and B260 (tenant scopes,
-`specs/tenant-scopes.md`, four stages) toward v0.16.0 — it bumps the artifact to
-format 3. Before 1.0, confirm the policy lines `docs/compatibility.md` states on
-the user's behalf (a support window narrows only in a major).
+Nothing in flight. Unreleased on `main`, toward v0.16.0 (not cut): B260, tenant
+scopes (`specs/tenant-scopes.md`, `docs/tenancy.md`), which bumps the artifact
+to format 3. Open items:
+
+- B280, `examples/tasks` on `$scope`, due in the re-pin commit after the tag
+  that carries B260;
+- B281, a replica test that failed once on Node in CI; its next failure will say
+  why.
+
+Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
+user's behalf (a support window narrows only in a major).
 
 ## Cutting a release
 

@@ -8,7 +8,7 @@ import type { Warn } from './warnings.ts';
 import type { Fragment, Sql } from 'postgres';
 import { refuseOuterScope } from './callback-scope.ts';
 import type { QueryEvent } from '../types/client.ts';
-import type { Ctx } from './context.ts';
+import type { Ctx, TenantScope } from './context.ts';
 import {
   ConcurrencyError,
   CosmoError,
@@ -95,6 +95,9 @@ export interface ClientCore {
   settings?: () => void;
   /** `createClient({ name })` (B269): carried on every `QueryEvent`. */
   name?: string;
+  /** The client's tenancy (specs/tenant-scopes.md): a `$scope` client's
+   * tenant, or `'unscoped'`. Unset on the root client. */
+  tenant?: TenantScope | 'unscoped';
   /** The client's warnings (warnings.ts), prefixed with its name and routed
    * to `onWarning`. */
   warn: Warn;
@@ -520,6 +523,16 @@ export function ctxFor(
     langFromQuery: lang !== undefined,
     aliases: { count: 0 },
   };
+  // The client's tenancy rides the query (model-client.ts#scoped), so the
+  // statement cache keys it: `{ <prop>: value }` for a `$scope` client,
+  // `'unscoped'` for `$unscoped`, absent for the root client
+  // (specs/tenant-scopes.md).
+  const scope = query.$scope;
+  if (scope === 'unscoped') ctx.tenant = 'unscoped';
+  else if (scope !== undefined) {
+    const [prop, value] = Object.entries(scope as Rec)[0];
+    ctx.tenant = { prop, value };
+  }
   if (selfWrite !== undefined) {
     ctx.selfWrite = { watched: selfWrite.watched, cap: selfWrite.cap };
   }
@@ -633,19 +646,34 @@ function notFoundReason(
  * for the singular verbs' not-found. */
 const MARKER = /invalid input syntax for type integer: "cosmo:check:([^"]*)"/;
 
+/** A tenant guard's marker: `cosmo:tenant:<model>.<prop>`. */
+const TENANT_MARKER =
+  /invalid input syntax for type integer: "cosmo:tenant:([^"]*)"/;
+
 /** Map a raised check marker back to its error; undefined for anything
  * else, which takes the ordinary mapping. */
 function markerError(
   compiled: CompiledMutation,
   op: Op,
   ifVersion: number | undefined,
+  scoped = false,
 ): (raised: unknown) => Error | undefined {
   return (raised) => {
-    if (compiled.raising !== true) return undefined;
     const wire = raised as { code?: unknown; message?: unknown };
     if (wire?.code !== '22P02' || typeof wire.message !== 'string') {
       return undefined;
     }
+    // A tenant guard (mutate.ts#tenantGuard) raises from any chain.
+    const tenant = TENANT_MARKER.exec(wire.message);
+    if (tenant !== null) {
+      return new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${op.model}.${op.verb}: ${
+          tenant[1]
+        } is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written (specs/tenant-scopes.md)`,
+      });
+    }
+    if (compiled.raising !== true) return undefined;
     const match = MARKER.exec(wire.message);
     if (match === null) return undefined;
     const [head, ...rest] = match[1].split(':');
@@ -659,8 +687,9 @@ function markerError(
       );
       if (reason !== null) return reason;
       return new NotFoundError({
-        message:
-          `cosmo: ${op.model}.${op.verb} matched no row (missing, or hidden by soft-delete visibility)`,
+        message: `cosmo: ${op.model}.${op.verb} matched no row (${
+          missReason(scoped)
+        })`,
         model: op.model,
         verb: op.verb,
       });
@@ -688,7 +717,13 @@ export async function executeSingular(
     { ...op, write: true },
     compiled.statement,
     signal,
-    markerError(compiled, op, ifVersion),
+    markerError(
+      compiled,
+      op,
+      ifVersion,
+      typeof core.tenant === 'object' &&
+        core.schema.models[op.model].meta.tenant !== undefined,
+    ),
   );
   const row = rows[0];
   validateChecks(compiled, row);
@@ -800,11 +835,25 @@ export function raceError(op: Op, error: Error): Error {
  * back whole, and a fresh READ COMMITTED statement sees the winner's row. */
 export const RACE_ATTEMPTS = 3;
 
-export function notFound(model: RuntimeModel, verb: string): never {
+export function notFound(
+  model: RuntimeModel,
+  verb: string,
+  scoped: boolean,
+): never {
   throw new NotFoundError({
-    message:
-      `cosmo: ${model.key}.${verb} matched no row (missing, or hidden by soft-delete visibility)`,
+    message: `cosmo: ${model.key}.${verb} matched no row (${
+      missReason(scoped && model.meta.tenant !== undefined)
+    })`,
     model: model.key,
     verb,
   });
+}
+
+/** Why a singular verb's row may be missing: under a tenant scope, another
+ * tenant's row is invisible as a soft-deleted one is
+ * (specs/tenant-scopes.md). */
+function missReason(scoped: boolean): string {
+  return scoped
+    ? "missing, hidden by soft-delete visibility, or another tenant's"
+    : 'missing, or hidden by soft-delete visibility';
 }

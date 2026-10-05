@@ -158,7 +158,7 @@ test('M1 acceptance: fixture round-trip', async (t) => {
         `generate failed: ${result.err}\n${result.out}`,
       );
       metadata = (await import(`file://${metadataPath}`)).metadata;
-      assert(metadata.version === 2, 'artifact version');
+      assert(metadata.version === 3, 'artifact version');
       assert(metadata.sourceHash.length === 64, 'sourceHash is a sha256');
     });
 

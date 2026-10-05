@@ -127,7 +127,7 @@ const NO_PROPS: ReadonlySet<string> = new Set();
  * version", B226). Every change to what the artifact records bumps it, an
  * additive member included: a runtime refuses a format newer than its own
  * rather than dropping members it does not know. */
-export const ARTIFACT_FORMAT = 2;
+export const ARTIFACT_FORMAT = 3;
 
 /** The oldest format this cosmo reads. A release whose fix needs a
  * regenerate — a member whose absence means the old, wrong behaviour —
@@ -173,6 +173,7 @@ const ENVELOPE_MEMBERS: Members = [
   ['models', 'record'],
   ['enums', 'record'],
   ['extensions', 'record', true],
+  ['tenantKey', 'record', true],
 ];
 
 /** `columns` is checked on its own first: every `prop`-shaped member of the
@@ -189,6 +190,7 @@ const MODEL_MEMBERS: Members = [
   ['replicaIdentity', 'identity'],
   ['partitionKey', 'props', true],
   ['deletedAt', 'prop', true],
+  ['tenant', 'prop', true],
   ['updatedAt', 'prop', true],
   ['version', 'prop', true],
   ['i18n', 'record', true],

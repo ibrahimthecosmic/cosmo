@@ -1053,7 +1053,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const merged: Rec = { ...partial };
     // The projection and the subscribe knob are un-patchable by contract —
     // whatever a collapsed Omit let through, the originals win.
-    for (const key of ['select', 'include', 'omit', 'subscribe']) {
+    // The client's tenancy too (specs/tenant-scopes.md): a patch cannot
+    // re-scope a live query, nor lift its scope.
+    for (const key of ['select', 'include', 'omit', 'subscribe', '$scope']) {
       if (this.query[key] !== undefined) merged[key] = this.query[key];
       else delete merged[key];
     }

@@ -67,7 +67,7 @@ These were ported (compacted) from the original design repo. Two reading rules:
 | [`read-cache.md`](read-cache.md)                           | `cache: { reads: { ttl, models } }`: non-live read results held per client and evicted by the same marks the live trie produces — opt-in per model, doubt clears the store, TTL only a ceiling.                       |
 | [`column-refs.md`](column-refs.md)                         | `{ $ref: 'path' }` / `$outer` / `$root` column references as operands: typed paths through to-one hops, correlated filters, update data, `having`, order operands.                                                    |
 | [`relation-aggregates.md`](relation-aggregates.md)         | `_avg` / `_sum` / `_min` / `_max` of a list relation's column as a `where` filter beside `_count` (operator object + rows clause, owner-row references) and as an `orderBy` key, and projected in `select`/`include`. |
-| [`tenant-scopes.md`](tenant-scopes.md)                     | **specified, not built (B260)**: `cosmo.json#tenantKey` → a pulled `Tenant<T>` tag; `db.$scope({ … })` filters and stamps every tagged model; the root client refuses them, `$unscoped` is the escape.                |
+| [`tenant-scopes.md`](tenant-scopes.md)                     | `cosmo.json#tenantKey` → a pulled `Tenant<T>` tag; `db.$scope({ … })` filters and stamps every tagged model; the root client refuses them, `$unscoped` is the escape (B260).                                          |
 
 Cut by decision (not omission): first-class **revisions** ("Revision is just a
 table" is the supported modeling — see `tests/models.ts`) and **RLS/session

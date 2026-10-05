@@ -48,6 +48,12 @@ export type UniqueTag<Group extends string = string> = {
 // opt-in — reads auto-exclude deleted rows, delete turns soft, restore appears.
 /** @internal */
 export type DeletedAtTag = { __deletedAt: true };
+// Tenant scopes (specs/tenant-scopes.md): the column `cosmo.json#tenantKey`
+// names, which `pull` tags on every table carrying it NOT NULL. A tagged
+// model is missing from the root client; `db.$scope({ … })` filters it by
+// the column and stamps the column on create.
+/** @internal */
+export type TenantTag = { __tenant: true };
 // cosmo-maintained columns (specs/timestamps-versions.md): an `updated_at`
 // stamp and an optimistic-lock counter cosmo writes on every create and
 // update it compiles. The taggers below build Auto in — the caller never
@@ -290,6 +296,7 @@ export type Tag =
   | PartitionKeyTag
   | UniqueTag
   | DeletedAtTag
+  | TenantTag
   | UpdatedAtTag
   | VersionTag
   | GeneratedTag
@@ -474,6 +481,10 @@ export type Version<Type extends number = number> =
 // reachable by naming it in `select`. Null-preserving like every other tagger,
 // so `Hidden<Nullable<T>>` and `Nullable<Hidden<T>>` are the same column.
 export type Hidden<Type> = Tagged<Type, HiddenTag>;
+// The tenant column (specs/tenant-scopes.md): `pull` writes it outermost,
+// `Tenant<PKey<Numeric<number>>>`; null-preserving like every tagger (a
+// view's column reads nullable).
+export type Tenant<Type> = Tagged<Type, TenantTag>;
 
 // Full-text search (specs/full-text-search.md). A TsVector column is declared
 // over the model itself (self-reference is house style — relations do it), so
@@ -691,6 +702,13 @@ export type DeletedAtKey<Model> = {
     : never;
 }[keyof Model];
 
+// The tenant column's key (specs/tenant-scopes.md) — `never` on a model the
+// scope does not reach. `NonNullable` rescue: a view's column is nullable.
+export type TenantKey<Model> = {
+  [Key in keyof Model]: NonNullable<Model[Key]> extends TenantTag ? Key
+    : never;
+}[keyof Model];
+
 // cosmo-owned columns (specs/timestamps-versions.md): excluded from payloads
 // like DeletedAt; `[VersionKey<M>] extends [never]` gates `ifVersion`.
 /** @internal */
@@ -771,6 +789,7 @@ type UntranslatableTag =
   | CustomSqlTag
   | TsVectorTag
   | DeletedAtTag
+  | TenantTag
   | UpdatedAtTag
   | VersionTag
   | GeneratedTag;

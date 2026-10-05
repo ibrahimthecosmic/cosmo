@@ -159,6 +159,11 @@ interface ModelHandle {
   i18nType?: ts.Type;
 }
 
+/** The decode families a `Tenant` column can have — the same rule `pull`
+ * tags by (emit.ts#tenantFamily). */
+const TENANT_FAMILY =
+  /^(number|bigint|string|uuid|decimal|boolean|date|interval|time|bytes|enum:.+)$/;
+
 class Extractor {
   readonly warnings: string[] = [];
   private readonly modelBySymbol = new Map<ts.Symbol, string>();
@@ -304,6 +309,7 @@ class Extractor {
     const uniqueGroups = new Map<string, string[]>();
     const partitionKey: string[] = [];
     let deletedAt: string | undefined;
+    let tenant: string | undefined;
     let updatedAt: string | undefined;
     let version: string | undefined;
 
@@ -370,6 +376,33 @@ class Extractor {
           );
         }
         deletedAt = name;
+      }
+      // The tenant column (specs/tenant-scopes.md): one per model, an
+      // equality the scope binds, and a row that is in some scope.
+      if (hasProp(nonNull, '__tenant')) {
+        if (tenant !== undefined) {
+          throw new CliError(
+            `cosmo: ${handle.key}: two Tenant columns (${tenant}, ${name}) — a model has one scope column`,
+          );
+        }
+        if (!TENANT_FAMILY.test(column.meta.decode)) {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: Tenant needs a column with an equality key (int, bigint, uuid, text, an enum), got '${column.meta.pgType}'`,
+          );
+        }
+        if (
+          column.meta.nullable && cacheModel.kind !== 'view' &&
+          cacheModel.kind !== 'materializedView'
+        ) {
+          throw new CliError(
+            `cosmo: ${handle.key}.${name}: Tenant needs a NOT NULL column — a NULL row is in no scope, and the root client cannot reach the model`,
+          );
+        }
+        tenant = name;
+      } else if (cacheModel.columns[name]?.tenant === true) {
+        throw new CliError(
+          `cosmo: ${handle.key}.${name}: pull tagged this column Tenant (cosmo.json tenantKey) and the entry re-declares it without the tag — keep \`Tenant<…>\` on it, or remove tenantKey from cosmo.json`,
+        );
       }
       if (hasProp(nonNull, '__updatedAt')) {
         if (column.meta.decode !== 'date') {
@@ -452,6 +485,7 @@ class Extractor {
       ...(liveUniques.length > 0 ? { liveUniques: liveUniques.sort() } : {}),
       ...(partitionKey.length > 0 ? { partitionKey } : {}),
       ...(deletedAt !== undefined ? { deletedAt } : {}),
+      ...(tenant !== undefined ? { tenant } : {}),
       ...(updatedAt !== undefined ? { updatedAt } : {}),
       ...(version !== undefined ? { version } : {}),
       relations,

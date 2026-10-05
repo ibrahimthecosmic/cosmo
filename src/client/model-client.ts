@@ -70,6 +70,7 @@ import {
   NotFoundError,
   rawSourceError,
 } from './errors.ts';
+import { refuseOnRoot } from './tenancy.ts';
 import {
   createSubscription,
   isSubscribeQuery,
@@ -609,6 +610,16 @@ export function buildModelClient(
   live: LiveContext,
 ): Rec {
   const op = (verb: string): Op => ({ model: model.key, verb });
+  /** The client's tenancy as the query's reserved `$scope` member
+   * (specs/tenant-scopes.md), stamped after intake — which refuses the key
+   * from a caller — so the compile and the statement cache both see it. */
+  const tenancy = core.tenant === undefined
+    ? undefined
+    : core.tenant === 'unscoped'
+    ? 'unscoped'
+    : { [core.tenant.prop]: core.tenant.value };
+  const scoped = (query: Rec): Rec =>
+    tenancy === undefined ? query : { ...query, $scope: tenancy };
   /** The effective signal of one call (specs/cancellation.md): the query's
    * own `signal` beside the connection scope's — a $transaction's `signal`
    * option, when this client is a transaction's. A batch adoption ands in
@@ -778,7 +789,9 @@ export function buildModelClient(
               query.ifVersion as number | undefined,
               signal,
             );
-            if (result.row === null) notFound(model, verb);
+            if (result.row === null) {
+              notFound(model, verb, typeof core.tenant === 'object');
+            }
           } catch (error) {
             const race = lostRace(compiled, error);
             if (race === false) throw error;
@@ -1005,7 +1018,7 @@ export function buildModelClient(
 
   const client: Rec = {
     findOne: (raw: Rec = {}) => {
-      const query = intake(model, 'findOne', raw);
+      const query = scoped(intake(model, 'findOne', raw));
       lockGuard('findOne', query);
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'findOne');
@@ -1045,7 +1058,7 @@ export function buildModelClient(
     },
 
     findMany: (raw: Rec = {}) => {
-      const query = intake(model, 'findMany', raw);
+      const query = scoped(intake(model, 'findMany', raw));
       lockGuard('findMany', query);
       // `stream` owns the pagination keys before the mode rule does: a
       // streamed read paginates with none of them, so "`take` needs a
@@ -1118,7 +1131,7 @@ export function buildModelClient(
     // A raw row source (specs/raw-sql.md). Not routed through the statement
     // cache: the source is not part of the query object the shape key sees.
     $raw: (source: (sql: Sql) => Fragment, raw: Rec = {}) => {
-      const query = intake(model, '$raw', raw);
+      const query = scoped(intake(model, '$raw', raw));
       if (typeof source !== 'function') {
         throw new CosmoError({
           reason: 'invalid-query',
@@ -1168,7 +1181,7 @@ export function buildModelClient(
     },
 
     count: (raw: Rec = {}) => {
-      const query = intake(model, 'count', raw);
+      const query = scoped(intake(model, 'count', raw));
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'count');
       }
@@ -1204,7 +1217,7 @@ export function buildModelClient(
     },
 
     aggregate: (raw: Rec = {}) => {
-      const query = intake(model, 'aggregate', raw);
+      const query = scoped(intake(model, 'aggregate', raw));
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'aggregate');
       }
@@ -1241,7 +1254,7 @@ export function buildModelClient(
     },
 
     groupBy: (raw: Rec) => {
-      const query = intake(model, 'groupBy', raw);
+      const query = scoped(intake(model, 'groupBy', raw));
       if (isSubscribeQuery(query)) {
         return createSubscription(live, model, query, 'groupBy');
       }
@@ -1278,7 +1291,7 @@ export function buildModelClient(
     },
 
     create: (raw: Rec) => {
-      const query = intake(model, 'create', raw);
+      const query = scoped(intake(model, 'create', raw));
       return singular(
         'create',
         (ctx) => compileCreate(ctx, model, query),
@@ -1286,7 +1299,7 @@ export function buildModelClient(
       );
     },
     update: (raw: Rec) => {
-      const query = intake(model, 'update', raw);
+      const query = scoped(intake(model, 'update', raw));
       return singular(
         'update',
         (ctx) => compileUpdate(ctx, model, query),
@@ -1294,7 +1307,7 @@ export function buildModelClient(
       );
     },
     upsert: (raw: Rec) => {
-      const query = intake(model, 'upsert', raw);
+      const query = scoped(intake(model, 'upsert', raw));
       return singular(
         'upsert',
         (ctx) => compileUpsert(ctx, model, query),
@@ -1302,7 +1315,7 @@ export function buildModelClient(
       );
     },
     delete: (raw: Rec) => {
-      const query = intake(model, 'delete', raw);
+      const query = scoped(intake(model, 'delete', raw));
       return singular(
         'delete',
         (ctx) => compileDelete(ctx, model, query),
@@ -1311,7 +1324,7 @@ export function buildModelClient(
     },
 
     createMany: (raw: Rec) => {
-      const query = bulkIntake(model, 'createMany', raw);
+      const query = scoped(bulkIntake(model, 'createMany', raw));
       if (query.onConflict !== undefined) {
         // An upsert is one batch statement (B255): a stream writes row by
         // row, and a skipped duplicate is the other answer to a conflict.
@@ -1336,7 +1349,7 @@ export function buildModelClient(
       );
     },
     updateMany: (raw: Rec) => {
-      const query = bulkIntake(model, 'updateMany', raw);
+      const query = scoped(bulkIntake(model, 'updateMany', raw));
       return bulk(
         'update',
         (ctx) => compileUpdateMany(ctx, model, query),
@@ -1344,7 +1357,7 @@ export function buildModelClient(
       );
     },
     deleteMany: (raw: Rec) => {
-      const query = bulkIntake(model, 'deleteMany', raw);
+      const query = scoped(bulkIntake(model, 'deleteMany', raw));
       return bulk(
         'delete',
         (ctx) => compileDeleteMany(ctx, model, query),
@@ -1355,7 +1368,7 @@ export function buildModelClient(
 
   if (model.meta.deletedAt !== undefined) {
     client.restore = (raw: Rec) => {
-      const query = intake(model, 'restore', raw);
+      const query = scoped(intake(model, 'restore', raw));
       return singular(
         'restore',
         (ctx) => compileRestore(ctx, model, query),
@@ -1363,7 +1376,7 @@ export function buildModelClient(
       );
     };
     client.restoreMany = (raw: Rec) => {
-      const query = bulkIntake(model, 'restoreMany', raw);
+      const query = scoped(bulkIntake(model, 'restoreMany', raw));
       return bulk(
         'restore',
         (ctx) => compileRestoreMany(ctx, model, query),
@@ -1373,7 +1386,7 @@ export function buildModelClient(
   }
   if (model.meta.i18n !== undefined) {
     client.$translations = (raw: Rec) => {
-      const query = intake(model, '$translations', raw);
+      const query = scoped(intake(model, '$translations', raw));
       const compile = (sql?: Sql) =>
         compiled(
           '$translations',
@@ -1402,7 +1415,7 @@ export function buildModelClient(
       );
     };
     client.$deleteTranslation = (raw: Rec) => {
-      const query = intake(model, '$deleteTranslation', raw);
+      const query = scoped(intake(model, '$deleteTranslation', raw));
       const compile = (sql?: Sql) =>
         compiled(
           '$deleteTranslation',
@@ -1490,19 +1503,72 @@ export function buildModelClient(
   return client;
 }
 
+/** The client's own core and live context, read by the model getters. */
+const CORE = Symbol('cosmo.core');
+const LIVE = Symbol('cosmo.live');
+
+interface Held {
+  [CORE]: ClientCore;
+  [LIVE]: LiveContext;
+}
+
 /** Assemble the model clients + $execute over one connection — the shape
  * shared by the top-level client and both transaction clients
- * (specs/transactions.md: `$execute` lives on BaseClient itself). */
+ * (specs/transactions.md: `$execute` lives on BaseClient itself). Each model
+ * client is built on first read (`modelsOf`). */
 export function buildBaseClient(core: ClientCore, live: LiveContext): Rec {
-  const client: Rec = {
-    $execute: core.ended === undefined
-      ? outerExecute(core)
-      : scopedExecute(core.sql, core.ended),
-  };
-  for (const model of Object.values(core.schema.models)) {
-    client[model.key] = buildModelClient(core, model, live);
-  }
+  const client: Rec & Held = Object.create(modelsOf(core));
+  client[CORE] = core;
+  client[LIVE] = live;
+  client.$execute = core.ended === undefined
+    ? outerExecute(core)
+    : scopedExecute(core.sql, core.ended);
   return new Proxy(client, { get: missingModel });
+}
+
+/** Per schema, the prototype of every client over it: one getter per model
+ * that builds the model client on first read and keeps it on the client.
+ * A transaction client and a `$scope` client are built per transaction and
+ * per request, and a request reaches a few of the schema's models; built
+ * eagerly, every model client was paid each time (B260's bench,
+ * bench/tenant_bench.ts). The root prototype of a schema with tenant-scoped
+ * models refuses them instead (specs/tenant-scopes.md). */
+const prototypes = new WeakMap<
+  ClientCore['schema'],
+  { root: object; every: object }
+>();
+
+function modelsOf(core: ClientCore): object {
+  let found = prototypes.get(core.schema);
+  if (found === undefined) {
+    const root: Rec = {};
+    const every: Rec = {};
+    for (const model of Object.values(core.schema.models)) {
+      define(every, model);
+      if (model.meta.tenant !== undefined) refuseOnRoot(root, model);
+      else define(root, model);
+    }
+    found = { root, every };
+    prototypes.set(core.schema, found);
+  }
+  return core.tenant === undefined ? found.root : found.every;
+}
+
+function define(prototype: Rec, model: RuntimeModel): void {
+  Object.defineProperty(prototype, model.key, {
+    configurable: true,
+    enumerable: true,
+    get(this: Held) {
+      const value = buildModelClient(this[CORE], model, this[LIVE]);
+      Object.defineProperty(this, model.key, {
+        value,
+        configurable: true,
+        enumerable: true,
+        writable: true,
+      });
+      return value;
+    },
+  });
 }
 
 /** A transaction client's `$execute` (B186): the driver's tagged template
