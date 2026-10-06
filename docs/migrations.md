@@ -52,10 +52,11 @@ prints the `generate --check` verdict. The verdict is information, not an exit
 code: the migration succeeded, and regenerating the artifact is your next step.
 `--no-pull` skips the pull and the check; the publication reconcile still runs.
 
-With `subscription.tenantKey` set, the identity indexes `subscription-setup`
-creates are not in your migrations, so the first `migrate` of a tenant-scoped
-table pulls before they exist. It then names those tables and skips the check;
-run `cosmo subscription-setup`, then `cosmo pull` and `cosmo generate`.
+With `tenantKey` (or `subscription.tenantKey`) set, the replica identities
+`subscription-setup` provisions are not in your migrations, so the first
+`migrate` of a tenant-scoped table pulls before they exist. It then names those
+tables and the key you set, and skips the check; run `cosmo subscription-setup`,
+then `cosmo pull` and `cosmo generate`.
 
 ## Files
 

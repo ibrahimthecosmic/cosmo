@@ -575,11 +575,17 @@ a primary key, create a unique index over `(pk…, <column>)` named
 `<table>_cosmo_ri` — kept within 63 bytes: a longer name keeps a prefix and
 gains an 8-character hash of the table name (B168; a 63-byte table name
 truncated back to the table's own name) — if absent and set
-`REPLICA IDENTITY USING INDEX` on it — idempotent. The index is built
-`CONCURRENTLY`, outside any transaction, so the table's writes go on during the
-build (B184; a plain build held a SHARE lock — every write waited for it). A
-build that fails (a cancel, a deadlock, a timeout; a duplicate `(pk…, key)`
-cannot happen) leaves an INVALID index, which is dropped
+`REPLICA IDENTITY USING INDEX` on it — idempotent. A unique the schema already
+has on exactly those columns, in any order (valid, not partial, not deferrable,
+no expression; INCLUDE columns aside), is used instead of creating ours — a
+second index on the same columns only costs writes (B316); the first by name
+wins, and a `<table>_cosmo_ri` that already exists is still preferred. A table
+whose identity is already ours beside such a unique is reported provisioned,
+with the two statements that move the identity and drop ours — never done for
+you. The index is built `CONCURRENTLY`, outside any transaction, so the table's
+writes go on during the build (B184; a plain build held a SHARE lock — every
+write waited for it). A build that fails (a cancel, a deadlock, a timeout; a
+duplicate `(pk…, key)` cannot happen) leaves an INVALID index, which is dropped
 (`DROP INDEX CONCURRENTLY IF EXISTS`); that table is reported failed with
 Postgres's message, the remaining tables go on, and the command exits 4 once
 every table was tried. An existing `<table>_cosmo_ri` that is INVALID — an

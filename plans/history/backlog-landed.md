@@ -9,6 +9,67 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found shipping v0.16.0 (2026-10-06; landed 2026-10-06)
+
+Two small things the re-pin of `examples/tasks` (B280) showed. Neither blocks
+anything.
+
+### B316 — `subscription-setup` adds a replica-identity index a unique already covers (landed 2026-10-06)
+
+- **Where from:** B280's database built from empty. The migration adds
+  `unique (workspace_id, id)` to `tasks` and `labels` as composite foreign-key
+  targets (B312's shape). `subscription-setup` then created `tasks_cosmo_ri` and
+  `labels_cosmo_ri` on `(id, workspace_id)`: the same columns, so a second index
+  on every write.
+- **Candidate fix:** before creating `<table>_cosmo_ri`, use an existing unique
+  index (not partial, not deferrable, every column NOT NULL) whose columns are
+  exactly the key plus the tenant column, in any order. `pull` then reads that
+  unique as it does today. Pin in `subscription_test.ts`.
+- **Landed:** the candidate fix, built as written. `tenantTables` reads every
+  valid, immediate, non-partial, expression-free unique besides the primary key
+  with its key columns (INCLUDE columns are not part of an identity, and
+  Postgres checks only key columns for NOT NULL), and a table's `covering` list
+  is those whose columns equal `(pk…, tenant)` as a set, by name. Provisioning
+  prefers an existing `<table>_cosmo_ri` (an earlier run paid for it), then the
+  first covering unique (`→ … USING INDEX <unique> (existing unique index)`; an
+  INVALID index of ours is still dropped, without "to rebuild it"), then creates
+  ours. A table whose identity is a covering unique reports "already
+  provisioned", so `migrate`'s hand-off (B86) stops naming it.
+- **Decided (user, 2026-10-06):** a database an earlier setup already gave a
+  redundant `_cosmo_ri` is left alone. The re-run reports it provisioned and
+  appends a hint: the covering unique's name and the two statements
+  (`ALTER TABLE … REPLICA IDENTITY USING INDEX "<unique>"; DROP INDEX CONCURRENTLY "<schema>"."<table>_cosmo_ri"`)
+  that remove the duplicate. The test runs the hint as printed.
+- **Found on the way:** an expression index would have matched without the
+  `indexprs IS NULL` filter (its expression column drops out of the join, so
+  `(id, org_id, lower(body))` reads as `(id, org_id)`); the fixture pins it. The
+  NOT NULL filter the candidate fix named is implied: a covering unique's
+  columns are the key plus a tenant column already checked NOT NULL.
+- **Pins:** `subscription_test.ts` — `members` (a covering unique with an
+  INCLUDE column becomes the identity, no `_cosmo_ri`), `notes` (deferrable,
+  partial, wider and expression uniques are not used; ours is created),
+  `invoices` (ours exists beside a covering unique: kept, hint on the re-run,
+  the hint runs, then the unique is the identity), `badges` (a stale index of
+  ours gives way to a covering unique), and pull recording `index:<unique>`.
+
+### B317 — `migrate`'s hand-off names `subscription.tenantKey` when the config set `tenantKey` (landed 2026-10-06)
+
+- **Where from:** B280 moved `examples/tasks/cosmo.json` to the top-level
+  `tenantKey`. `cosmo migrate` still says "no tenant-key replica identity yet
+  (subscription.tenantKey = workspace_id)". The top-level key implies the
+  subscription one (docs/tenancy.md), but the user never wrote that name.
+- **Candidate fix:** name the key the config actually set (`tenantKey` when
+  top-level, `subscription.tenantKey` otherwise), in `migrate` and anywhere else
+  that echoes it.
+- **Landed:** `replicaTenantKey` returns the column with the key that set it
+  (`subscription.tenantKey` when set, else the top-level `tenantKey`), and
+  `migrate`'s line names that key: `(tenantKey = workspace_id)`. Its tail now
+  reads "so the pull read the schema without it", since after B316 the unique
+  may already be there. The `--tenant-key` usage line names both config keys,
+  and `docs/migrations.md` says the line names the key you set. Nothing else
+  echoes the key. Pin: `migrate_test.ts`'s B86 step applies a table under the
+  top-level key first, then one under the subscription key.
+
 ## Filed while building B260 (2026-10-05; landed 2026-10-06)
 
 ### B280 — `examples/tasks` moves to `$scope` at the re-pin after B260's tag (landed 2026-10-06)

@@ -362,9 +362,16 @@ function parseConfig(text: string, path: string): CosmoConfig {
 
 /** The column `subscription-setup` gives the tenant-key replica identity:
  * `subscription.tenantKey`, or the top-level `tenantKey` that implies it
- * (specs/tenant-scopes.md). */
-export function replicaTenantKey(config: CosmoConfig): string | undefined {
-  return config.subscription?.tenantKey ?? config.tenantKey;
+ * (specs/tenant-scopes.md) — with the key that set it, so a message names
+ * what the user wrote (B317). */
+export function replicaTenantKey(
+  config: CosmoConfig,
+): { column: string; key: 'subscription.tenantKey' | 'tenantKey' } | undefined {
+  const sub = config.subscription?.tenantKey;
+  if (sub !== undefined) return { column: sub, key: 'subscription.tenantKey' };
+  return config.tenantKey === undefined
+    ? undefined
+    : { column: config.tenantKey, key: 'tenantKey' };
 }
 
 /** Search for `cosmo.json` upward from `cwd`; `configPath` (--config)
