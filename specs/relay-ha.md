@@ -729,6 +729,19 @@ them.
 - **A relay under another database role**: seen (public `application_name`),
   health unreadable, ignored for preference, warned once per instance. It still
   races for the slot exactly as before.
+- **A slot of the same name in another database** (B333): slot names are
+  cluster-wide, and the default is `cosmo_relay_<publication>`, so two apps on
+  two databases of one cluster that both keep the publication `cosmo` share
+  `cosmo_relay_cosmo`. The poll reads the slot's database, and a slot that
+  belongs to another one fails start on every path — free, held, with or without
+  `--ha` — naming both databases and `relay.slot`; a standby that meets it later
+  reports it as it does any failed poll. Peers are read from this database's
+  sessions only. Before, the second relay was told the slot was held and to pass
+  `--ha`, and under `--ha` the two formed one set: a higher priority on the
+  second made the first step down to a process that could never take the slot,
+  and the first database's apps went dark. The default name stays: an existing
+  relay upgraded to a new default would create a new slot and abandon the old
+  one, which pins WAL until the disk fills.
 - **A stale preferred standby** (its host vanished with the session open): its
   probe session lingers in `pg_stat_activity` idle; after `staleAfterMs` it is
   not fresh, so it is neither yielded to nor deferred to. The e2e pins it by
@@ -835,9 +848,10 @@ them.
   whole round, `url` / `failovers`); the list's validation. **E2e**
   (`tests/integration/relay_ha_test.ts`, a real pair in-process against the
   scratch database, on Deno and Node): a slot belonging to another database as a
-  loud start failure; `--ha --temporary` refused; exactly one of two `--ha`
-  processes leads while the other reports the leader's pid and refuses the
-  upgrade; a client holding both URLs finds the leader; **the handover with
+  loud start failure, free or held by that database's relay, with and without
+  `--ha` (B333); `--ha --temporary` refused; exactly one of two `--ha` processes
+  leads while the other reports the leader's pid and refuses the upgrade; a
+  client holding both URLs finds the leader; **the handover with
   `resets === 0`** while `reconnects` and `failovers` move and a write committed
   during the gap still invalidates — the acceptance, since it is the only proof
   the handover kept history; and both fences behind a TCP proxy the test

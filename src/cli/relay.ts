@@ -53,6 +53,10 @@ export const RELAY_DEFAULTS = {
   listen: '127.0.0.1:7433',
   replayBytes: 64 * 1024 * 1024,
   socketBytes: 8 * 1024 * 1024,
+  /** What one transaction may buffer before its tables go whole-table
+   * (B330): below `socketBytes`, so one transaction alone never trips the
+   * backlog disconnect. */
+  txBytes: 4 * 1024 * 1024,
   /** How often a standby asks whether the slot is free (specs/relay-ha.md
    * "Acquisition"). */
   acquireIntervalMs: 1000,
@@ -90,6 +94,7 @@ export interface RelayCommandOptions {
   insecureNoAuth: boolean;
   replayBytes: number;
   socketBytes: number;
+  txBytes?: number;
   /** Stand by instead of exiting when the slot is held, and take it over
    * when it clears (specs/relay-ha.md). */
   ha?: boolean;
@@ -151,6 +156,16 @@ type Sql = ReturnType<typeof postgres>;
  * refused connection should be an answer, not a wait. It does not cover the
  * connection that is accepted and then dropped — see `abandon`. */
 const CONNECT_TIMEOUT = 5;
+
+/** One poll's row: the slot (absent: no row), its database and this
+ * session's, and the advertising sessions of this database. */
+interface Observed {
+  activePid: number | null;
+  lsn: string | null;
+  slotDatabase: string | null;
+  database: string;
+  peers: Session[];
+}
 
 /** The driver's query handle, as far as abandoning one needs it (the same
  * shape `src/client/execute.ts` cancels with). */
@@ -373,12 +388,12 @@ class Supervisor {
       slot: this.tag,
       id: this.relay.instance,
     });
-    const query = this.probe<
-      { activePid: number | null; lsn: string | null; peers: Session[] }[]
-    >`
+    const query = this.probe<Observed[]>`
       select set_config('application_name', ${name}, false) as name,
              s.active_pid as "activePid",
              coalesce(s.confirmed_flush_lsn, s.restart_lsn)::text as lsn,
+             s.database::text as "slotDatabase",
+             current_database()::text as database,
              (select coalesce(json_agg(json_build_object(
                        'pid', a.pid,
                        'name', a.application_name,
@@ -387,7 +402,11 @@ class Supervisor {
                                    or pg_has_role('pg_read_all_stats', 'USAGE')
                      )), '[]'::json)
                 from pg_stat_activity a
-                where a.application_name like ${ADVERTISEMENT_LIKE}) as peers
+                where a.application_name like ${ADVERTISEMENT_LIKE}
+                  -- A set is one database's (B333): slot names are
+                  -- cluster-wide, so a relay of another database on the
+                  -- same name is no peer.
+                  and a.datname = current_database()) as peers
       from (select 1) as one
       left join pg_replication_slots s on s.slot_name = ${this.options.slot}
     `;
@@ -404,17 +423,24 @@ class Supervisor {
         () => {},
       );
     }, this.attemptTimeout);
-    let rows: {
-      activePid: number | null;
-      lsn: string | null;
-      peers: Session[];
-    }[];
+    let rows: Observed[];
     try {
       rows = await query;
     } finally {
       clearTimeout(hung);
     }
     const [row] = rows;
+    // Slot names are cluster-wide and the default is the publication's
+    // (B333): two apps on two databases that both keep `cosmo` share
+    // `cosmo_relay_cosmo`. The second relay was told the slot was held and
+    // to pass --ha, and under --ha the two formed one set — the first
+    // stepped down to the second, which could never take a slot of another
+    // database, and the first database's apps went dark.
+    if (row.slotDatabase !== null && row.slotDatabase !== row.database) {
+      throw new CliError(
+        `cosmo relay: replication slot "${this.options.slot}" belongs to database "${row.slotDatabase}", not "${row.database}" — slot names are cluster-wide; give this database's relay its own relay.slot (--slot), e.g. cosmo_relay_${this.options.publication}_${row.database}`,
+      );
+    }
     const peers = summarizePeers(
       row.peers,
       this.relay.instance,
@@ -830,6 +856,7 @@ export async function startRelay(
     token: options.token,
     replayBytes: options.replayBytes,
     socketBytes: options.socketBytes,
+    txBytes: options.txBytes ?? RELAY_DEFAULTS.txBytes,
     positionDelayMs: options.positionDelayMs,
     heartbeatMs: options.heartbeatMs,
     lingerMs: options.lingerMs,

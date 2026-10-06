@@ -487,6 +487,54 @@ function nowOp(ctx: Ctx, column: ColumnMeta, value: Rec, at: Path): Fragment {
  * serializes via sql.json, lists render as array literals — the rest is a
  * cast param. A reference is the column it names, uncast: the assignment
  * cast raises where an explicit cast to `varchar(n)` would truncate. */
+/** A polymorphic `BelongsTo`'s discriminator column → its map's keys, per
+ * model (B337). */
+const DISCRIMINATORS = new WeakMap<
+  object,
+  ReadonlyMap<ColumnMeta, ReadonlySet<string>>
+>();
+
+function discriminatorKeys(
+  ctx: Ctx,
+  model: string,
+  column: ColumnMeta,
+): ReadonlySet<string> | undefined {
+  const meta = ctx.schema.models[model].meta;
+  let keys = DISCRIMINATORS.get(meta);
+  if (keys === undefined) {
+    const built = new Map<ColumnMeta, ReadonlySet<string>>();
+    for (const relation of Object.values(meta.relations)) {
+      const disc = relation.discriminator;
+      if (disc === undefined) continue;
+      built.set(meta.columns[disc.column], new Set(Object.keys(disc.map)));
+    }
+    DISCRIMINATORS.set(meta, keys = built);
+  }
+  return keys.get(column);
+}
+
+/** A discriminator value outside the map (B337): the row would read typed
+ * as a map key with its relation non-null, and resolve to nothing. Run on
+ * every bind — a string is a string to the statement cache. */
+function refuseUnmapped(
+  model: string,
+  keys: ReadonlySet<string>,
+  value: unknown,
+  at: Path,
+): void {
+  if (value === null || keys.has(value as string)) return;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model}: \`${
+      showPath(at)
+    }\` is a discriminator — it must be one of ${
+      [...keys].map((key) => `'${key}'`).join(', ')
+    }, the keys of its polymorphic relation's map, got ${
+      showValue(value)
+    } (specs/polymorphic-relations.md)`,
+  });
+}
+
 export function writeValue(
   ctx: Ctx,
   column: ColumnMeta,
@@ -506,7 +554,14 @@ export function writeValue(
   const encoding = encodingOf(ctx, column);
   checkShape(ctx, column, encoding, value, at, refs);
   if (encoding === undefined) return geoExpr(ctx, column, value, at);
-  const transform = checkedParam(ctx, column, encoding, at);
+  const checked = checkedParam(ctx, column, encoding, at);
+  const keys = discriminatorKeys(ctx, refs.model, column);
+  // A discriminator takes only its map's (string) keys or null, a stricter
+  // check than any family check `checked` would run, so it replaces it.
+  const transform = keys === undefined ? checked : (value: unknown) => {
+    refuseUnmapped(refs.model, keys, value, at);
+    return value;
+  };
   return sql`${
     param(ctx, at, value, transform === undefined ? undefined : { transform })
   }${cast(ctx, paramCast(column))}`;
@@ -567,6 +622,7 @@ export function batchColumn(
   const encoding = encodingOf(ctx, column)!;
   const text = encoding.text;
   const whole = encoding.list !== true && isIntegerColumn(ctx, column);
+  const keys = discriminatorKeys(ctx, refs.model, column);
   return {
     check: (value, at) => {
       if (value === null) return;
@@ -579,6 +635,7 @@ export function batchColumn(
     // string are re-checked there (checkedParam's reasons).
     text: (value, at) => {
       if (value === null) return null;
+      if (keys !== undefined) refuseUnmapped(refs.model, keys, value, at);
       if (encoding.list === true) {
         checkElements(ctx, column, value as unknown[], at);
       }

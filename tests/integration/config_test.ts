@@ -140,6 +140,7 @@ test('config: wrongly-typed keys error by name', async () => {
     [{ relay: { token: 5 } }, '"relay.token"'],
     [{ relay: { replayBytes: '64M' } }, '"relay.replayBytes"'],
     [{ relay: { socketBytes: 0 } }, '"relay.socketBytes"'],
+    [{ relay: { txBytes: -1 } }, '"relay.txBytes"'],
     // specs/relay-ha.md keys
     [{ relay: { ha: 'yes' } }, '"relay.ha"'],
     [{ relay: { acquireInterval: 0 } }, '"relay.acquireInterval"'],

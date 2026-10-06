@@ -536,6 +536,31 @@ export const mutationEnv: EnvOf<CompiledMutation> = (ctx, compiled) => {
     .join(',');
 };
 
+/** Each client's models already warned about a missing translation row:
+ * keyed by its `warn`, which every scope of one client shares. */
+const TRANSLATION_GAPS = new WeakMap<Warn, Set<string>>();
+
+/** The once-per-model warning a required translated column's decoder
+ * raises on null (B339). `i18n.md` types the column `string` because
+ * `create` always writes a translation row; a row written another way (a
+ * SQL seed, a migration, another app) has none, and read `null` under that
+ * type with nothing said. Not a throw: one such row would fail a whole
+ * list read. */
+function missingTranslation(
+  warn: Warn,
+): (model: string, prop: string) => void {
+  return (model, prop) => {
+    let seen = TRANSLATION_GAPS.get(warn);
+    if (seen === undefined) TRANSLATION_GAPS.set(warn, seen = new Set());
+    if (seen.has(model)) return;
+    seen.add(model);
+    warn(
+      'missing-translation',
+      `${model}.${prop} read null, but it is a required translated column and its row has no translation row — rows written outside cosmo (SQL seeds, migrations, other apps) must carry one (specs/i18n.md)`,
+    );
+  };
+}
+
 export function ctxFor(
   core: ClientCore,
   query: Rec,
@@ -566,6 +591,7 @@ export function ctxFor(
   if (selfWrite !== undefined) {
     ctx.selfWrite = { watched: selfWrite.watched, cap: selfWrite.cap };
   }
+  ctx.missingTranslation = missingTranslation(core.warn);
   return ctx;
 }
 

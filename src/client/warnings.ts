@@ -22,7 +22,10 @@ export type CosmoWarningCode =
   /** The relay did not take this client's registrations. */
   | 'relay-matching-declined'
   /** A replica is out of recovery and is not the primary (B301). */
-  | 'replica-diverged';
+  | 'replica-diverged'
+  /** A required translated column read null: its row has no translation
+   * row (B339). */
+  | 'missing-translation';
 
 /** One warning, as `onWarning` receives it. */
 export interface CosmoWarning {

@@ -1193,6 +1193,35 @@ type ChildCreate<Ref, Drop extends PropertyKey, R, Owner> = R extends {
   : never
   : CreatePayload<Omit<Ref, Drop>>;
 
+/** A polymorphic `BelongsTo`'s discriminator column as a payload writes it
+ * (B337): one of the map's keys (or NULL, when the column allows it). The
+ * read type already promised that — `Tagging.taggableType` reads as
+ * `'Article' | 'Video'` — and a write of `'w91'` broke the promise: the row
+ * read typed as a map key, with `Taggable` non-null and `null` at runtime.
+ * An intersection member, so the column keeps its optionality from the
+ * payload's other halves; an update may still copy another column in with
+ * a `$ref`. `unknown` on a model with no polymorphic relation. */
+type DiscWrite<Model, Ref = never> = UnionToIntersection<
+  {
+    [Key in RelationKey<Model>]: NonNullable<Model[Key]> extends BelongsToTag<
+      unknown,
+      unknown,
+      unknown,
+      unknown,
+      unknown,
+      infer DiscKey extends PropertyKey,
+      infer DiscMap
+    > ? [DiscMap] extends [never] ? never
+      : {
+        [P in DiscKey & keyof Model]?:
+          | ArmColumn<NonNullable<Unwrap<Model[P]>>, keyof DiscMap>
+          | (null extends Unwrap<Model[P]> ? null : never)
+          | ([Ref] extends [never] ? never : ColumnDataRef<Model, P>);
+      }
+      : never;
+  }[RelationKey<Model>]
+>;
+
 // The columns a payload leaves out, each refused with why (B174). Left out
 // alone, `Strict` called them "unknown query key" — a real column, only not
 // a writable one.
@@ -1276,6 +1305,7 @@ export type CreatePayload<
   // `$unscoped` requires it at runtime.
   & { [Key in TenantKey<Model>]?: Unwrap<Model[Key]> }
   & Unwritable<Model>
+  & DiscWrite<Model>
   & {
     [Key in keyof _RelPart]?: _RelPart[Key] extends infer X | undefined
       ? X extends
@@ -1474,6 +1504,7 @@ export type UpdatePayload<
   >,
 > =
   & Unwritable<Model>
+  & DiscWrite<Model, true>
   // Rows never move between tenants through cosmo (specs/tenant-scopes.md).
   & {
     [Key in TenantKey<Model>]?: Refused<

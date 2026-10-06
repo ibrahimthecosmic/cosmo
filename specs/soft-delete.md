@@ -261,6 +261,15 @@ client.article.create({ data: { deletedAt: new Date() /* … */ } }); // not wri
   deleted-anchor case in specs/pagination.md; no new machinery.
 - **Relation `_count`** (specs/aggregates.md) counts live rows on tagged
   relations; the filtered-count object carries the same nested `DeletedFilter`.
+- **A to-one relation to a soft-deletable target is `| null`** (B332): a deleted
+  target reads `null` in an include, a `select` and at every depth, whatever the
+  foreign key's nullability, so `Result` types a `BelongsTo` / `HasOne` whose
+  target has a `DeletedAt` key as `| null` unless the relation's argument says
+  `withDeleted: true` (`onlyDeleted: true` keeps it: a live target reads `null`
+  there). `comment.Author.name` compiled and threw on the first comment whose
+  author was deleted. Breaking for code that read through such a relation
+  unguarded, which is the point — the compiler names every read that needs the
+  check. A to-many relation is unchanged: a deleted row is simply absent.
 - **Ordering through a to-one relation** (`orderBy: { Author: { name } }`) reads
   a live target only. A soft-deleted target is absent to the order key as it is
   to a filter (`{ Author: null }`) and to an include (`Author: null`), so it

@@ -10,7 +10,10 @@ import {
   deriveRelations,
   shapeKey,
 } from '../../src/cli/relations.ts';
-import type { IntrospectedTable } from '../../src/cli/introspect.ts';
+import {
+  type IntrospectedTable,
+  mergeDuplicates,
+} from '../../src/cli/introspect.ts';
 
 interface TableSpec {
   name: string;
@@ -396,5 +399,120 @@ test('relations: a tenant join table keeps its through relations (B323)', () => 
     ),
     [],
     'four foreign keys',
+  );
+});
+
+test('relations: a compound key is named by the columns that tell it apart (B334)', () => {
+  // GitLab's p_ci_builds: three keys into one partitioned table, each
+  // carrying the partition column. They were PCiPipeline, PCiPipelineRef
+  // and PCiPipelineRefRef, the first being the pipeline that cancelled the
+  // build.
+  const props = propsOf([
+    {
+      name: 'pipelines',
+      columns: ['id', 'partition_id'],
+      primaryKey: ['id', 'partition_id'],
+    },
+    {
+      name: 'builds',
+      columns: [
+        'id',
+        'partition_id',
+        'commit_id',
+        'auto_canceled_by_partition_id',
+        'auto_canceled_by_id',
+        'upstream_partition',
+        'upstream',
+      ],
+      foreignKeys: [
+        {
+          table: 'pipelines',
+          columns: {
+            auto_canceled_by_partition_id: 'partition_id',
+            auto_canceled_by_id: 'id',
+          },
+        },
+        {
+          table: 'pipelines',
+          columns: { partition_id: 'partition_id', commit_id: 'id' },
+        },
+        // Nothing to tell this one apart by: the target's name.
+        {
+          table: 'pipelines',
+          columns: { upstream_partition: 'partition_id', upstream: 'id' },
+        },
+      ],
+    },
+    // cosmo's own tenancy shape (docs/tenancy.md).
+    { name: 'users', columns: ['id', 'tenant_id'] },
+    {
+      name: 'tasks',
+      columns: ['id', 'tenant_id', 'assignee_id', 'reporter_id', 'owner'],
+      foreignKeys: [
+        {
+          table: 'users',
+          columns: { tenant_id: 'tenant_id', assignee_id: 'id' },
+        },
+        {
+          table: 'users',
+          columns: { tenant_id: 'tenant_id', reporter_id: 'id' },
+        },
+        // One telling column, no suffix to drop: the target's name.
+        { table: 'users', columns: { tenant_id: 'tenant_id', owner: 'id' } },
+      ],
+    },
+    // Every pair the same name on both sides: nothing to drop.
+    {
+      name: 'sites',
+      columns: ['region', 'code'],
+      primaryKey: ['region', 'code'],
+    },
+    {
+      name: 'visits',
+      columns: ['id', 'region', 'code'],
+      foreignKeys: [{
+        table: 'sites',
+        columns: { region: 'region', code: 'code' },
+      }],
+    },
+  ]);
+  assertEq(
+    props.Builds,
+    ['AutoCanceledBy', 'Commit', 'Pipeline'],
+    'the partition column says nothing',
+  );
+  assertEq(
+    [...props.Tasks].sort(),
+    ['Assignee', 'Reporter', 'User'],
+    'the tenant column',
+  );
+  assertEq(props.Visits, ['Site'], 'all shared: the target');
+});
+
+test('duplicate foreign keys merge to one, keeping the stronger action (B331)', () => {
+  const fk = (
+    columns: Record<string, string>,
+    actions: { onDelete?: 'cascade' | 'setNull'; onUpdate?: 'cascade' } = {},
+  ) => ({ schema: 'public', table: 'projects', columns, ...actions });
+  assertEq(
+    mergeDuplicates([
+      fk({ project_id: 'id' }), // none, then cascade: the later wins
+      fk({ project_id: 'id' }, { onDelete: 'cascade' }),
+      fk({ a: 'x', b: 'y' }, { onDelete: 'setNull', onUpdate: 'cascade' }),
+      fk({ b: 'y', a: 'x' }, { onDelete: 'cascade' }), // same pairs, reordered
+      fk({ a: 'x', b: 'y' }, { onDelete: 'setNull' }), // weaker: kept cascade
+      fk({ a: 'x', b: 'y' }), // none: the actions so far stand
+      fk({ project_id: 'id' }, { onDelete: 'setNull' }),
+      { ...fk({ project_id: 'id' }), table: 'other' }, // another target
+      fk({ c: 'z' }), // neither deletes anything: no onDelete
+      fk({ c: 'z' }, { onUpdate: 'cascade' }),
+    ]),
+    [
+      fk({ project_id: 'id' }, { onDelete: 'cascade' }),
+      fk({ a: 'x', b: 'y' }, { onDelete: 'cascade', onUpdate: 'cascade' }),
+      { ...fk({ project_id: 'id' }), table: 'other' },
+      fk({ c: 'z' }, { onUpdate: 'cascade' }),
+    ],
+    'one key per (table, column pairs), the stronger of each action',
   );
 });

@@ -7,6 +7,7 @@ import type {
   CustomKey,
   CustomSqlKey,
   DecimalTag,
+  DeletedAtKey,
   HiddenKey,
   RelationPart,
   Scalar,
@@ -98,12 +99,21 @@ type SubResult<Ref, Q> = Q extends SelectOmitInclude<Ref> ? Result<
   : DefaultResult<Ref>;
 
 // A nullable to-one relation (`HasOne<Nullable<Ref>>`) keeps its `| null` in
-// the result — the row can be absent at runtime.
+// the result — the row can be absent at runtime. So does one whose target is
+// soft-deletable (B332): a deleted target reads `null`
+// (specs/soft-delete.md), so `comment.Author.name` compiled and threw on the
+// first comment whose author was deleted. `withDeleted: true` on the
+// relation reads it whatever its state, and keeps it non-null.
 type ResolveRelation<Value, Q> = Value extends Array<infer T>
   ? SubResult<Unwrap<T>, Q>[]
   :
     | SubResult<NonNullable<Unwrap<Value>>, Q>
-    | (null extends Unwrap<Value> ? null : never);
+    | (null extends Unwrap<Value> ? null
+      : SoftDeletedNull<NonNullable<Unwrap<Value>>, Q>);
+
+type SoftDeletedNull<Ref, Q> = [DeletedAtKey<Ref>] extends [never] ? never
+  : Q extends { withDeleted: true } ? never
+  : null;
 
 // Relation `_count` (specs/aggregates.md): resolve the pseudo-field to a
 // number per counted relation; `true` counts every list relation. Filtered

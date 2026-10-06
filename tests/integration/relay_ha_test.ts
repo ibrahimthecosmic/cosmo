@@ -267,7 +267,7 @@ test('relay HA', async (t) => {
           } catch (error) {
             assertContains(
               (error as Error).message,
-              'was not created in this database',
+              'replication slot "cosmo_relay_ha_other" belongs to database "postgres", not "cosmo_e2e_relay_ha" — slot names are cluster-wide',
             );
           } finally {
             await elsewhere`
@@ -275,6 +275,90 @@ test('relay HA', async (t) => {
             `;
             await elsewhere.end();
           }
+        },
+      );
+
+      await t.step(
+        "a slot START_REPLICATION refuses fails the start with Postgres' error",
+        async () => {
+          // A slot of this database under the name, made by another output
+          // plugin: the pre-check passes (free, this database), and the
+          // stream's own refusal is the start's failure, not a standby.
+          const here = postgres(url, { max: 1 });
+          await here`
+            select pg_create_logical_replication_slot('cosmo_relay_ha_plugin', 'test_decoding')
+          `;
+          try {
+            const handle = await startRelay({
+              ...base,
+              slot: 'cosmo_relay_ha_plugin',
+            });
+            await handle.close();
+            throw new Error('expected the test_decoding slot to be refused');
+          } catch (error) {
+            assertContains((error as Error).message, 'proto_version');
+          } finally {
+            await here`
+              select pg_drop_replication_slot('cosmo_relay_ha_plugin')
+            `;
+            await here.end();
+          }
+        },
+      );
+
+      await t.step(
+        "another database's relay on the same slot name is no peer (B333)",
+        async () => {
+          // Two apps on two databases that both keep the default
+          // publication share `cosmo_relay_cosmo`. The second relay was
+          // told to pass --ha, and under --ha the two formed one set: the
+          // first stepped down to a process that could never take the slot.
+          await withDatabase(
+            'relay_ha_other',
+            'create table t (id int primary key); create publication cosmo for all tables',
+            async (otherUrl) => {
+              const other = await startRelay({
+                ...base,
+                url: otherUrl,
+                slot: 'cosmo_relay_ha_shared',
+                ha: false,
+              });
+              try {
+                for (const ha of [false, true]) {
+                  try {
+                    const handle = await startRelay({
+                      ...base,
+                      slot: 'cosmo_relay_ha_shared',
+                      ha,
+                      priority: 5,
+                    });
+                    await handle.close();
+                    throw new Error('expected the held foreign slot refused');
+                  } catch (error) {
+                    assertContains(
+                      (error as Error).message,
+                      'belongs to database "cosmo_e2e_relay_ha_other", not "cosmo_e2e_relay_ha"',
+                    );
+                  }
+                }
+                assert(
+                  !other.relay.standby,
+                  'the other database keeps its relay',
+                );
+                assert(
+                  other.relay.metrics().peers.length === 0,
+                  'and sees no peer in this one',
+                );
+              } finally {
+                await other.close();
+                const admin = postgres(otherUrl, { max: 1 });
+                await admin`
+                  select pg_drop_replication_slot('cosmo_relay_ha_shared')
+                `;
+                await admin.end();
+              }
+            },
+          );
         },
       );
 

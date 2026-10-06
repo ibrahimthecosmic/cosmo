@@ -251,6 +251,18 @@ function aggregateArg(
   });
 }
 
+/** A TsVector in `select` or `omit` (B335): the types refuse both, and the
+ * runtime returned the lexeme text (`'hello':1A`) a JS caller or a query
+ * built from request input asked for. */
+function refuseSearchColumn(model: RuntimeModel, at: Path): never {
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model.key}: \`${
+      showPath(at)
+    }\` is a search column — it filters (\`where\`) and orders (\`orderBy: { rank }\`) and is never selected or omitted (specs/full-text-search.md)`,
+  });
+}
+
 /** Normalize select XOR include/omit into one picked shape
  * (src/types/inputs.ts SelectOmitInclude). */
 export function selectionOf(
@@ -299,6 +311,8 @@ export function selectionOf(
           arg: value,
           at: valueAt,
         });
+      } else if (columnOf(model, prop).decode === 'tsvector') {
+        refuseSearchColumn(model, valueAt);
       } else if (columnOf(model, prop).custom === 'app') {
         selectionValue(model, value, valueAt);
         selection.customs.push({ prop, args: argsOf(value) });
@@ -318,7 +332,9 @@ export function selectionOf(
     if (value === undefined) continue;
     // An unknown key (`omit: { nope: true }`) passed in silence, while
     // every other selection refuses one (B136).
-    columnOf(model, prop);
+    if (columnOf(model, prop).decode === 'tsvector') {
+      refuseSearchColumn(model, [...at, 'omit', prop]);
+    }
     if (typeof value === 'boolean') continue;
     // `omit` is the one selection member whose value is a flag, not a pick:
     // anything but a boolean used to read as "keep it".
@@ -538,6 +554,22 @@ export interface LevelQuery extends Rec {
   distinct?: string[];
 }
 
+/** What a required translated column reports when it reads `null`
+ * (B339): its row has no translation row, which cosmo's own writes never
+ * leave. */
+function requiredTranslation(
+  ctx: Ctx,
+  model: RuntimeModel,
+  prop: string,
+): (() => void) | undefined {
+  const report = ctx.missingTranslation;
+  if (
+    report === undefined || !model.shadowProps.has(prop) ||
+    columnOf(model, prop).nullable
+  ) return undefined;
+  return () => report(model.key, prop);
+}
+
 function emptyPlan(): RowPlan {
   return { props: {}, customs: [], internals: [] };
 }
@@ -572,10 +604,13 @@ function buildProjection(
       transport,
       `${scope.model.key}.${prop}`,
     );
-    projection.plan.props[alias] = decode === undefined &&
-        objectCarried(column.decode)
-      ? { kind: 'value', alias, decode, shared: true }
-      : { kind: 'value', alias, decode };
+    const plan: Extract<PropPlan, { kind: 'value' }> =
+      decode === undefined && objectCarried(column.decode)
+        ? { kind: 'value', alias, decode, shared: true }
+        : { kind: 'value', alias, decode };
+    const onNull = requiredTranslation(ctx, scope.model, prop);
+    if (onNull !== undefined) plan.onNull = onNull;
+    projection.plan.props[alias] = plan;
     projected.set(prop, alias);
   };
   // A scalar the caller already selected is reused; anything else rides the

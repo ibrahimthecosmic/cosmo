@@ -446,18 +446,45 @@ function belongsToName(
   foreignColumns: string[],
   targetModel: string,
 ): string {
-  if (localColumns.length === 1) {
-    const local = localColumns[0];
+  // A compound key (B334) is named by the columns that tell it apart: a
+  // pair whose two sides share a name — the tenant or partition column
+  // `(tenant_id, assignee_id) → users(tenant_id, id)` repeats — says
+  // nothing about which row it points at. The target's name, with `Ref` to
+  // tell keys apart, hid that `PCiPipeline` was the pipeline that cancelled
+  // the build, not the build's own.
+  let pairs = localColumns.map((
+    local,
+    index,
+  ) => [local, foreignColumns[index]]);
+  if (pairs.length > 1) {
+    const telling = pairs.filter(([local, foreign]) => local !== foreign);
+    if (telling.length > 0) pairs = telling;
+  }
+  if (pairs.length === 1) {
+    const [local, foreign] = pairs[0];
     const stripped = /^(.+?)(?:_id|Id|_fk)$/.exec(local);
     // `||`: a column named exactly `_id` strips to nothing.
     if (stripped !== null) {
       return pascalCase(stripped[1]) || singularize(targetModel);
     }
-    const suffix = `_${foreignColumns[0]}`;
+    const suffix = `_${foreign}`;
     if (local.length > suffix.length && local.endsWith(suffix)) {
       return pascalCase(local.slice(0, -suffix.length));
     }
+    return singularize(targetModel);
   }
+  // Every column the referenced one under one prefix:
+  // `(auto_canceled_by_partition_id, auto_canceled_by_id) → (partition_id,
+  // id)` is `AutoCanceledBy`.
+  const prefixes = new Set(
+    pairs.map(([local, foreign]) =>
+      local.endsWith(`_${foreign}`) && local.length > foreign.length + 1
+        ? local.slice(0, -foreign.length - 1)
+        : undefined
+    ),
+  );
+  const [prefix] = prefixes;
+  if (prefixes.size === 1 && prefix !== undefined) return pascalCase(prefix);
   return singularize(targetModel);
 }
 

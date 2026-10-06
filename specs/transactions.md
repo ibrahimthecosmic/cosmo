@@ -517,6 +517,16 @@ client.$transaction({ retry: true }); // …on the manual form too
   scope from the moment`$commit`
   is called, so a query awaited while the COMMIT is in flight is refused rather
   than pipelined after it.
+- **`$commit` on a transaction a caught failure aborted** (B328): Postgres
+  answers `COMMIT` in an aborted transaction with a `ROLLBACK` tag, not an
+  error, so a caller that caught a failed statement (a helper that logs and
+  swallows) and then called `$commit` saw it resolve while nothing was written.
+  `$commit` reads the tag: on `ROLLBACK` it rejects with
+  `TransactionAbortedError` whose `cause` is the statement failure that aborted
+  the transaction, counts a commit error, and drops the transaction's self-write
+  marks. The transaction is over (`$rollback` after it is the usual no-op). The
+  callback form already rethrew the swallowed failure. To carry on past a
+  failure, catch it inside a `$savepoint`.
 - **Options on the manual form** apply at `BEGIN`/`SET TRANSACTION` — before any
   statement runs, the only window Postgres allows. `$transaction({ … })`
   resolves the manual overload, not batch or callback.

@@ -91,6 +91,14 @@ type HavingByCheck<Model, Q> = Q extends { having: infer H; by: infer By }
   : unknown
   : unknown;
 
+// An aggregate() names at least one block (B338): one with none has no
+// result to return, and the runtime always refused it — `aggregate({})` and
+// `aggregate()` type-checked. A conditional on the inferred `Q`, like
+// HavingByCheck: with none, `_count` is asked for, and the error names it.
+type AggregateBlockCheck<Q> = [
+  Extract<keyof Q, '_count' | '_avg' | '_sum' | '_min' | '_max'>,
+] extends [never] ? { _count: true } : unknown;
+
 // ---------------------- Client ----------------------
 
 // The registry `createClient<M>` takes. `ModelEntry` fills `base` and
@@ -458,22 +466,18 @@ export type ModelClient<
         : QueryPromise<number>;
     };
 
-    aggregate: {
-      (): QueryPromise<
-        AggregateResult<Model, AggregateQuery<Model, Lang, HasI18n>>
-      >;
-      <
-        Q extends AggregateQuery<Model, Lang, HasI18n>,
-        R = AggregateResult<Model, Q>,
-      >(
-        query:
-          & Q
-          & Strict<Q, AggregateQuery<Model, Lang, HasI18n>>
-          & NoInfer<AggregateQuery<Model, Lang, HasI18n>>,
-      ): Q['subscribe'] extends SubscribeKnob
-        ? Subscription<AggregateQuery<Model, Lang, HasI18n>, R>
-        : QueryPromise<R>;
-    };
+    aggregate: <
+      Q extends AggregateQuery<Model, Lang, HasI18n>,
+      R = AggregateResult<Model, Q>,
+    >(
+      query:
+        & Q
+        & AggregateBlockCheck<Q>
+        & Strict<Q, AggregateQuery<Model, Lang, HasI18n>>
+        & NoInfer<AggregateQuery<Model, Lang, HasI18n>>,
+    ) => Q['subscribe'] extends SubscribeKnob
+      ? Subscription<AggregateQuery<Model, Lang, HasI18n>, R>
+      : QueryPromise<R>;
 
     // `having` and `orderBy` are re-checked against the query's actual `by`
     // columns via the parameter intersection — a plain column outside `by`

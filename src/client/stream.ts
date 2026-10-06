@@ -4,7 +4,9 @@
 // Default mode is all-or-nothing (first failure → rollback → finish(0,
 // false)) and runs in slices of a statement each (B256 for creates, B285
 // for the rest); `continueOnError: true` wraps each row in a savepoint and
-// commits the survivors.
+// commits the survivors. On a transaction client the stream runs on the
+// transaction's own connection inside a savepoint instead (B329), and its
+// rows commit with the enclosing transaction.
 import type { Sql, TransactionSql } from 'postgres';
 import { EventEmitter } from 'tseep/lib/ee-safe.js'; // B193, see subscription.ts
 import { CosmoError } from './errors.ts';
@@ -48,6 +50,34 @@ class RowByRow extends Error {}
 /** Thrown to roll the transaction back after a row failure was already
  * emitted with its index (default, non-continueOnError mode). */
 class StreamAbort extends Error {}
+
+let savepoints = 0;
+
+/** `fn` inside a savepoint on `sql` (B329). A callback transaction's scope
+ * has the driver's own, which keeps a failure inside it the savepoint's —
+ * the scope otherwise counts every failed statement as the transaction's,
+ * caught or not. A manual transaction's reserved connection has none, and
+ * nothing to count: plain statements do. */
+async function inSavepoint<R>(
+  sql: Sql,
+  fn: (sp: Sql) => Promise<R>,
+): Promise<R> {
+  const own = (sql as Partial<TransactionSql>).savepoint;
+  if (own !== undefined) {
+    return await own((sp) => fn(sp as unknown as Sql)) as R;
+  }
+  const name = `cosmo_stream_${savepoints++}`;
+  await sql.unsafe(`savepoint ${name}`);
+  let result: R;
+  try {
+    result = await fn(sql);
+  } catch (error) {
+    await sql.unsafe(`rollback to savepoint ${name}`);
+    throw error;
+  }
+  await sql.unsafe(`release savepoint ${name}`);
+  return result;
+}
 
 /** The matched-row identities for update/delete/restore streams, picked
  * first inside the stream's transaction — the claim form's own pick
@@ -290,14 +320,13 @@ export function runMutationStream(
    * positions in the slice, or undefined (undone) when it must run row by
    * row. */
   const batch = async (
-    tx: TransactionSql,
+    tx: Sql,
     slice: Rec[],
   ): Promise<[number, Rec][] | undefined> => {
     if (kind === 'create' && !batchable(model, slice)) return undefined;
     let result: [number, Rec][] | undefined;
     try {
-      await tx.savepoint(async (sp) => {
-        const on = sp as unknown as Sql;
+      await inSavepoint(tx, async (on) => {
         result = kind === 'create'
           ? await createSlice(on, slice)
           : await keyedSlice(on, slice);
@@ -310,82 +339,82 @@ export function runMutationStream(
     return result!.sort((a, b) => a[0] - b[0]);
   };
 
-  (async () => {
-    let committed = false;
-    try {
-      await core.sql.begin(async (tx) => {
-        const items = kind === 'create'
-          ? query.data as Rec[]
-          : await matchedKeys(
-            core,
-            tx as unknown as Sql,
-            model,
-            query,
-            kind,
-            signal,
-          );
-        // An all-or-nothing stream batches: a statement per BATCH_ROWS rows
-        // instead of one per row — 10,000 creates took 4.4 s one at a time,
-        // each its own round trip and plan (B256), and a queue's claim of 10
-        // jobs was eleven statements (B285). A slice that cannot pair its
-        // rows with its input (a skipped duplicate, a trigger that
-        // suppressed one, a picked row this stream already removed) or that
-        // fails is undone to its savepoint and runs row by row, which emits
-        // the failing index; the next slice batches again.
-        const batched = !continueOnError && model.meta.primaryKey.length > 0;
-        for (let from = 0; from < items.length;) {
-          const slice = batched
-            ? items.slice(from, from + BATCH_ROWS)
-            : items.slice(from);
-          const rows = batched
-            ? await batch(tx as TransactionSql, slice)
-            : undefined;
-          if (rows !== undefined) {
-            for (const [position, row] of rows) {
-              count++;
-              emitter.emit('data', row, from + position);
-              // A handler that aborts stops the stream at that row, as the
-              // row-by-row path would before its next statement.
-              signal?.throwIfAborted();
-            }
-            from += slice.length;
+  /** The stream's work on `tx`: its own transaction, or a savepoint of the
+   * enclosing one. */
+  const run = async (tx: Sql): Promise<void> => {
+    const items = kind === 'create'
+      ? query.data as Rec[]
+      : await matchedKeys(core, tx, model, query, kind, signal);
+    // An all-or-nothing stream batches: a statement per BATCH_ROWS rows
+    // instead of one per row — 10,000 creates took 4.4 s one at a time,
+    // each its own round trip and plan (B256), and a queue's claim of 10
+    // jobs was eleven statements (B285). A slice that cannot pair its
+    // rows with its input (a skipped duplicate, a trigger that
+    // suppressed one, a picked row this stream already removed) or that
+    // fails is undone to its savepoint and runs row by row, which emits
+    // the failing index; the next slice batches again.
+    const batched = !continueOnError && model.meta.primaryKey.length > 0;
+    for (let from = 0; from < items.length;) {
+      const slice = batched
+        ? items.slice(from, from + BATCH_ROWS)
+        : items.slice(from);
+      const rows = batched ? await batch(tx, slice) : undefined;
+      if (rows !== undefined) {
+        for (const [position, row] of rows) {
+          count++;
+          emitter.emit('data', row, from + position);
+          // A handler that aborts stops the stream at that row, as the
+          // row-by-row path would before its next statement.
+          signal?.throwIfAborted();
+        }
+        from += slice.length;
+        continue;
+      }
+      const end = from + slice.length;
+      for (let index = from; index < end; index++) {
+        let row: Rec | null;
+        if (continueOnError) {
+          try {
+            row = await inSavepoint(tx, (sp) => runOne(sp, items[index]));
+          } catch (error) {
+            emitter.emit('error', error as Error, index);
+            // An abort ends the loop instead of failing every remaining
+            // row against the same signal; this mode's promise is that
+            // the survivors commit (specs/cancellation.md).
+            if (signal?.aborted === true) break;
             continue;
           }
-          const end = from + slice.length;
-          for (let index = from; index < end; index++) {
-            let row: Rec | null;
-            if (continueOnError) {
-              try {
-                row = await (tx as TransactionSql).savepoint((sp) =>
-                  runOne(sp as unknown as Sql, items[index])
-                ) as Rec | null;
-              } catch (error) {
-                emitter.emit('error', error as Error, index);
-                // An abort ends the loop instead of failing every remaining
-                // row against the same signal; this mode's promise is that
-                // the survivors commit (specs/cancellation.md).
-                if (signal?.aborted === true) break;
-                continue;
-              }
-            } else {
-              try {
-                row = await runOne(tx as unknown as Sql, items[index]);
-              } catch (error) {
-                emitter.emit('error', error as Error, index);
-                throw new StreamAbort();
-              }
-            }
-            // null = skipped (a skipDuplicates conflict): no data event, not
-            // counted, not an error (specs/mutations.md edge cases).
-            if (row !== null) {
-              count++;
-              emitter.emit('data', row, index);
-            }
+        } else {
+          try {
+            row = await runOne(tx, items[index]);
+          } catch (error) {
+            emitter.emit('error', error as Error, index);
+            throw new StreamAbort();
           }
-          from = end;
         }
-      });
-      committed = true;
+        // null = skipped (a skipDuplicates conflict): no data event, not
+        // counted, not an error (specs/mutations.md edge cases).
+        if (row !== null) {
+          count++;
+          emitter.emit('data', row, index);
+        }
+      }
+      from = end;
+    }
+  };
+
+  // Inside a transaction (B329) the stream is a savepoint of it — the
+  // driver refuses no nested BEGIN, it hung — so a failure undoes the
+  // stream alone, and nothing commits until the enclosing transaction does:
+  // `finish` reports `committed: false` there. The self-write marks go to
+  // the transaction's own buffer, which flushes at its commit.
+  const inside = core.transaction === true;
+  let succeeded = false;
+  (async () => {
+    try {
+      if (inside) await inSavepoint(core.sql, run);
+      else await core.sql.begin((tx) => run(tx as unknown as Sql));
+      succeeded = true;
       core.selfWrite?.push(pending);
     } catch (error) {
       if (!(error instanceof StreamAbort)) {
@@ -394,9 +423,9 @@ export function runMutationStream(
         emitter.emit('error', error as Error);
       }
     }
-    emitter.emit('finish', committed ? count : 0, committed);
+    emitter.emit('finish', succeeded ? count : 0, succeeded && !inside);
   })();
-  return consumable(emitter, model.key);
+  return consumable(emitter, model.key, () => succeeded);
 }
 
 type StreamEmitter = EventEmitter<{
@@ -413,7 +442,11 @@ type StreamEmitter = EventEmitter<{
  * rows that came after it. The rows are those `data` carried; the outcome is
  * `finish`'s: committed resolves (with `continueOnError`, the survivors),
  * rolled back rejects with the first error. */
-function consumable(emitter: StreamEmitter, model: string): StreamEmitter {
+function consumable(
+  emitter: StreamEmitter,
+  model: string,
+  succeeded: () => boolean,
+): StreamEmitter {
   let seen = false;
   const watch = () => {
     seen = true;
@@ -442,8 +475,10 @@ function consumable(emitter: StreamEmitter, model: string): StreamEmitter {
       emitter.on('error', (error) => {
         failure ??= error;
       });
-      emitter.once('finish', (_count, committed) => {
-        if (committed) resolve(rows);
+      // Inside a transaction a stream that succeeded has not committed
+      // (B329): the outcome is whether it succeeded.
+      emitter.once('finish', () => {
+        if (succeeded()) resolve(rows);
         else reject(failure);
       });
     });

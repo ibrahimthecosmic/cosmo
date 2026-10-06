@@ -150,6 +150,12 @@ export function renderPrometheus(metrics: RelayMetrics): string {
     metrics.transactions,
   );
   one(
+    'oversized_transactions_total',
+    'counter',
+    'Transactions past relay.txBytes, sent as whole-table marks.',
+    metrics.oversized,
+  );
+  one(
     'frames_total',
     'counter',
     'Frames written to sockets, of every kind.',

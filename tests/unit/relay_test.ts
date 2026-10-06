@@ -454,6 +454,49 @@ test('relay: a table joining while a streamed transaction is open is doubtful', 
   relay.close();
 });
 
+test('relay: a transaction past txBytes goes whole-table (B330)', async () => {
+  // 600k rows of 1 KB used to be one JSON frame past V8's string limit:
+  // the encode threw, the slot stayed pinned, and every restart replayed
+  // it. Past the budget no row is kept; its tables go out as `m` marks.
+  const { relay } = await make({ txBytes: 200 });
+  const p = hello(relay, ['public.posts', 'public.comments']);
+  const update: TransactionChange = {
+    command: 'update',
+    row: { id: '1', title: undefined as unknown as string },
+    old: { id: '1', title: null as unknown as string },
+    relation: posts,
+    xid: 1,
+  };
+  // Under the budget: the rows travel.
+  await commit(relay, '0/200', [insert(posts, 1), update]);
+  assertEq(p.socket.of('tx')[0].changes.length, 2, 'rows under the budget');
+  const many: TransactionChange[] = [
+    { command: 'abort', xid: 2 },
+    {
+      command: 'truncate',
+      relations: [comments],
+      cascade: false,
+      restartIdentity: false,
+      xid: 1,
+    } as TransactionChange,
+  ];
+  for (let id = 0; id < 20; id++) many.push(insert(posts, id));
+  many.push(insert(comments, 99), { command: 'abort', xid: 3 });
+  await commit(relay, '0/300', many);
+  const frame = p.socket.of('tx')[1];
+  assertEq(
+    frame.changes,
+    [
+      { c: 'm', schema: 'public', table: 'comments', xid: frame.xid },
+      { c: 'm', schema: 'public', table: 'posts', xid: frame.xid },
+    ].sort((a, b) => a.table < b.table ? -1 : 1),
+    'whole-table marks, no rows',
+  );
+  assertEq(relay.metrics().oversized, 1, 'counted');
+  assertEq(relay.metrics().replay.headLsn, '0/300', 'the position moves');
+  relay.close();
+});
+
 // ---------------------- resume and reset ----------------------
 
 test('relay: reconnects resume from the buffer or reset', async () => {
@@ -1067,6 +1110,7 @@ test('relay: the exposition renders every family and skips the empty', () => {
     slot: 'cosmo_relay_cosmo',
     streaming: true,
     transactions: 1204,
+    oversized: 2,
     frames: 3880,
     bytesOut: 5120334,
     connections: 2,
@@ -1130,6 +1174,7 @@ test('relay: the exposition renders every family and skips the empty', () => {
   has('cosmo_relay_stalls_total 2');
   has('cosmo_relay_outages_total 3');
   has('cosmo_relay_transactions_total 1204');
+  has('cosmo_relay_oversized_transactions_total 2');
   has('cosmo_relay_bytes_out_total 5120334');
   has('cosmo_relay_disconnects_total{reason="closed"} 2');
   has('cosmo_relay_disconnects_total{reason="backlog"} 1');

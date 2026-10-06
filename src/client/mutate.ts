@@ -1170,18 +1170,15 @@ function createChain(
     : sql``;
   let body: Fragment;
   if (columns.length === 0) {
-    // deno-coverage-ignore-start -- CreatePayload always demands the required
-    // columns; an all-defaults conditional insert cannot be spelled from the
-    // typed surface.
-    if (guards.length > 0 || parents.length > 0) {
-      throw new CosmoError({
-        reason: 'invalid-query',
-        message:
-          `cosmo: ${model.key} create needs at least one column in this position`,
-      });
-    }
-    // deno-coverage-ignore-stop
-    body = sql`insert into ${target} default values${conflict} returning *`;
+    // Every column its default. Under a guard (upsert's create branch, a
+    // connect-or-create) a SELECT of no columns is the conditional
+    // spelling: `default values` takes no WHERE (B338 — upsert refused an
+    // empty `create` that `create({ data: {} })` takes). A parent always
+    // shares a column, so none is here.
+    const guard = allOf(ctx, guards);
+    body = guard === undefined
+      ? sql`insert into ${target} default values${conflict} returning *`
+      : sql`insert into ${target} select where ${guard}${conflict} returning *`;
   } else {
     const colList = joinFragments(
       ctx,

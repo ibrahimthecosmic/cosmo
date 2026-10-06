@@ -81,6 +81,11 @@ export interface RelayOptions {
   replayBytes: number;
   /** Per-connection unsent backlog cap in bytes. */
   socketBytes: number;
+  /** What one transaction may buffer, in bytes of change (B330): past it
+   * the relay keeps none of its rows and sends its tables as whole-table
+   * marks — a transaction past V8's string limit used to throw at encode,
+   * pin the slot and replay forever. Default 4 MiB. */
+  txBytes?: number;
   /** Quiet time after a withheld transaction before a `position` frame
    * tells a connection where the stream is (default 5000). */
   positionDelayMs?: number;
@@ -271,6 +276,8 @@ export interface RelayMetrics {
   slot: string;
   streaming: boolean;
   transactions: number;
+  /** Transactions past `txBytes`, sent as whole-table marks (B330). */
+  oversized: number;
   frames: number;
   bytesOut: number;
   connections: number;
@@ -316,6 +323,29 @@ function methodNotAllowed(allowed: string): Route {
     status: 405,
     body: `{"error":"${allowed} only"}`,
   };
+}
+
+/** The tables one change touches, as `schema.table`. */
+function changedTables(change: TransactionChange): string[] {
+  if (change.command === 'abort') return [];
+  const relations = change.command === 'truncate'
+    ? change.relations
+    : [change.relation];
+  return relations.map((relation) => `${relation.schema}.${relation.table}`);
+}
+
+/** About what a change costs in a frame (B330): its values' text, and a few
+ * bytes of punctuation per column. */
+function changeBytes(change: TransactionChange): number {
+  if (change.command === 'abort' || change.command === 'truncate') return 16;
+  let bytes = 16;
+  for (const row of [change.row, change.old]) {
+    if (row === null) continue;
+    for (const value of Object.values(row)) {
+      bytes += 4 + (value == null ? 0 : String(value).length);
+    }
+  }
+  return bytes;
 }
 
 function intersects(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
@@ -383,6 +413,7 @@ export class Relay {
   private peers: Peer[] = [];
   private readonly counters = {
     transactions: 0,
+    oversized: 0,
     frames: 0,
     bytesOut: 0,
     outages: 0,
@@ -517,14 +548,34 @@ export class Relay {
     const buffered: TransactionChange[] = [];
     const doubtful = new Set<string>();
     if (info.streaming) this.open.add(doubtful);
+    const budget = this.options.txBytes ?? 4 * 1024 * 1024;
+    let bytes = 0;
     try {
       for await (const change of changes) {
         // A marks-table insert (B247) travels as the `m` change on the
         // table it names, which every app already reads as a whole-table
         // mark.
         const marked = markOf(change);
-        if (marked === undefined) buffered.push(change);
-        else doubtful.add(`${marked.schema}.${marked.table}`);
+        if (marked !== undefined) {
+          doubtful.add(`${marked.schema}.${marked.table}`);
+          continue;
+        }
+        // Past the budget (B330) no row is kept: the transaction's tables
+        // go whole-table, the shape a lost decode already takes, so its
+        // memory is the budget and its frame stays small.
+        if (bytes > budget) {
+          for (const table of changedTables(change)) doubtful.add(table);
+          continue;
+        }
+        bytes += changeBytes(change);
+        buffered.push(change);
+        if (bytes > budget) {
+          this.counters.oversized++;
+          for (const kept of buffered) {
+            for (const table of changedTables(kept)) doubtful.add(table);
+          }
+          buffered.length = 0;
+        }
       }
     } catch {
       // Whole-transaction abort or stream loss: nothing committed.
@@ -858,6 +909,7 @@ export class Relay {
       slot: this.options.slot,
       streaming: this.streaming,
       transactions: this.counters.transactions,
+      oversized: this.counters.oversized,
       frames: this.counters.frames,
       bytesOut: this.counters.bytesOut,
       connections: this.connections.size,

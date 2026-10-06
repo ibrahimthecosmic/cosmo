@@ -35,9 +35,9 @@ TypeScript way.
   There's no row yet at query-authoring time to narrow against; Prisma has the
   same limitation over the same relation shape.
 - **Write-side correlation** (forcing `entity` and `Record`'s
-  `connect.where`/`create` target to agree) — out of scope.
-  `CreatePayload`/`UpdatePayload` are untouched; nested `create`/`connect` under
-  `Record` still collapse to the common keys.
+  `connect.where`/`create` target to agree) — out of scope. Nested
+  `create`/`connect` under `Record` still collapse to the common keys. The
+  discriminator column itself is narrowed (below, B337).
 - **More than one discriminated relation per model** — nothing in this codebase
   needs it; the mechanism assumes at most one.
 
@@ -425,6 +425,18 @@ inverse fixes the direction whose owner is known from the relation itself.
   writing `entity: 'Video'` alongside a `Record.connect.where` that resolves to
   an Article — `CreatePayload`'s `BelongsToTag` branch doesn't consume
   `DiscKey`/`DiscMap` at all. Same "needs the bigger feature" story.
+- **The discriminator column writes one of the map's keys** (B337). The read
+  type already says it holds one — `Tagging.taggableType` reads as
+  `'Article' | 'Video'` — and `create`/`update` accepted any string: a write of
+  `'w91'` succeeded, and the row then read typed as a map key, with `Taggable`
+  non-null and `null` at runtime. `CreatePayload` and `UpdatePayload` now narrow
+  the column to the map's keys (a Postgres enum keeps its own members, narrowed
+  to the map's; NULL where the column allows it; an update may still copy a
+  column in with a `$ref`), and the runtime refuses an unmapped value on every
+  write path — `create`, `update`, `upsert`, `createMany`'s batch — at bind
+  time, so a cached statement checks it too. A row written outside cosmo can
+  still hold another value; keeping those out is the database's job (a `CHECK`,
+  or an enum).
 - **`omit`-ing the discriminator column**: `CorrelateDiscriminator` finds
   `DiscKey` no longer in `Base` and returns `Base` unchanged — a query that
   doesn't fetch the discriminator gets the uncorrelated union back (the only

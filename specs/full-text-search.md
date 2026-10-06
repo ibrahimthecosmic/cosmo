@@ -27,7 +27,11 @@ payloads, or `omit`.
   `'asc' | 'desc'` is **rejected** on search columns.
 - **Filter/order-only surface**: never in default reads, never selectable,
   writable, `omit`-able, or aggregated — the tsvector's text form
-  (`'boat':2 'sail':1`) is useless to applications.
+  (`'boat':2 'sail':1`) is useless to applications. The runtime refuses what the
+  types refuse (B335): a `select` naming one at any depth, on a read or a
+  write's projection, and an `omit` naming one, are `invalid-query`
+  `CosmoError`s naming this spec. It used to return the lexeme text to a JS
+  caller, an `as any`, or a query built from request input.
 - **i18n interaction defined**: on a translated model the search column rides
   the shadow table, per translation row, stemmed by each row's language.
 
