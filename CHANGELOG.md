@@ -112,6 +112,20 @@ where Postgres refused them anyway (B309).
   tenant's, and `cosmo generate` warns about a tenant table's foreign key into
   another that leaves the tenant column out, the composite key under which
   Postgres refuses it on every path.
+- **Writes over a composite key that shares a column were refused** (B312),
+  found moving `examples/tasks` onto tenant scopes. The key B283's warning asks
+  for — `(workspace_id, task_id) → tasks (workspace_id, id)` — could not link a
+  task to a label (the join row's two keys both set `workspace_id`), create a
+  join row by both of its parents, or move a comment to another task of its own
+  workspace (refused as re-pointing the tenant column). A column two keys share
+  is now written once and every other source must agree, inside the statement. A
+  link over a key carrying the tenant column leaves that column as it is, and
+  through `$unscoped` refuses a row of another tenant with nothing written. Any
+  two keys sharing a column are covered, tenant or not.
+- **`cosmo pull` wrote a line `deno fmt` rewraps** (B314): a tag stack over
+  several unique groups (`Tenant<Unique<…, 'a' | 'b' | 'c'>>`) ran past 80
+  columns inside its one break. Every type arg that runs past the width breaks
+  again, and a relation's key union names each column once.
 - **The tenant root was writable from every scope** (B284).
   `db.$scope({ workspaceId: 1 }).workspace.delete({ where: { id: 2 } })` deleted
   tenant 2's workspace and, by cascade, all of its rows. `generate` records the

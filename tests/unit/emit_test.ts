@@ -1,10 +1,11 @@
 // Emitter unit suite (src/cli/emit.ts): the JSDoc renderer for database
 // comments. Pins the shapes `deno fmt` leaves untouched (verified against
 // dprint): one-line, multi-line with a kept blank line, trimmed whitespace,
-// the `*/` escape, and nothing for absent or blank text.
+// the `*/` escape, and nothing for absent or blank text. And the column line
+// a tag stack runs past 80 columns, broken as dprint breaks it (B314).
 import { test } from '../runtime.ts';
 import { assertEq } from './util.ts';
-import { renderDoc, renderEnumType } from '../../src/cli/emit.ts';
+import { renderDoc, renderEnumType, wrapPropType } from '../../src/cli/emit.ts';
 
 test('renderDoc: one line, at the root and indented', () => {
   assertEq(
@@ -70,4 +71,54 @@ test('renderEnumType: the doc sits above every union shape', () => {
     'wrapped',
   );
   assertEq(renderEnumType('E', ['a']), "export type E = 'a';\n", 'no doc');
+});
+
+test('wrapPropType: every arg past 80 columns breaks again, as dprint does', () => {
+  // Each expected layout is `deno fmt`'s own output for the one-line type.
+  assertEq(
+    wrapPropType(
+      'workspaceId',
+      "Tenant<Unique<FKey<Numeric<number>>, 'labelsCosmoRi' | 'labelsWorkspaceIdIdKey' | 'labelsWorkspaceIdNameKey'>>",
+    ),
+    [
+      '  workspaceId: Tenant<',
+      '    Unique<',
+      '      FKey<Numeric<number>>,',
+      "      'labelsCosmoRi' | 'labelsWorkspaceIdIdKey' | 'labelsWorkspaceIdNameKey'",
+      '    >',
+      '  >;',
+    ],
+    'a tag stack inside the outer tag',
+  );
+  assertEq(
+    wrapPropType(
+      'ab',
+      "Tenant<PKey<Unique<FKey<Numeric<number>>, 'aVeryLongUniqueGroupNameNumberOne' | 'aVeryLongUniqueGroupNameNumberTwo' | 'three'>>>",
+    ),
+    [
+      '  ab: Tenant<',
+      '    PKey<',
+      '      Unique<',
+      '        FKey<Numeric<number>>,',
+      "        | 'aVeryLongUniqueGroupNameNumberOne'",
+      "        | 'aVeryLongUniqueGroupNameNumberTwo'",
+      "        | 'three'",
+      '      >',
+      '    >',
+      '  >;',
+    ],
+    'a union one member a line',
+  );
+  assertEq(
+    wrapPropType(
+      'workspaceId',
+      "Tenant<Unique<FKey<Numeric<number>>, 'tasksWorkspaceIdNumberKey'>>",
+    ),
+    [
+      '  workspaceId: Tenant<',
+      "    Unique<FKey<Numeric<number>>, 'tasksWorkspaceIdNumberKey'>",
+      '  >;',
+    ],
+    'one break is enough',
+  );
 });

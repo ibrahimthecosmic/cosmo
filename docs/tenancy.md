@@ -233,6 +233,18 @@ tenant table whose foreign key into another tenant table leaves the column out:
 cosmo generate: taskLabel.Label: the foreign key (label_id) → labels leaves out workspace_id, so the database accepts a reference to another tenant's label (a scoped client refuses one; $execute does not) — key it (workspace_id, label_id) → labels (workspace_id, id) (docs/tenancy.md)
 ```
 
+Every write works over such a key. A join row's two keys share `workspace_id`,
+so linking a task to a label writes it once, from the task, and checks the label
+agrees. Connecting a comment to another task re-points `task_id` and leaves
+`workspace_id` as it is. Through `$unscoped`, a link to another tenant's row is
+refused inside the statement, and nothing is written:
+
+<!-- docs-check: skip -->
+
+```
+cosmo: comment.update: comment.Task links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (specs/tenant-scopes.md)
+```
+
 **The tenant root's writes are the scope's own row.** `cosmo generate` records
 the table the tenant columns reference by foreign key (`workspaces`) as the
 tenant root. A scoped client reads every workspace, but it addresses `update`,
@@ -252,9 +264,9 @@ await scoped.workspace.delete({ where: { id: 9 } });
 ```
 
 **The tenant column is never updated.** Rows do not move between tenants through
-cosmo: an update payload has no tenant column, and a relation write that would
-re-point it (connecting a task to another workspace) is refused before SQL. Do
-it with `$execute`.
+cosmo: an update payload has no tenant column, and a relation write whose key is
+the tenant column (connecting a task to another workspace) is refused before
+SQL. Do it with `$execute`.
 
 <!-- docs-check: no-run -->
 

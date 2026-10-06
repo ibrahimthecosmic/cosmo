@@ -10,7 +10,7 @@ the fix turned out to be, what it found on the way), mark its heading
 section has landed — to the top of `plans/history/backlog-landed.md`. An item
 decided against moves there too, with the reason in the entry and, where it
 settles a contract, in the relevant spec. Numbering continues from the highest
-B-number in the archive, or in this file (B311 at this writing).
+B-number in the archive, or in this file (B314 at this writing).
 
 Ordering within a section is by judged value, highest first. Assessment rounds
 file their findings as one section each, newest first.

@@ -11,7 +11,7 @@
 #
 # PG_NAME names the primary's container (start-postgres.sh exports it under
 # GitHub Actions). The standby is `$PG_NAME-standby` on a loopback port
-# (STANDBY_PORT; 0, the CI default, lets Docker pick), on a network shared
+# (STANDBY_PORT; 0, the CI default, takes a free one), on a network shared
 # with the primary so the base backup can reach it by name. Re-running
 # replaces the standby with a fresh copy — the e2e does that itself after it
 # promotes one (B301), through COSMO_TEST_STANDBY_REBUILD.
@@ -41,18 +41,23 @@ docker network create "$network" >/dev/null 2>&1 || true
 docker network connect "$network" "$primary" >/dev/null 2>&1 || true
 
 # Replication connections from the network. The image's pg_hba.conf matches
-# `all` databases, which does not cover `replication`.
+# `all` databases, which does not cover `replication`. The line takes the
+# image's own method: Postgres 13 stores the password as md5, which a
+# scram-sha-256 line refuses.
 docker exec "$primary" bash -c '
   hba=$(psql -U postgres -Atc "show hba_file")
-  grep -q "^host replication all all scram-sha-256" "$hba" ||
-    echo "host replication all all scram-sha-256" >>"$hba"
+  method=$(awk "\$1 == \"host\" && \$2 == \"all\" && \$3 == \"all\" && \$4 == \"all\" { print \$NF; exit }" "$hba")
+  grep -q "^host replication all all " "$hba" ||
+    echo "host replication all all ${method:-scram-sha-256}" >>"$hba"
   psql -U postgres -Atc "select pg_reload_conf()" >/dev/null'
 
+# A port of Docker's choosing changes on `docker restart`, and the e2e
+# restarts the standby to freeze replay at a recovery target: take a free
+# port now and publish it fixed.
 if [ "$port" = 0 ]; then
-  publish="127.0.0.1::5432"
-else
-  publish="127.0.0.1:$port:5432"
+  port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 fi
+publish="127.0.0.1:$port:5432"
 
 # The data directory lives in the image's volume, so it survives the restart
 # the e2e performs to freeze replay at a recovery target.

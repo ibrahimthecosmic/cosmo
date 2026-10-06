@@ -680,6 +680,15 @@ const TENANT_MARKER =
 const REFERENCE_MARKER =
   /invalid input syntax for type integer: "cosmo:tenant-ref:([^"]*):([^":]*)"/;
 
+/** An agreement guard's marker (B312):
+ * `cosmo:agree:<model>.<prop>:<first source>:<second source>`. */
+const AGREE_MARKER =
+  /invalid input syntax for type integer: "cosmo:agree:([^":]*):([^":]*):([^":]*)"/;
+
+/** A move guard's marker (B312): `cosmo:move:<model>.<relation>`. */
+const MOVE_MARKER =
+  /invalid input syntax for type integer: "cosmo:move:([^"]*)"/;
+
 /** Map a raised check marker back to its error; undefined for anything
  * else, which takes the ordinary mapping. */
 function markerError(
@@ -712,6 +721,26 @@ function markerError(
         } names another tenant's ${
           reference[2]
         } — a scoped client writes references into its own tenant only (connect looks the row up through the scope); nothing was written (specs/tenant-scopes.md)`,
+      });
+    }
+    const agree = AGREE_MARKER.exec(wire.message);
+    if (agree !== null) {
+      return new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${op.model}.${op.verb}: ${agree[2]} and ${
+          agree[3]
+        } give ${
+          agree[1]
+        } different values — keys that share a column must name rows that agree on it; nothing was written`,
+      });
+    }
+    const move = MOVE_MARKER.exec(wire.message);
+    if (move !== null) {
+      return new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${op.model}.${op.verb}: ${
+          move[1]
+        } links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (specs/tenant-scopes.md)`,
       });
     }
     if (compiled.raising !== true) return undefined;
