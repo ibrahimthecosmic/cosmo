@@ -48,10 +48,12 @@ scopes (`specs/tenant-scopes.md`, `docs/tenancy.md`), which bumps the artifact
 to format 3; the fifteenth round, B282–B289; and the sixteenth (randomized
 writes, a team on one schema, observability in production), B290–B298, which
 adds `cosmo migrate reset` and `ConnectionError` (`CHANGELOG.md` "Unreleased").
-The one open item is B280, `examples/tasks` on `$scope`, due in the re-pin
-commit after the tag that carries B260 (the user is holding v0.16.0 for now).
-When the backlog is otherwise empty, the next step is another assessment round
-(`plans/history/backlog-landed.md` headings list the lenses already run).
+B280, `examples/tasks` on `$scope`, is due in the re-pin commit after the tag
+that carries B260 (the user is holding v0.16.0 for now). The seventeenth round
+(text beyond ASCII, time passing, a primary and a replica; B299–B310) is filed
+in `plans/backlog.md` and waits on the user's decisions before its one-pass
+build. When the backlog is otherwise empty, the next step is another assessment
+round (`plans/history/backlog-landed.md` headings list the lenses already run).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major).
