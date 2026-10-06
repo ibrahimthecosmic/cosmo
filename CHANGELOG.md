@@ -1,13 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.16.0 — 2026-10-06
 
 Tenant scopes (B260), the multi-tenant filter moved from every call site into
 the client; then the fifteenth assessment's findings (B282–B289): tenant scopes
 attacked, job queues and background work, and the hot path under a profiler;
 then the sixteenth's (B290–B298): randomized writes, a team on one schema, and
 observability in production; then the seventeenth's (B299–B310): text beyond
-ASCII, time passing, and a primary with a real streaming standby.
+ASCII, time passing, and a primary with a real streaming standby; then what
+shipping it found (B312–B314): writes over composite keys that share a column,
+and `pull`'s line wrapping.
 
 **Upgrading:** re-run `cosmo generate`. The artifact is format 3, which this
 cosmo writes and a format-2 artifact still reads; a cosmo before this release

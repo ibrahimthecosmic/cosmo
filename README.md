@@ -25,15 +25,15 @@ first‑class:
 - **⚡ An invalidation‑backed read cache** — `cache.reads` holds a read's result
   until a write actually touches it, off the same index live queries use.
 
-> **Status: v0.15.0 — feature‑complete against the specs.** The type layer, the
-> runtime client (reads, mutations, transactions, streaming, read replicas, live
-> queries with durable replication slots and a fan‑out relay that matches for
-> every instance at once — dynamic include‑table key sets included — runs as a
-> failover set with priorities and failback and hands over on request, statement
-> and read caches), and the schema CLI (`pull`, `generate`,
-> `subscription-setup`, `migrate`, `seed`, `relay`) are implemented and gated at
-> 100 % line/branch e2e coverage against a real Postgres, on Node and Deno
-> alike, with every performance claim they make measured by
+> **Status: v0.16.0 — feature‑complete against the specs.** The type layer, the
+> runtime client (reads, mutations, transactions, streaming, read replicas,
+> tenant scopes, live queries with durable replication slots and a fan‑out relay
+> that matches for every instance at once — dynamic include‑table key sets
+> included — runs as a failover set with priorities and failback and hands over
+> on request, statement and read caches), and the schema CLI (`pull`,
+> `generate`, `subscription-setup`, `migrate`, `seed`, `relay`) are implemented
+> and gated at 100 % line/branch e2e coverage against a real Postgres, on Node
+> and Deno alike, with every performance claim they make measured by
 > [`bench/`](bench/README.md) rather than asserted. Every feature's contract
 > lives in [`specs/`](specs/README.md); where the work stands in
 > [`plans/implementation-state.md`](plans/implementation-state.md), and what
@@ -154,7 +154,7 @@ New to cosmo? [Getting started](docs/getting-started.md) goes from an empty
 directory to a live query in about sixty lines.
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.15.0'
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.16.0'
 pnpm add -D typescript @types/node
 ```
 

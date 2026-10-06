@@ -26,17 +26,18 @@ compiler; B225–B232), the twelfth (query plans at volume, specs as the 1.0
 contract, extension workloads, the 3am incident; B233–B242), the thirteenth (app
 patterns under races, porting from Drizzle, bulk data, Postgres beyond plain
 tables; B244–B259) and the fourteenth (randomized differential, porting from
-Kysely, many databases in one process, the docs executed; B263–B278) are built
-and released in v0.15.0. Tenant scopes (B260), the fifteenth round (tenant
-scopes attacked, job queues, the hot path under a profiler; B282–B289), the
-sixteenth (randomized writes, a team on one schema, observability in production;
+Kysely, many databases in one process, the docs executed; B263–B278) are
+released in v0.15.0. Tenant scopes (B260), the fifteenth round (tenant scopes
+attacked, job queues, the hot path under a profiler; B282–B289), the sixteenth
+(randomized writes, a team on one schema, observability in production;
 B290–B298) and the seventeenth (text beyond ASCII, time passing, a primary and a
-real standby; B299–B310) are built since, on `main`. `docs/compatibility.md` is
-the draft of what 1.0 promises, held by `tests/unit/surface_test.ts`.
+real standby; B299–B311), with what shipping it found (B312–B314), are released
+in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
+`tests/unit/surface_test.ts`.
 
-- **Latest release:** v0.15.0 (2026-10-05; B206–B278, rounds ten to fourteen,
-  with B243 and B262). `CHANGELOG.md` is the record; it needs driver fork
-  v3.8.13.
+- **Latest release:** v0.16.0 (2026-10-06; B260 and B282–B314, rounds fifteen to
+  seventeen and what shipping found). `CHANGELOG.md` is the record; it needs
+  driver fork v3.8.14 and writes artifact format 3.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
   13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
   through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
@@ -44,18 +45,11 @@ the draft of what 1.0 promises, held by `tests/unit/surface_test.ts`.
 
 ## In flight
 
-Nothing in flight. Unreleased on `main`, toward v0.16.0 (not cut): B260, tenant
-scopes (`specs/tenant-scopes.md`, `docs/tenancy.md`), which bumps the artifact
-to format 3; the fifteenth round, B282–B289; and the sixteenth (randomized
-writes, a team on one schema, observability in production), B290–B298, which
-adds `cosmo migrate reset` and `ConnectionError`; and the seventeenth,
-B299–B310, which moves the driver fork to v3.8.14 and adds
-`subscribe: { every }`, `live.quietMs`, segment-list JSON patch paths and
-replica conflict / promotion handling (`CHANGELOG.md` "Unreleased"). B280,
-`examples/tasks` on `$scope`, is due in the re-pin commit after the tag that
-carries B260 (the user is holding v0.16.0 for now). With B280 the only open
-item, the next step is another assessment round
-(`plans/history/backlog-landed.md` headings list the lenses already run).
+Nothing in flight. B280, `examples/tasks` on `$scope`, lands in the re-pin
+commit after v0.16.0, with the blog's pin. After it the backlog is empty; the
+user decided on 2026-10-06 to ship before running another assessment round, so
+the next round waits for the user to ask (`plans/history/backlog-landed.md`
+headings list the lenses already run).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major).
