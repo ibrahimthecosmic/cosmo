@@ -9,14 +9,14 @@ import process from 'node:process';
 import { client, mode, validators } from './client.ts';
 import { HttpError, json, readJson, statusFor } from './http.ts';
 import type { Ctx } from './http.ts';
-import { type Session, workspaceScope } from './tenancy.ts';
+import type { Session } from './tenancy.ts';
 
 const port = Number(process.env.PORT ?? 8080);
 
 // ── Sessions ────────────────────────────────────────────────────────────────
 // `Authorization: Bearer <email>` stands in for real auth. What matters here is
-// that the tenant boundary is resolved once per request and every query below
-// is scoped by it — cosmo has no session context to lean on.
+// that the tenant boundary is resolved once per request, as a scoped client
+// every query below runs on (docs/tenancy.md).
 
 async function authorize(ctx: Ctx, slug: string): Promise<Session> {
   const header = ctx.req.headers.authorization ?? '';
@@ -33,8 +33,12 @@ async function authorize(ctx: Ctx, slug: string): Promise<Session> {
   if (user === null) throw new HttpError(401, 'unknown user');
   if (workspace === null) throw new HttpError(404, 'no such workspace');
 
-  const membership = await client.membership.findOne({
-    where: { workspaceId: workspace.id, userId: user.id },
+  // `membership` carries `workspace_id`, so it is tenant-scoped: the root
+  // client has no `membership` at all. Inside the scope the primary key
+  // (workspace_id, user_id) selects by `userId` alone.
+  const db = client.$scope({ workspaceId: workspace.id });
+  const membership = await db.membership.findOne({
+    where: { userId: user.id },
   });
   if (membership === null) throw new HttpError(403, 'not a member');
 
@@ -44,17 +48,18 @@ async function authorize(ctx: Ctx, slug: string): Promise<Session> {
     workspaceId: workspace.id,
     workspaceSlug: workspace.slug,
     role: membership.role,
-    scope: workspaceScope(workspace.id),
+    db,
   };
 }
 
 // ── The board ───────────────────────────────────────────────────────────────
 
-/** Shape A: rooted at the tenant row. Nothing in this query can reach another
- * workspace's rows, because the join is the scope. */
+/** Rooted at the tenant row. `workspace` is the tenant root, not a tenant
+ * table, so a scoped client reads any workspace; every relation below it is
+ * scoped, so another workspace's tasks would come back empty. */
 async function board(session: Session) {
   const now = new Date();
-  return await client.workspace.findOne({
+  return await session.db.workspace.findOne({
     where: { id: session.workspaceId },
     include: {
       Labels: { orderBy: { name: 'asc' } },
@@ -83,16 +88,14 @@ async function board(session: Session) {
   });
 }
 
-/** Shape B: rooted at the tenant's rows, which is what paging, aggregates and
- * live queries need. Every call site carries `scoped(...)`. */
+/** Rooted at the tenant's rows, which is what paging, aggregates and live
+ * queries need. The scope is the client's, so the `where` is only the filter. */
 async function tasks(session: Session, url: URL) {
   const status = url.searchParams.get('status');
   const page = Number(url.searchParams.get('page') ?? 1);
   const pageSize = Number(url.searchParams.get('pageSize') ?? 20);
-  return await client.task.findMany({
-    where: session.scope.task({
-      ...(status === null ? {} : { status: status as 'todo' }),
-    }),
+  return await session.db.task.findMany({
+    where: status === null ? {} : { status: status as 'todo' },
     orderBy: { number: 'asc' },
     page,
     pageSize,
@@ -101,15 +104,13 @@ async function tasks(session: Session, url: URL) {
 
 async function stats(session: Session) {
   const [byStatus, totals] = await Promise.all([
-    client.task.groupBy({
+    session.db.task.groupBy({
       by: ['status'],
-      where: session.scope.task(),
       _count: true,
       _avg: { priority: true },
       orderBy: { status: 'asc' },
     }),
-    client.task.aggregate({
-      where: session.scope.task(),
+    session.db.task.aggregate({
       _count: true,
       _max: { updatedAt: true },
     }),
@@ -123,7 +124,8 @@ async function createTask(session: Session, body: unknown) {
   const input = body as Record<string, unknown>;
   // Everything the metadata already knows, checked before the statement runs
   // (specs/validators.md). The tenant column and the per-workspace number are
-  // the app's to supply, so they are added after the payload is parsed.
+  // the app's to supply. The scope would stamp the tenant anyway; naming the
+  // scope's own value is allowed, and the validator wants the column.
   const parsed = validators.task.create.safeParse({
     title: input.title,
     body: input.body ?? undefined,
@@ -145,13 +147,13 @@ async function createTask(session: Session, body: unknown) {
   // The per-workspace number is a read-then-write, so it needs a transaction
   // and a lock: two concurrent creates must not pick the same number. The lock
   // is taken on the workspace row, which is also what serializes them.
-  return await client.$transaction(async (tx) => {
+  // A scoped client's transaction stays in its scope.
+  return await session.db.$transaction(async (tx) => {
     await tx.workspace.findOne({
       where: { id: session.workspaceId },
       lock: 'update',
     });
     const last = await tx.task.aggregate({
-      where: session.scope.task(),
       withDeleted: true,
       _max: { number: true },
     });
@@ -166,17 +168,12 @@ async function updateTask(session: Session, number: number, body: unknown) {
   if (typeof input.version !== 'number') {
     throw new HttpError(428, 'version is required — send the one you read');
   }
-  const found = await client.task.findOne({
-    where: session.scope.task({ number }),
-    select: { id: true },
-  });
-  if (found === null) throw new HttpError(404, 'no such task');
-
-  // `ifVersion` is the optimistic lock: a stale version is a
-  // VersionConflictError, which the error mapper turns into a 409
-  // (specs/timestamps-versions.md).
-  return await client.task.update({
-    where: { id: found.id },
+  // Inside the scope the unique (workspace_id, number) selects by `number`
+  // alone, and another workspace's task is a NotFoundError — a 404. `ifVersion`
+  // is the optimistic lock: a stale version is a VersionConflictError, which
+  // the error mapper turns into a 409 (specs/timestamps-versions.md).
+  return await session.db.task.update({
+    where: { number },
     ifVersion: input.version,
     data: {
       ...(input.title === undefined ? {} : { title: String(input.title) }),
@@ -192,12 +189,9 @@ async function updateTask(session: Session, number: number, body: unknown) {
  * operation, and the reason `lock` exists. `skipLocked` means two workers
  * racing take two different tasks instead of one waiting for the other. */
 async function claimTask(session: Session) {
-  return await client.$transaction(async (tx) => {
+  return await session.db.$transaction(async (tx) => {
     const [next] = await tx.task.findMany({
-      where: session.scope.task({
-        assigneeId: { isNull: true },
-        status: { neq: 'done' },
-      }),
+      where: { assigneeId: { isNull: true }, status: { neq: 'done' } },
       orderBy: { priority: 'asc', number: 'asc' },
       // `take`/`skip` belong to cursor mode; the offset form spells one row
       // as `pageSize` (specs/pagination.md).
@@ -213,24 +207,17 @@ async function claimTask(session: Session) {
 }
 
 async function deleteTask(session: Session, number: number) {
-  const found = await client.task.findOne({
-    where: session.scope.task({ number }),
-    select: { id: true },
-  });
-  if (found === null) throw new HttpError(404, 'no such task');
-  return await client.task.delete({ where: { id: found.id } });
+  return await session.db.task.delete({ where: { number } });
 }
 
 async function comment(session: Session, number: number, body: unknown) {
   const input = body as { body?: unknown };
-  const found = await client.task.findOne({
-    where: session.scope.task({ number }),
-    select: { id: true },
-  });
-  if (found === null) throw new HttpError(404, 'no such task');
-  return await client.comment.create({
+  // `connect` looks the task up through the scope, so another workspace's
+  // task number is not found; the comment is stamped with the workspace, and
+  // the composite foreign key (workspace_id, task_id) holds it there.
+  return await session.db.comment.create({
     data: {
-      taskId: found.id,
+      Task: { connect: { where: { number } } },
       authorId: session.userId,
       body: String(input.body ?? ''),
     },
@@ -249,8 +236,8 @@ function live(ctx: Ctx, session: Session): void {
     ctx.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
-  const sub = client.task.findMany({
-    where: session.scope.task({ status: { neq: 'done' } }),
+  const sub = session.db.task.findMany({
+    where: { status: { neq: 'done' } },
     orderBy: { priority: 'asc', number: 'asc' },
     pageSize: 50,
     select: {
@@ -296,8 +283,7 @@ async function exportTasks(ctx: Ctx, session: Session): Promise<void> {
   ctx.res.writeHead(200, { 'content-type': 'application/x-ndjson' });
   // A cursor, not a buffer: the whole workspace can be larger than the heap
   // (specs/streaming-reads.md).
-  const stream = client.task.findMany({
-    where: session.scope.task(),
+  const stream = session.db.task.findMany({
     withDeleted: true,
     orderBy: { number: 'asc' },
     stream: true,

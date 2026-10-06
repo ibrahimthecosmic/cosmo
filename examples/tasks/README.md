@@ -35,48 +35,55 @@ already-running fleet with `TASKS_FLEET=http://a,http://b`.
 
 `src/server.ts` is the app. Every route resolves a session first
 (`Authorization: Bearer <email>`), which is where the tenant boundary is
-decided, and every query below it carries that boundary.
+decided: the session carries a client scoped to the workspace.
 
-| Route                      | What it exercises                                                                                               |
-| -------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `GET /w/:slug/board`       | one workspace-rooted read: nested `select`, a through-relation, `_count`, a `CustomSql` column with an argument |
-| `GET /w/:slug/tasks`       | offset pagination over the tenant's rows                                                                        |
-| `GET /w/:slug/stats`       | `groupBy` + `aggregate`                                                                                         |
-| `POST /w/:slug/tasks`      | validators, then a transaction with `lock: 'update'` to allocate the per-workspace task number                  |
-| `PATCH /w/:slug/tasks/:n`  | `ifVersion` — optimistic concurrency, 409 on a stale version                                                    |
-| `POST /w/:slug/claim`      | `lock: { mode: 'update', skipLocked: true }` — six workers, six different tasks                                 |
-| `DELETE /w/:slug/tasks/:n` | soft delete                                                                                                     |
-| `GET /w/:slug/live`        | a live query fanned out as SSE, with `delta` events                                                             |
-| `GET /w/:slug/export`      | a streaming read as NDJSON                                                                                      |
-| `GET /metrics`             | `client.$metrics()`                                                                                             |
+| Route                             | What it exercises                                                                                               |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `GET /w/:slug/board`              | one workspace-rooted read: nested `select`, a through-relation, `_count`, a `CustomSql` column with an argument |
+| `GET /w/:slug/tasks`              | offset pagination over the tenant's rows                                                                        |
+| `GET /w/:slug/stats`              | `groupBy` + `aggregate`                                                                                         |
+| `POST /w/:slug/tasks`             | validators, then a transaction with `lock: 'update'` to allocate the per-workspace task number                  |
+| `PATCH /w/:slug/tasks/:n`         | `ifVersion` — optimistic concurrency, 409 on a stale version                                                    |
+| `POST /w/:slug/claim`             | `lock: { mode: 'update', skipLocked: true }` — six workers, six different tasks                                 |
+| `DELETE /w/:slug/tasks/:n`        | soft delete                                                                                                     |
+| `POST /w/:slug/tasks/:n/comments` | `connect` by the task's number through the scope, over the composite key                                        |
+| `GET /w/:slug/live`               | a live query fanned out as SSE, with `delta` events                                                             |
+| `GET /w/:slug/export`             | a streaming read as NDJSON                                                                                      |
+| `GET /metrics`                    | `client.$metrics()`                                                                                             |
 
 `src/drive.ts` runs the scenario that needs more than one process: a subscriber
 on instance A watching a write made on instance B, a second tenant writing at
 the same time, ten concurrent creates racing for the next number, six workers
-claiming work, a stale-version conflict, and the relay being killed with a write
-happening in the dark before it comes back.
+claiming work, a stale-version conflict, a comment that lands only in its own
+workspace, and the relay being killed with a write happening in the dark before
+it comes back.
 
-## Multi-tenancy, without RLS
+## Multi-tenancy, through tenant scopes
 
-cosmo cuts RLS and session context by decision (`specs/README.md`), so the
-tenant boundary here is a `where` that every call site carries. `src/tenancy.ts`
-concentrates that, and documents the shape that works:
+`cosmo.json#tenantKey` names `workspace_id`, and `cosmo pull` tags it on every
+table that carries it ([docs/tenancy.md](../../docs/tenancy.md)). Those models —
+`task`, `label`, `membership`, `comment`, `taskLabel` — leave the root client:
+`authorize` in `src/server.ts` resolves the workspace once and puts
+`client.$scope({ workspaceId })` on the session, and every route below runs on
+it. A route that forgets the tenant does not compile, and a task number is a
+unique selector on its own (`task.update({ where: { number } })`), so the
+find-then-write steps the routes used to need are gone. `src/seed.ts` resets
+every tenant through `$unscoped` and writes each workspace's rows through its
+own scope.
 
-- **Rooted at the tenant row** — `workspace.findOne({ include: { Tasks } })`.
-  Nothing can escape the workspace because the join is the scope. The board uses
-  this.
-- **Rooted at the tenant's rows** — `task.findMany({ where: scope.task(…) })`,
-  which is what paging, aggregates and live queries need. `workspaceScope(id)`
-  returns one bound helper per model, each putting the tenant first in the
-  spread so a caller cannot overwrite it.
+This replaced `src/tenancy.ts`'s bound helpers, one `where` builder per model
+that every call site had to remember to spread (cosmo v0.15.0 and earlier had no
+scope of its own). The file now holds only the session type.
 
-One generic helper over the tenant models does **not** work: with the model key
-appearing only in the return type, TypeScript has no inference site and falls
-back to the constraint, so every call produces a `Where` for the union of the
-tenant models. One bound function per model is the shape that types.
+`comments` and `task_labels` took their workspace from their task, which a scope
+does not follow, so `migrations/20261006000000_tenant_column_everywhere.sql`
+gives them the column and keys their references `(workspace_id, task_id)` and
+`(workspace_id, label_id)`: Postgres itself refuses a comment on another
+workspace's task, from any tool. Moving the example there is what found B312 —
+cosmo refused to link a task to a label over two such keys.
 
-The payoff shows up in `drive.ts`: with `subscription.tenantKey` set to
-`workspace_id`, `cosmo subscription-setup` gives every tenant-scoped table a
+The payoff shows up in `drive.ts`: with the tenant key set,
+`cosmo subscription-setup` gives every tenant-scoped table a
 `REPLICA IDENTITY USING INDEX (pk…, workspace_id)`, and the relay can then prove
 that another tenant's insert, update and delete concern nobody here. Four
 transactions from the other workspace produced **zero** emissions for this one.

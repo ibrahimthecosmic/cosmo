@@ -1,8 +1,16 @@
 {
   "version": 3,
   "generatedBy": "0.15.0",
-  "sourceHash": "4806d5711cf7b1a65e5e8389f4d4cb3daf096570d642066f5954c50704b0285c",
+  "sourceHash": "52eee6a57cc47844aeae5233bcb78c36dd858bc6d31e86423086ac675a50c1b9",
   "publication": "cosmo_tasks",
+  "tenantKey": {
+    "column": "workspace_id",
+    "prop": "workspaceId",
+    "root": {
+      "model": "workspace",
+      "prop": "id"
+    }
+  },
   "models": {
     "comment": {
       "table": "comments",
@@ -56,11 +64,22 @@
           "nullable": false,
           "auto": true,
           "generated": false
+        },
+        "workspaceId": {
+          "column": "workspace_id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": false,
+          "generated": false
         }
       },
       "primaryKey": ["id"],
-      "uniques": {},
+      "uniques": {
+        "commentsCosmoRi": ["id", "workspaceId"]
+      },
       "deletedAt": "deletedAt",
+      "tenant": "workspaceId",
       "relations": {
         "Author": {
           "kind": "belongsTo",
@@ -70,10 +89,10 @@
         "Task": {
           "kind": "belongsTo",
           "target": "task",
-          "pairs": [["taskId", "id"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
         }
       },
-      "replicaIdentity": "default"
+      "replicaIdentity": "index:comments_cosmo_ri"
     },
     "label": {
       "table": "labels",
@@ -116,8 +135,10 @@
       "primaryKey": ["id"],
       "uniques": {
         "labelsCosmoRi": ["id", "workspaceId"],
+        "labelsWorkspaceIdIdKey": ["workspaceId", "id"],
         "labelsWorkspaceIdNameKey": ["workspaceId", "name"]
       },
+      "tenant": "workspaceId",
       "relations": {
         "Workspace": {
           "kind": "belongsTo",
@@ -127,14 +148,14 @@
         "TaskLabels": {
           "kind": "hasMany",
           "target": "taskLabel",
-          "pairs": [["id", "labelId"]]
+          "pairs": [["id", "labelId"], ["workspaceId", "workspaceId"]]
         },
         "TasksViaTaskLabels": {
           "kind": "hasManyThrough",
           "target": "task",
-          "pairs": [["id", "labelId"]],
+          "pairs": [["id", "labelId"], ["workspaceId", "workspaceId"]],
           "through": "taskLabel",
-          "targetPairs": [["taskId", "id"]]
+          "targetPairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
         }
       },
       "replicaIdentity": "index:labels_cosmo_ri"
@@ -179,6 +200,7 @@
       },
       "primaryKey": ["workspaceId", "userId"],
       "uniques": {},
+      "tenant": "workspaceId",
       "relations": {
         "User": {
           "kind": "belongsTo",
@@ -213,23 +235,34 @@
           "nullable": false,
           "auto": false,
           "generated": false
+        },
+        "workspaceId": {
+          "column": "workspace_id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": false,
+          "generated": false
         }
       },
       "primaryKey": ["taskId", "labelId"],
-      "uniques": {},
+      "uniques": {
+        "taskLabelsCosmoRi": ["taskId", "labelId", "workspaceId"]
+      },
+      "tenant": "workspaceId",
       "relations": {
         "Label": {
           "kind": "belongsTo",
           "target": "label",
-          "pairs": [["labelId", "id"]]
+          "pairs": [["labelId", "id"], ["workspaceId", "workspaceId"]]
         },
         "Task": {
           "kind": "belongsTo",
           "target": "task",
-          "pairs": [["taskId", "id"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
         }
       },
-      "replicaIdentity": "default"
+      "replicaIdentity": "index:task_labels_cosmo_ri"
     },
     "task": {
       "table": "tasks",
@@ -354,9 +387,11 @@
       "primaryKey": ["id"],
       "uniques": {
         "tasksCosmoRi": ["id", "workspaceId"],
+        "tasksWorkspaceIdIdKey": ["workspaceId", "id"],
         "tasksWorkspaceIdNumberKey": ["workspaceId", "number"]
       },
       "deletedAt": "deletedAt",
+      "tenant": "workspaceId",
       "updatedAt": "updatedAt",
       "version": "version",
       "relations": {
@@ -373,19 +408,19 @@
         "Comments": {
           "kind": "hasMany",
           "target": "comment",
-          "pairs": [["id", "taskId"]]
+          "pairs": [["id", "taskId"], ["workspaceId", "workspaceId"]]
         },
         "TaskLabels": {
           "kind": "hasMany",
           "target": "taskLabel",
-          "pairs": [["id", "taskId"]]
+          "pairs": [["id", "taskId"], ["workspaceId", "workspaceId"]]
         },
         "LabelsViaTaskLabels": {
           "kind": "hasManyThrough",
           "target": "label",
-          "pairs": [["id", "taskId"]],
+          "pairs": [["id", "taskId"], ["workspaceId", "workspaceId"]],
           "through": "taskLabel",
-          "targetPairs": [["labelId", "id"]]
+          "targetPairs": [["labelId", "id"], ["workspaceId", "workspaceId"]]
         }
       },
       "replicaIdentity": "index:tasks_cosmo_ri"

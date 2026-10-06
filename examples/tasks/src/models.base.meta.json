@@ -14,7 +14,7 @@
       "table": "comments",
       "schema": "public",
       "kind": "table",
-      "replicaIdentity": "default",
+      "replicaIdentity": "index:comments_cosmo_ri",
       "columns": {
         "id": {
           "column": "id",
@@ -48,10 +48,18 @@
           "pgType": "timestamp with time zone",
           "decode": "date",
           "nullable": true
+        },
+        "workspaceId": {
+          "column": "workspace_id",
+          "pgType": "integer",
+          "decode": "number",
+          "tenant": true
         }
       },
       "primaryKey": ["id"],
-      "uniques": {},
+      "uniques": {
+        "commentsCosmoRi": ["id", "workspaceId"]
+      },
       "relations": {
         "Author": {
           "kind": "belongsTo",
@@ -61,7 +69,7 @@
         "Task": {
           "kind": "belongsTo",
           "target": "TasksBase",
-          "pairs": [["taskId", "id"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
         }
       }
     },
@@ -81,7 +89,8 @@
         "workspaceId": {
           "column": "workspace_id",
           "pgType": "integer",
-          "decode": "number"
+          "decode": "number",
+          "tenant": true
         },
         "name": {
           "column": "name",
@@ -98,6 +107,7 @@
       "primaryKey": ["id"],
       "uniques": {
         "labelsCosmoRi": ["id", "workspaceId"],
+        "labelsWorkspaceIdIdKey": ["workspaceId", "id"],
         "labelsWorkspaceIdNameKey": ["workspaceId", "name"]
       },
       "relations": {
@@ -109,14 +119,14 @@
         "TaskLabels": {
           "kind": "hasMany",
           "target": "TaskLabelsBase",
-          "pairs": [["id", "labelId"]]
+          "pairs": [["id", "labelId"], ["workspaceId", "workspaceId"]]
         },
         "TasksViaTaskLabels": {
           "kind": "hasManyThrough",
           "target": "TasksBase",
-          "pairs": [["id", "labelId"]],
+          "pairs": [["id", "labelId"], ["workspaceId", "workspaceId"]],
           "through": "TaskLabelsBase",
-          "targetPairs": [["taskId", "id"]]
+          "targetPairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
         }
       }
     },
@@ -130,7 +140,8 @@
         "workspaceId": {
           "column": "workspace_id",
           "pgType": "integer",
-          "decode": "number"
+          "decode": "number",
+          "tenant": true
         },
         "userId": {
           "column": "user_id",
@@ -170,7 +181,7 @@
       "table": "task_labels",
       "schema": "public",
       "kind": "table",
-      "replicaIdentity": "default",
+      "replicaIdentity": "index:task_labels_cosmo_ri",
       "columns": {
         "taskId": {
           "column": "task_id",
@@ -181,20 +192,28 @@
           "column": "label_id",
           "pgType": "integer",
           "decode": "number"
+        },
+        "workspaceId": {
+          "column": "workspace_id",
+          "pgType": "integer",
+          "decode": "number",
+          "tenant": true
         }
       },
       "primaryKey": ["taskId", "labelId"],
-      "uniques": {},
+      "uniques": {
+        "taskLabelsCosmoRi": ["taskId", "labelId", "workspaceId"]
+      },
       "relations": {
         "Label": {
           "kind": "belongsTo",
           "target": "LabelsBase",
-          "pairs": [["labelId", "id"]]
+          "pairs": [["labelId", "id"], ["workspaceId", "workspaceId"]]
         },
         "Task": {
           "kind": "belongsTo",
           "target": "TasksBase",
-          "pairs": [["taskId", "id"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
         }
       }
     },
@@ -214,7 +233,8 @@
         "workspaceId": {
           "column": "workspace_id",
           "pgType": "integer",
-          "decode": "number"
+          "decode": "number",
+          "tenant": true
         },
         "number": {
           "column": "number",
@@ -285,6 +305,7 @@
       "primaryKey": ["id"],
       "uniques": {
         "tasksCosmoRi": ["id", "workspaceId"],
+        "tasksWorkspaceIdIdKey": ["workspaceId", "id"],
         "tasksWorkspaceIdNumberKey": ["workspaceId", "number"]
       },
       "relations": {
@@ -301,19 +322,19 @@
         "Comments": {
           "kind": "hasMany",
           "target": "CommentsBase",
-          "pairs": [["id", "taskId"]]
+          "pairs": [["id", "taskId"], ["workspaceId", "workspaceId"]]
         },
         "TaskLabels": {
           "kind": "hasMany",
           "target": "TaskLabelsBase",
-          "pairs": [["id", "taskId"]]
+          "pairs": [["id", "taskId"], ["workspaceId", "workspaceId"]]
         },
         "LabelsViaTaskLabels": {
           "kind": "hasManyThrough",
           "target": "LabelsBase",
-          "pairs": [["id", "taskId"]],
+          "pairs": [["id", "taskId"], ["workspaceId", "workspaceId"]],
           "through": "TaskLabelsBase",
-          "targetPairs": [["labelId", "id"]]
+          "targetPairs": [["labelId", "id"], ["workspaceId", "workspaceId"]]
         }
       }
     },

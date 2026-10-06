@@ -282,7 +282,34 @@ try {
     log('versions: the second writer of a stale version gets 409');
   }
 
-  // ── 7. The relay dies with a write in the dark, and comes back ───────────
+  // ── 7. A comment lands in its own workspace, and only there ─────────────
+  {
+    const acme = (await api(A, '/w/acme/board', { headers: ADA })).body;
+    const posted = await api(A, '/w/acme/tasks/1/comments', {
+      method: 'POST',
+      headers: { ...ADA, ...JSON_HEADERS },
+      body: JSON.stringify({ body: 'looked at it' }),
+    });
+    assert.equal(posted.status, 200);
+    assert.equal(posted.body.workspaceId, acme.id, 'stamped by the scope');
+    // Acme has 20-odd tasks by now and Globex 13: number 20 exists only in
+    // Acme, and Globex's scope does not find it.
+    const elsewhere = await api(A, '/w/globex/tasks/20/comments', {
+      method: 'POST',
+      headers: { ...GRACE, ...JSON_HEADERS },
+      body: JSON.stringify({ body: 'wrong workspace' }),
+    });
+    assert.equal(
+      elsewhere.status,
+      404,
+      'another workspace’s task is not found',
+    );
+    log(
+      'tenancy: a comment is stamped with its workspace; a foreign number 404s',
+    );
+  }
+
+  // ── 8. The relay dies with a write in the dark, and comes back ───────────
   if (relay !== undefined) {
     const mark = board.events.length;
     relay.kill('SIGTERM');
@@ -317,7 +344,7 @@ try {
 
   board.close();
 
-  // ── 8. What it cost ──────────────────────────────────────────────────────
+  // ── 9. What it cost ──────────────────────────────────────────────────────
   const metrics = (await api(A, '/metrics')).body;
   const relayMetrics = relay === undefined ? null : await (await fetch(
     `http://127.0.0.1:${RELAY_PORT}/metrics`,

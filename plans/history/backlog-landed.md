@@ -9,6 +9,61 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Filed while building B260 (2026-10-05; landed 2026-10-06)
+
+### B280 — `examples/tasks` moves to `$scope` at the re-pin after B260's tag (landed 2026-10-06)
+
+- **Where from:** stage 4 of B260's build plan. The user decided on 2026-10-05
+  to defer it to a re-pin item, as B261 was.
+- **Why not now:** the example installs cosmo `#v0.15.0`, which has no `Tenant`
+  tag, no `tenantKey` and no `$scope`. Its CI would fail on a migrated example
+  until a tag carries B260.
+- **Fix:** do it in the re-pin commit after that tag:
+  - **Config:** in `cosmo.json`, move `subscription.tenantKey` to a top-level
+    `tenantKey: "workspace_id"`.
+  - **Migration:** add `workspace_id` to `comments` and `task_labels`. Backfill
+    it from `tasks`, then make it NOT NULL with a foreign key; B260's `generate`
+    warns about both tables until this lands.
+  - **Regenerate:** run `cosmo pull` and `cosmo generate`. Since round 15,
+    `generate` also warns for each tenant table's FK into another that leaves
+    `workspace_id` out (B283): make those keys composite in the same migration
+    (`docs/tenancy.md`), and check the artifact records `workspaces` as the
+    tenant root (B284).
+  - **Code:** replace `src/tenancy.ts`'s bound helpers with `db.$scope(...)` in
+    `server.ts` and `drive.ts`. `seed.ts` writes through `$unscoped` or a
+    `$scope` per workspace, which is the worked example `specs/tenant-scopes.md`
+    names.
+  - **README:** say what replaced the helpers.
+- **Until then:** both examples' artifacts are at format 3 (63e693d), ahead of
+  their `#v0.15.0` pin, which refuses format 3. They run at the commit under
+  test, as CI runs them, and not at the pin. The re-pin puts them back in step,
+  the blog's included, as B226's bump did.
+- **Landed** (2026-10-06, the re-pin commit after v0.16.0, with the blog's pin):
+  - **Config:** `tenantKey: "workspace_id"` at the top level of `cosmo.json`.
+  - **Migration:** `20261006000000_tenant_column_everywhere.sql` adds
+    `workspace_id` to `comments` and `task_labels`, backfills it from `tasks`,
+    and makes it NOT NULL. It adds `unique (workspace_id, id)` to `tasks` and
+    `labels`, and re-keys the references as `(workspace_id, task_id)` and
+    `(workspace_id, label_id)`. `generate` then warns about nothing. The
+    backfill was checked on a copy of the dogfood database holding old-shape
+    comments and links.
+  - **Code:** `src/tenancy.ts` is down to the `Session` type, which carries
+    `db: ScopedClient<Models>` from `authorize`. Every route runs on it. Task
+    routes address by `{ number }` alone, so the find-then-write steps are gone.
+    A comment connects its task by number through the scope. `seed.ts` resets
+    through `$unscoped`, creates each workspace there, and writes the rest
+    through a `$scope` per workspace, label links and a comment included.
+  - **Drive:** a new step: a comment is stamped with its workspace, and another
+    workspace's task number is a 404.
+  - **README:** "Multi-tenancy, through tenant scopes" says what replaced the
+    helpers.
+  - **Found:** B312 (the seed's first label link was refused), and B314 (the
+    re-pulled base file was not fmt-clean). Then B316 and B317, filed open.
+  - **Verified on the pinned v0.16.0:** a database built from empty, `check`
+    (tsc + `generate --check`), the seed, and `pnpm run drive` (relay, two
+    instances, every assertion). The blog example's `check` and `start` passed
+    on the same pin.
+
 ## Found shipping v0.16.0 (2026-10-06; landed 2026-10-06)
 
 The user decided against an eighteenth assessment round and asked to ship
