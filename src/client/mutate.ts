@@ -339,11 +339,15 @@ function partitionData(
         },
       );
       // Re-pointing the tenant column through its relation would move the
-      // row to another tenant (specs/tenant-scopes.md "Payloads").
+      // row to another tenant (specs/tenant-scopes.md "Payloads"). A
+      // composite key that carries the tenant column beside others
+      // ((workspace_id, task_id) → tasks) re-points the others, and the
+      // statement checks the row it names is in the row's own tenant
+      // (`moveGuard`, B312).
       if (
         verb === 'update' && relation.kind === 'belongsTo' &&
         (value as Rec).connect !== undefined &&
-        relation.pairs.some(([local]) => local === model.meta.tenant)
+        relation.pairs.every(([local]) => local === model.meta.tenant)
       ) {
         throw new CosmoError({
           reason: 'invalid-query',
@@ -353,7 +357,9 @@ function partitionData(
         });
       }
       // From the parent's side too: linking or unlinking a child through a
-      // key that holds the child's tenant column moves the child.
+      // key that is the child's tenant column moves the child. Through a
+      // composite key the link writes the other columns, and the statement
+      // checks the child is in the parent's tenant (B312).
       const child = modelOf(ctx, relation.target).meta.tenant;
       const linking = ['connect', 'set', 'disconnect'].find((op) =>
         (value as Rec)[op] !== undefined
@@ -361,7 +367,7 @@ function partitionData(
       if (
         relation.kind !== 'belongsTo' && relation.through === undefined &&
         linking !== undefined && child !== undefined &&
-        relation.pairs.some(([, targetProp]) => targetProp === child)
+        relation.pairs.every(([, targetProp]) => targetProp === child)
       ) {
         throw new CosmoError({
           reason: 'invalid-query',
@@ -521,6 +527,34 @@ function tenantGuard(
   label: string,
 ): Fragment {
   return raiseUnless(ctx, ctx.sql`${value} = ${scope}`, `tenant:${label}`);
+}
+
+/** Two sources of one column must agree (B312): composite foreign keys that
+ * share it — a join row's (workspace_id, task_id) → tasks and
+ * (workspace_id, label_id) → labels — or the tenant column written beside
+ * one. The column is written from the first source; a source that found no
+ * row is its own op's to report, so a null on either side holds.
+ * `label` is `<model>.<prop>:<first source>:<second source>`. */
+function agreeGuard(
+  ctx: Ctx,
+  first: Fragment,
+  second: Fragment,
+  label: string,
+): Fragment {
+  return raiseUnless(
+    ctx,
+    ctx.sql`(${first} is null or ${second} is null or ${first} = ${second})`,
+    `agree:${label}`,
+  );
+}
+
+/** A link through a composite key that carries the tenant column writes the
+ * key's other columns and leaves the tenant column as it is (B312), so the
+ * row it names must be in the same tenant: `mismatch` selects a linked pair
+ * whose tenants differ. Uncorrelated, so Postgres runs it once and never
+ * against a row the write does not address. */
+function moveGuard(ctx: Ctx, mismatch: Fragment, label: string): Fragment {
+  return raiseUnless(ctx, ctx.sql`not exists (${mismatch})`, `move:${label}`);
 }
 
 /** True when `holds`; otherwise the statement raises the `cosmo:<marker>`
@@ -954,7 +988,9 @@ function createChain(
   ];
 
   // belongsTo halves feed the root's FK columns.
-  const fkValues: [string, Fragment][] = [];
+  // [local prop, value, the relation it came from, whether that key is
+  // composite]
+  const fkValues: [string, Fragment, string, boolean][] = [];
   for (const [prop, relation, op] of partition.relations) {
     if (relation.kind !== 'belongsTo') continue;
     const target = modelOf(ctx, relation.target);
@@ -990,10 +1026,12 @@ function createChain(
       );
     for (const [localProp, targetProp] of relation.pairs) {
       fkValues.push([
-        columnOf(model, localProp).column,
+        localProp,
         sql`(select ${ident(sql, columnOf(target, targetProp).column)} from ${
           ident(sql, source)
         })`,
+        prop,
+        relation.pairs.length > 1,
       ]);
     }
   }
@@ -1011,16 +1049,60 @@ function createChain(
       }),
     );
   }
-  for (const [column, value] of fkValues) {
-    if (columns.includes(column)) {
+  // Where each column's value came from: a relation's name, or undefined
+  // for the payload's own scalar. Composite keys may share a column (the
+  // tenant column of a join row's two keys): it is written from the first
+  // source and every later one must agree (B312). The payload's own value
+  // beside a relation is refused (B295), but for the tenant column beside a
+  // composite key, which names the row's tenant as well as the reference.
+  const sources = new Map<string, string | undefined>(
+    partition.scalars.map((
+      [prop],
+    ) => [columnOf(model, prop).column, undefined]),
+  );
+  const tenantColumn = model.meta.tenant === undefined
+    ? undefined
+    : columnOf(model, model.meta.tenant).column;
+  const share = (
+    prop: string,
+    value: Fragment,
+    source: string,
+    composite: boolean,
+    conflict: string,
+  ): void => {
+    const column = columnOf(model, prop).column;
+    const index = columns.indexOf(column);
+    if (index === -1) {
+      columns.push(column);
+      values.push(value);
+      sources.set(column, source);
+      return;
+    }
+    const first = sources.get(column);
+    if (first === undefined && !(composite && column === tenantColumn)) {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          `cosmo: ${model.key} create sets column '${column}' both directly and through a relation`,
+          `cosmo: ${model.key} create sets column '${column}' ${conflict}`,
       });
     }
-    columns.push(column);
-    values.push(value);
+    guards.push(
+      agreeGuard(
+        ctx,
+        values[index],
+        value,
+        `${model.key}.${prop}:${first ?? `data.${prop}`}:${source}`,
+      ),
+    );
+  };
+  for (const [prop, value, source, composite] of fkValues) {
+    share(
+      prop,
+      value,
+      source,
+      composite,
+      'both directly and through a relation',
+    );
   }
   for (
     const [column, value] of armStamps(
@@ -1036,19 +1118,14 @@ function createChain(
   }
   parents.forEach((parent, index) => {
     for (const [childProp, parentProp] of parent.pairs) {
-      const column = columnOf(model, childProp).column;
-      if (columns.includes(column)) {
-        throw new CosmoError({
-          reason: 'invalid-query',
-          message:
-            `cosmo: ${model.key} create sets column '${column}' both directly and through its parent relation`,
-        });
-      }
-      columns.push(column);
-      values.push(
+      share(
+        childProp,
         sql`p${sql.unsafe(String(index))}.${
           ident(sql, columnOf(parent.model, parentProp).column)
         }`,
+        parent.model.key,
+        parent.pairs.length > 1,
+        'both directly and through its parent relation',
       );
     }
   });
@@ -1282,6 +1359,61 @@ function childStamp(
   return stampOf(label, relation.arm === undefined ? [] : [relation.arm]);
 }
 
+/** The child's foreign-key assignments for a has* link: each key column ←
+ * the parent's. A composite key's tenant column is left as it is — rows do
+ * not move between tenants — and `childMoveGuards` checks it (B312). */
+function childSets(
+  ctx: Ctx,
+  parentModel: RuntimeModel,
+  relation: RuntimeRelation,
+  target: RuntimeModel,
+  parentCte: string,
+): Fragment[] {
+  const { sql } = ctx;
+  return relation.pairs
+    .filter(([, targetProp]) => targetProp !== target.meta.tenant)
+    .map(([localProp, targetProp]) =>
+      sql`${ident(sql, columnOf(target, targetProp).column)} = (select ${
+        ident(sql, columnOf(parentModel, localProp).column)
+      } from ${ident(sql, parentCte)})`
+    );
+}
+
+/** The guard a has* link through a composite key carrying the child's
+ * tenant column needs (B312): no child the link addresses is in another
+ * tenant than the parent. None when the key leaves the tenant column out. */
+function childMoveGuards(
+  ctx: Ctx,
+  parentModel: RuntimeModel,
+  relation: RuntimeRelation,
+  target: RuntimeModel,
+  parentCte: string,
+  addressed: (scope: Scope) => Fragment[],
+  label: string,
+): Fragment[] {
+  const { sql } = ctx;
+  const pair = relation.pairs.find(([, targetProp]) =>
+    targetProp === target.meta.tenant
+  );
+  if (pair === undefined) return [];
+  const scope = newScope(ctx, target);
+  return [
+    moveGuard(
+      ctx,
+      sql`select 1 from ${
+        tableRef(ctx, target.meta.schema, target.meta.table)
+      } as ${ident(sql, scope.alias)} where ${
+        joinFragments(ctx, addressed(scope), ' and ')
+      } and ${ident(sql, scope.alias)}.${
+        ident(sql, columnOf(target, pair[1]).column)
+      } is distinct from (select ${
+        ident(sql, columnOf(parentModel, pair[0]).column)
+      } from ${ident(sql, parentCte)})`,
+      label,
+    ),
+  ];
+}
+
 /** `UPDATE target SET fk = parent.pk WHERE unique AND live` — the to-many /
  * hasOne connect (attach an existing row by re-pointing its FK). */
 function connectByFk(
@@ -1299,14 +1431,25 @@ function connectByFk(
 ): string {
   const { sql } = ctx;
   const scope = newScope(ctx, target);
-  const sets = relation.pairs.map(([localProp, targetProp]) =>
-    sql`${ident(sql, columnOf(target, targetProp).column)} = (select ${
-      ident(sql, columnOf(parentModel, localProp).column)
-    } from ${ident(sql, parentCte)})`
+  const sets = childSets(ctx, parentModel, relation, target, parentCte);
+  const addressed = (scope: Scope): Fragment[] => {
+    const preds = [uniquePredicate(ctx, scope, where, whereAt)];
+    const soft = visibilityPredicate(ctx, scope, {});
+    if (soft !== undefined) preds.push(soft);
+    return preds;
+  };
+  const preds = addressed(scope);
+  preds.push(
+    ...childMoveGuards(
+      ctx,
+      parentModel,
+      relation,
+      target,
+      parentCte,
+      addressed,
+      label,
+    ),
   );
-  const preds: Fragment[] = [uniquePredicate(ctx, scope, where, whereAt)];
-  const soft = visibilityPredicate(ctx, scope, {});
-  if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
   // No parent row, no attach: the FK would be set to NULL.
   const parent = sql`exists (select 1 from ${ident(sql, parentCte)})`;
@@ -1725,16 +1868,17 @@ function connectOrCreateByFk(
   // connect-or-create: try the FK update; when nothing matched, insert the
   // child attached to the root.
   const scope = newScope(ctx, target);
-  const sets = relation.pairs.map(([localProp, targetProp]) =>
-    sql`${ident(sql, columnOf(target, targetProp).column)} = (select ${
-      ident(sql, columnOf(model, localProp).column)
-    } from ${ident(sql, root)})`
+  const sets = childSets(ctx, model, relation, target, root);
+  const addressed = (scope: Scope): Fragment[] => {
+    const preds = [uniquePredicate(ctx, scope, connect.where, at.where)];
+    const soft = visibilityPredicate(ctx, scope, {});
+    if (soft !== undefined) preds.push(soft);
+    return preds;
+  };
+  const preds = addressed(scope);
+  preds.push(
+    ...childMoveGuards(ctx, model, relation, target, root, addressed, label),
   );
-  const preds: Fragment[] = [
-    uniquePredicate(ctx, scope, connect.where, at.where),
-  ];
-  const soft = visibilityPredicate(ctx, scope, {});
-  if (soft !== undefined) preds.push(soft);
   connectArm(ctx, target, scope, relation, sets, preds);
   preds.push(sql`exists (select 1 from ${ident(sql, root)})`);
   const updated = addCte(
@@ -1943,7 +2087,8 @@ function mutateRows(
 
   // belongsTo ops inside update data: `connect` re-points the root's own FK
   // (a parent SET); the bare payload updates the related row (after sel).
-  const fkSets: [string, Fragment][] = [];
+  // [column, value, the relation it came from]
+  const fkSets: [string, Fragment, string][] = [];
   const bareBelongsTo: [string, RuntimeRelation, Rec][] = [];
   const guards: Fragment[] = [];
 
@@ -2069,12 +2214,45 @@ function mutateRows(
         [sql`exists (select 1 from ${ident(sql, sel)})`],
       );
       for (const [localProp, targetProp] of relation.pairs) {
-        fkSets.push([
-          columnOf(model, localProp).column,
-          sql`(select ${ident(sql, columnOf(target, targetProp).column)} from ${
-            ident(sql, resolved)
-          })`,
-        ]);
+        const column = columnOf(model, localProp).column;
+        const targetColumn = ident(sql, columnOf(target, targetProp).column);
+        // A composite key's tenant column stays as it is; the row it now
+        // names must be in this row's tenant (B312). A key that is the tenant
+        // column alone was refused at intake.
+        if (localProp === model.meta.tenant) {
+          const [row, linked] = [nextAlias(ctx, 'm'), nextAlias(ctx, 'l')];
+          guards.push(
+            moveGuard(
+              ctx,
+              sql`select 1 from ${ident(sql, sel)} as ${ident(sql, row)}, ${
+                ident(sql, resolved)
+              } as ${ident(sql, linked)} where ${
+                ident(sql, linked)
+              }.${targetColumn} is distinct from ${ident(sql, row)}.${
+                ident(sql, column)
+              }`,
+              `${model.key}.${prop}`,
+            ),
+          );
+          continue;
+        }
+        const value = sql`(select ${targetColumn} from ${
+          ident(sql, resolved)
+        })`;
+        // Composite keys sharing a column: set once, the rest agree (B312).
+        const prior = fkSets.find(([set]) => set === column);
+        if (prior !== undefined) {
+          guards.push(
+            agreeGuard(
+              ctx,
+              prior[1],
+              value,
+              `${model.key}.${localProp}:${prior[2]}:${prop}`,
+            ),
+          );
+          continue;
+        }
+        fkSets.push([column, value, prop]);
       }
     } else {
       bareBelongsTo.push([prop, relation, entry]);
@@ -3004,9 +3182,13 @@ function detachChildren(
 ): void {
   const { sql } = ctx;
   const scope = newScope(ctx, target);
-  const sets = relation.pairs.map(([, targetProp]) =>
-    sql`${ident(sql, columnOf(target, targetProp).column)} = null`
-  );
+  // A composite key's tenant column stays: the child keeps its tenant, and
+  // the key's other columns going null detach it (B312).
+  const sets = relation.pairs
+    .filter(([, targetProp]) => targetProp !== target.meta.tenant)
+    .map(([, targetProp]) =>
+      sql`${ident(sql, columnOf(target, targetProp).column)} = null`
+    );
   const cte = addCte(
     ctx,
     chain,

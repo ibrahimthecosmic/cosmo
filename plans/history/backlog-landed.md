@@ -9,6 +9,101 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found shipping v0.16.0 (2026-10-06; landed 2026-10-06)
+
+The user decided against an eighteenth assessment round and asked to ship
+v0.16.0 (2026-10-06). The release ritual found three things before the tag:
+`pg-matrix` and CI ran rounds 15–17 for the first time, and B280 moved
+`examples/tasks` onto tenant scopes against the release candidate. The user
+chose to fix all three before tagging.
+
+### B312 — writes over composite keys that share a column were refused (landed 2026-10-06)
+
+- **Where from:** B280. The example's migration keys `comments` and
+  `task_labels` by `(workspace_id, task_id) → tasks (workspace_id, id)` and
+  `(workspace_id, label_id) → labels (workspace_id, id)`, the shape
+  `docs/tenancy.md` recommends and B283's `generate` warning asks for. The
+  seed's first label link failed:
+  `taskLabel create sets column 'workspace_id' both
+  directly and through its parent relation`.
+- **What a user hit:** a probe of every write over those keys:
+  - **Two sources of one column:** a join row's two keys both set
+    `workspace_id`. A through `connect` / `create` / `set` from either side, and
+    `taskLabel.create` naming both parents, were refused on every client, scoped
+    or not. Any two composite keys sharing a column hit it, tenant or not; in an
+    update the second assignment would have reached Postgres as "multiple
+    assignments to the same column".
+  - **The tenant column in a key:**
+    `comment.update({ data: { Task: { connect }
+    } })` was refused as
+    re-pointing the tenant column, although a scoped connect can only find a
+    task of the comment's own workspace. From the task's side,
+    `Comments: { connect | set | disconnect }` was refused the same way.
+  - **Held:** creating a comment by `Task: { connect }`, nested creates, scalar
+    keys (a foreign one is the composite foreign key's `ForeignKeyError`).
+- **Fix** (`src/client/mutate.ts`):
+  - **One column, several sources:** written once, from the first, and every
+    later source carries an agreement guard inside the statement (`agreeGuard`,
+    marker `agree:`). A null side holds, so a connect's miss stays that op's
+    error. In a create, `share()` takes the payload's scalars, the `belongsTo`
+    connects and the nested-create parents. In an update, the root's `connect`s
+    set a shared column once.
+  - **Direct value beside a key:** still refused (B295), except the tenant
+    column beside a composite key, which names the row's tenant as well as the
+    reference.
+  - **Tenant column in a composite key:** a link leaves it as it is and writes
+    the key's other columns. A `moveGuard` (marker `move:`) checks the linked
+    rows are in one tenant. It is uncorrelated, over `sel` and the resolved
+    connect (or the target table and the parent CTE from the parent's side), so
+    Postgres runs it once, never on a row the write does not address. In a scope
+    it always holds. Through `$unscoped`, a link to another tenant's row raises
+    "links a row of another tenant" and writes nothing. A `disconnect` nulls the
+    key's other columns.
+  - **Still refused before SQL:** a key that is the tenant column alone, which
+    can only move the row.
+  - `src/client/execute.ts` maps both markers to `invalid-query` errors.
+- **Pins:** `tests/integration/tenant_composite_test.ts` covers composite keys
+  in a scope, re-pointing from both sides, every cross-tenant link through
+  `$unscoped` refused with nothing written, and two keys sharing a non-tenant
+  `org` column. Against the unfixed source, 4 of its 6 steps fail.
+- **Docs:** `specs/tenant-scopes.md` ("Composite keys carrying the tenant
+  column") and `docs/tenancy.md`.
+
+### B313 — the standby e2e could not run in CI (landed 2026-10-06)
+
+- **What happened:** B299 put a streaming standby in CI and `pg-matrix`, but
+  round 17 was merged without a push, so neither ran until the v0.16.0 push.
+  Then two faults in `.github/start-standby.sh` showed:
+  - **PG 13:** the script appended `host replication all all scram-sha-256` to
+    `pg_hba.conf`. PG 13 stores the password as md5 by default, so
+    `pg_basebackup` failed authentication and the job failed before the suite.
+  - **Every major in CI:** the standby published on a port Docker chose
+    (`127.0.0.1::5432`). `docker restart` re-picks such a port (seen: 32768 →
+    32769). The B299 step restarts the standby to freeze replay at a recovery
+    target, then polled the old port until "timed out: the standby pauses at the
+    target". The B301 step after it got `ECONNREFUSED`. Locally the port is
+    fixed (5436), so it never showed.
+- **Fix:** the replication line takes the method of the image's own
+  `host all all all` line (`md5` on 13, `scram-sha-256` from 14). With
+  `STANDBY_PORT=0` the script takes a free port up front and publishes it fixed.
+- **Verified:** a PG 13 pair started by the scripts. The standby comes up and
+  `standby_test.ts` passes; its B299 step skips below PG 15. A PG 18 pair still
+  gets `scram-sha-256`.
+
+### B314 — `pull` wrote a column line `deno fmt` rewraps (landed 2026-10-06)
+
+- **Where from:** B280's re-pull. With three unique groups on
+  `labels.workspace_id`, the `Tenant<Unique<…>>` stack ran past 80 columns
+  inside its one break. `wrapPropType` broke only the outermost type args, and
+  `deno fmt --check` failed on the generated `models.base.ts`. The same pull
+  listed `'workspaceId'` twice in a through relation's key union, once from each
+  of the join row's keys.
+- **Fix** (`src/cli/emit.ts`): each type arg that still runs past 80 columns
+  breaks again, as dprint does. A union goes one member a line, a `Tag<…>` at
+  its own args. Relation key unions are deduplicated.
+- **Pins:** `tests/unit/emit_test.ts` checks three stacks against `deno fmt`'s
+  own output.
+
 ## Found gating the seventeenth round (2026-10-06; landed 2026-10-06)
 
 ### B311 — `suppress_test`'s first step retried a write and leaked on failure (landed 2026-10-06)

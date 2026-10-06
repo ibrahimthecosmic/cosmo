@@ -656,7 +656,9 @@ function renderRelation(
   rel: DerivedRelation,
   _model: string,
 ): { lines: string[]; imports: string[]; modelRefs: string[] } {
-  const quote = (props: string[]) => props.map(stringLiteral).join(' | ');
+  // Once each: a join row's two composite keys share a column (B312).
+  const quote = (props: string[]) =>
+    [...new Set(props)].map(stringLiteral).join(' | ');
   const targetBase = `${rel.target}Base`;
   const modelRefs = [targetBase];
   const imports: string[] = [];
@@ -724,29 +726,53 @@ function renderRelation(
 }
 
 /** Wrap an over-long column line the way dprint does: break the outermost
- * type args. */
-function wrapPropType(prop: string, type: string): string[] {
+ * type args, then each arg that still runs past 80 columns (B314). */
+export function wrapPropType(prop: string, type: string): string[] {
   // A line only runs past 80 columns through a tag stack: a bare carrier
   // after a 63-character identifier (Postgres's maximum) still fits, so the
   // outermost type is always `Tag<…>`.
   const match = /^([A-Za-z]+)<(.+)>$/.exec(type) as RegExpExecArray;
-  const args = splitTopLevel(match[2]);
   return [
     `  ${prop}: ${match[1]}<`,
-    ...args.map((arg, i) => `    ${arg}${i < args.length - 1 ? ',' : ''}`),
+    ...argLines(match[2], '    '),
     `  >;`,
   ];
 }
 
-/** Split `a, b<c, d>, e` at top-level commas. */
-function splitTopLevel(text: string): string[] {
+/** Type args one a line at `indent`, each broken again where it runs past
+ * 80 columns: a union one member a line, a `Tag<…>` at its own args. */
+function argLines(text: string, indent: string): string[] {
+  const args = splitTopLevel(text);
+  return args.flatMap((arg, i) => {
+    const comma = i < args.length - 1 ? ',' : '';
+    if (`${indent}${arg}${comma}`.length <= 80) {
+      return [`${indent}${arg}${comma}`];
+    }
+    const members = splitTopLevel(arg, '|');
+    if (members.length > 1) {
+      return members.map((member, j) =>
+        `${indent}| ${member}${j === members.length - 1 ? comma : ''}`
+      );
+    }
+    // Neither a union nor short: a tag stack, as at the top.
+    const inner = /^([A-Za-z]+)<(.+)>$/.exec(arg) as RegExpExecArray;
+    return [
+      `${indent}${inner[1]}<`,
+      ...argLines(inner[2], `${indent}  `),
+      `${indent}>${comma}`,
+    ];
+  });
+}
+
+/** Split `a, b<c, d>, e` at top-level commas (or another separator). */
+function splitTopLevel(text: string, separator = ','): string[] {
   const parts: string[] = [];
   let depth = 0;
   let current = '';
   for (const char of text) {
     if (char === '<' || char === '{') depth++;
     if (char === '>' || char === '}') depth--;
-    if (char === ',' && depth === 0) {
+    if (char === separator && depth === 0) {
       parts.push(current.trim());
       current = '';
     } else {

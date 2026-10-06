@@ -202,10 +202,24 @@ type UnscopedClient<M, L> = BaseClient<M, L> & RootMembers<M, L>;
   copied from a row of the same tenant). `$unscoped` requires it — refused
   before SQL when absent, instead of a `NotNullViolationError`.
 - **`UpdatePayload`**: the tenant key omitted, and refused at runtime for an
-  untyped payload. A to-one relation write that would move the row — `connect` /
-  `disconnect` / `create` on a `BelongsTo` whose foreign key includes the tenant
-  column (`task.update({ data: { Workspace: { connect } } })`) — is refused
-  before SQL on every client.
+  untyped payload. A relation write whose key _is_ the tenant column would move
+  the row — `connect` on a `BelongsTo` keyed by it
+  (`task.update({ data: { Workspace: { connect } } })`), or `connect` / `set` /
+  `disconnect` from the parent's side of one — and is refused before SQL on
+  every client.
+- **Composite keys carrying the tenant column** (B312) —
+  `(workspace_id, task_id) → tasks (workspace_id, id)`, the shape B283's warning
+  asks for — re-point their other columns and leave the tenant column as it is:
+  the statement carries a guard that every row a link names is in the linked
+  row's tenant (`mutate.ts#moveGuard`). In a scope it always holds, since a
+  connect finds only the scope's rows; through `$unscoped`, a link to another
+  tenant's row raises ("links a row of another tenant") and nothing is written.
+  A `disconnect` nulls the key's other columns. A join row's two composite keys
+  share the tenant column: it is written once, from the first, and the other
+  must agree (`mutate.ts#agreeGuard`) — as must any column two keys share,
+  tenant or not. The tenant column named beside a composite key on a create is a
+  third source under the same rule; beside a single-column key it is still
+  refused (B295).
 
 ### Runtime — one choke point (`src/client/context.ts`)
 
