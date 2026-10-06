@@ -416,7 +416,7 @@ test('replicas: a node promoted beside the primary is parked, warned once, and r
   const warnings: string[] = [];
   const r = new ReplicaRouter(
     [{ sql: stub, owned: true }],
-    { cooldown: 20 },
+    { cooldown: 200 },
     {
       primary: identified(() => PRIMARY),
       warn: (code, text) => warnings.push(`${code}: ${text}`),
@@ -434,15 +434,17 @@ test('replicas: a node promoted beside the primary is parked, warned once, and r
     warnings[0],
   );
   // Checked again only after a cooldown, and still diverged: no new warning.
+  // The cooldown is wide enough that a loaded runner's `settle` stays inside
+  // it (20 ms failed once on CI, B315).
   assertEq(stub.checks, 1, 'one check per cooldown');
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await new Promise((resolve) => setTimeout(resolve, 250));
   r.pick();
   await settle();
   assertEq(stub.checks, 2, 'rechecked');
   assertEq(warnings.length, 1, 'warned once');
   // Rebuilt as a standby: back in rotation.
   self = { recovery: true, system: '7', timeline: null };
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await new Promise((resolve) => setTimeout(resolve, 250));
   r.pick();
   await settle();
   assertEq(r.pick()?.index, 0, 'a standby again');

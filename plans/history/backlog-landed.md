@@ -12,10 +12,10 @@ current contract.
 ## Found shipping v0.16.0 (2026-10-06; landed 2026-10-06)
 
 The user decided against an eighteenth assessment round and asked to ship
-v0.16.0 (2026-10-06). The release ritual found three things before the tag:
+v0.16.0 (2026-10-06). The release ritual found four things before the tag:
 `pg-matrix` and CI ran rounds 15–17 for the first time, and B280 moved
 `examples/tasks` onto tenant scopes against the release candidate. The user
-chose to fix all three before tagging.
+chose to fix them before tagging.
 
 ### B312 — writes over composite keys that share a column were refused (landed 2026-10-06)
 
@@ -103,6 +103,24 @@ chose to fix all three before tagging.
   its own args. Relation key unions are deduplicated.
 - **Pins:** `tests/unit/emit_test.ts` checks three stacks against `deno fmt`'s
   own output.
+
+### B315 — two B301 tests failed on CI's first run of them (landed 2026-10-06)
+
+- **What happened:** with B313 in, the standby e2e passed on PG 13, 14, 16, 17
+  and 18 and on Node. Two B301 tests then failed once each:
+  - **Bun unit suite (`replicas_test.ts`, khidmat):** "one check per cooldown:
+    actual 2". The test ran a 20 ms cooldown. Under load the 5 ms `settle` took
+    longer than that, so the next `pick()` rightly checked again.
+  - **PG 15 e2e:** the promotion step's `select pg_promote()` failed with
+    "canceling statement due to conflict with recovery". It waits up to 60 s for
+    the promotion, holding a statement open on a node still replaying, and the
+    standby cancels conflicting statements after 1 s
+    (`max_standby_streaming_delay`).
+- **Fix:** both are test changes. The unit test runs a 200 ms cooldown with 250
+  ms waits. The e2e calls `pg_promote(wait => false)` and lets the existing
+  poll, which tolerates errors, wait for the promotion.
+- **Verified:** locally, the unit file on Deno and Bun, and `standby_test` on
+  Deno and Node (PG 18 pair). CI re-ran both before the tag.
 
 ## Found gating the seventeenth round (2026-10-06; landed 2026-10-06)
 
