@@ -249,7 +249,11 @@ test('read replicas against a real standby', async (t) => {
         await t.step(
           'a standby promoted beside the primary is parked and named (B301)',
           async () => {
-            await standby`select pg_promote()`;
+            // Signal and return: a `pg_promote()` that waits holds a
+            // statement open on a node still replaying, and a recovery
+            // conflict cancels it (seen on PG 15 in CI, B315). The poll
+            // below waits instead, and rides out a cancelled attempt.
+            await standby`select pg_promote(wait => false)`;
             promoted = true;
             await until('the standby leaves recovery', async () => {
               const [{ r }] = await standby`select pg_is_in_recovery() as r`;

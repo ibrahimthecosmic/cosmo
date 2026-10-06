@@ -31,11 +31,11 @@ released in v0.15.0. Tenant scopes (B260), the fifteenth round (tenant scopes
 attacked, job queues, the hot path under a profiler; B282–B289), the sixteenth
 (randomized writes, a team on one schema, observability in production;
 B290–B298) and the seventeenth (text beyond ASCII, time passing, a primary and a
-real standby; B299–B311), with what shipping it found (B312–B314), are released
+real standby; B299–B311), with what shipping it found (B312–B315), are released
 in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 `tests/unit/surface_test.ts`.
 
-- **Latest release:** v0.16.0 (2026-10-06; B260 and B282–B314, rounds fifteen to
+- **Latest release:** v0.16.0 (2026-10-06; B260 and B282–B315, rounds fifteen to
   seventeen and what shipping found). `CHANGELOG.md` is the record; it needs
   driver fork v3.8.14 and writes artifact format 3.
 - **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
