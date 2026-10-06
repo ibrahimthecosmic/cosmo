@@ -147,7 +147,7 @@ function checkOps(
 function checkPatches(
   patches: unknown,
   at: Path,
-): { path: string; value: unknown }[] {
+): { path: PatchSegment[]; value: unknown }[] {
   if (!Array.isArray(patches) || patches.length === 0) {
     throw new CosmoError({
       reason: 'invalid-query',
@@ -169,12 +169,29 @@ function checkPatches(
       });
     }
     const { path, value } = patch as { path: unknown; value: unknown };
-    if (typeof path !== 'string' || !path.startsWith('.')) {
+    if (Array.isArray(path)) {
+      if (
+        path.length === 0 ||
+        !path.every((segment) =>
+          typeof segment === 'string' ||
+          (typeof segment === 'number' && Number.isInteger(segment))
+        )
+      ) {
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: \`${
+            showPath([...entryAt, 'path'])
+          }\` must be a non-empty list of keys (strings) and array indexes (integers), got ${
+            JSON.stringify(path)
+          }`,
+        });
+      }
+    } else if (typeof path !== 'string' || !path.startsWith('.')) {
       throw new CosmoError({
         reason: 'invalid-query',
         message: `cosmo: \`${
           showPath([...entryAt, 'path'])
-        }\` must be a dotted Shape path starting with '.', got ${
+        }\` must be a dotted Shape path starting with '.', or a list of segments, got ${
           showValue(path)
         } — without the leading dot the patch replaces the whole document`,
       });
@@ -186,7 +203,25 @@ function checkPatches(
       });
     }
   });
-  return patches as { path: string; value: unknown }[];
+  return patches.map((patch) => ({
+    path: segmentsOf(patch.path),
+    value: patch.value,
+  }));
+}
+
+/** One step of a patch path: a key, or (a number) an array index. */
+type PatchSegment = string | number;
+
+/** A patch path as segments (B307). A list is taken as written — so a key
+ * holding a dot (`['com.example.flag']`) is one key, and a string key that
+ * looks like a number is an object key. The dotted spelling splits on every
+ * dot; a segment of digits there is an index (the type layer offers the
+ * dotted form only for keys with no dot that do not look like a number). */
+function segmentsOf(path: string | PatchSegment[]): PatchSegment[] {
+  if (Array.isArray(path)) return path;
+  return path.split('.').slice(1).map((segment) =>
+    /^-?\d+$/.test(segment) ? Number(segment) : segment
+  );
 }
 
 /** How a column's non-null plain value binds: `param` is the transform of
@@ -688,13 +723,13 @@ function jsonPatch(
   ctx: Ctx,
   column: ColumnMeta,
   current: Fragment,
-  patches: { path: string; value: unknown }[],
+  patches: { path: PatchSegment[]; value: unknown }[],
   at: Path,
 ): Fragment {
   const { sql } = ctx;
   let expr = column.pgType === 'json' ? sql`${current}::jsonb` : current;
   patches.forEach((patch, index) => {
-    const segments = patch.path.split('.').slice(1);
+    const segments = patch.path.map(String);
     const valueAt = [...at, 'patch', index, 'value'];
     const value = param(ctx, valueAt, patch.value, {
       transform: jsonParam(ctx, valueAt),
@@ -708,12 +743,13 @@ function jsonPatch(
     // `jsonb_set` creates only the last key: under a missing parent it
     // returns the document unchanged (B127). The path is shape-derived, so
     // every parent is an object or an array — create each missing one
-    // first, an array when the next segment is an index. The document is
-    // named once, in a sub-select, so the chain never repeats it.
+    // first, an array when the next segment is an index (a number: B307,
+    // where an object key '0' made its missing parent an array). The
+    // document is named once, in a sub-select, so the chain never repeats it.
     let set = sql`d`;
     for (let depth = 1; depth < segments.length; depth++) {
       const prefix = sql`${sql.array(segments.slice(0, depth))}::text[]`;
-      const empty = /^-?\d+$/.test(segments[depth])
+      const empty = typeof patch.path[depth] === 'number'
         ? sql`'[]'::jsonb`
         : sql`'{}'::jsonb`;
       set =

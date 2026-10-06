@@ -16,6 +16,7 @@ import {
   readFixtureSql,
   readSeedSql,
   runCli,
+  untilStreaming,
   withDatabase,
 } from './util.ts';
 
@@ -205,59 +206,64 @@ test('M6 emit suppression', async (t) => {
             }),
             'comments',
           );
-          const initial = await w.next('data');
-          assert(initial.args[0].data.length === 2, 'initial window');
-          assert(initial.args[1] === true, 'initial emit is settled');
+          try {
+            const initial = await w.next('data');
+            assert(initial.args[0].data.length === 2, 'initial window');
+            assert(initial.args[1] === true, 'initial emit is settled');
 
-          // The replication slot joins at the next transaction after it goes
-          // live — repeat a no-op write until a refresh statement is observed.
-          // The write is a same-value update: replication still delivers it,
-          // the equality index keeps the subscription (article_id = 1), the
-          // refresh runs — and the payload is byte-identical.
-          let mark = statements;
-          for (let attempt = 0; attempt < 30; attempt++) {
+            // One no-op write once the stream is live. A same-value update:
+            // replication still delivers it, the equality index keeps the
+            // subscription (article_id = 1), the refresh runs — and the payload
+            // is byte-identical. Not a retry loop: under load a retried write's
+            // late refresh landed in the next segment's count.
+            await untilStreaming(admin);
+            let mark = statements;
             await admin`update comments set content = content where id = 1`;
-            if (await refreshed(mark, 1, 400)) break;
+            assert(await refreshed(mark), 'the no-op write refreshed');
+            await w.quiet('data', 300, 'unchanged payload is not re-emitted');
+
+            // A real change emits (and re-arms the hash on the new payload)…
+            mark = statements;
+            await admin`insert into comments (user_id, article_id, content)
+                    values (2, 1, 'm6-changed')`;
+            const changed = await w.next('data');
+            assert(
+              changed.args[0].data.length === 3,
+              'changed payload emitted',
+            );
+            assert(changed.args[1] === true, 'settled');
+            assert(statements - mark === 1, 'one statement for the change');
+
+            // …after which the same no-op is silent again.
+            mark = statements;
+            await admin`update comments set content = content where id = 1`;
+            assert(await refreshed(mark), 'refresh ran after the second no-op');
+            await w.quiet('data', 300, 'still silent on unchanged payload');
+
+            // reload(): an explicit ask always answers, unchanged or not.
+            mark = statements;
+            w.sub.reload();
+            const reloaded = await w.next('data');
+            assert(reloaded.args[0].data.length === 3, 'reload re-answers');
+            assert(statements - mark === 1, 'reload is one statement');
+
+            // patch() with the same query: `patch` → `loading` → unconditional data.
+            w.sub.patch({ where: { articleId: 1 }, orderBy: { id: 'asc' } });
+            const patched = await w.next('data');
+            assert(
+              patched.args[0].data.length === 3,
+              'patch re-answers unchanged',
+            );
+            assert(
+              w.count('patch') === 1 && w.count('loading') >= 2,
+              'patch flow',
+            );
+          } finally {
+            // A failure above must not leave this subscription live: the
+            // twins step below would count its refresh (as one gate run did).
+            w.sub.destroy();
+            await admin`delete from comments where content = 'm6-changed'`;
           }
-          assert(statements > mark, 'the no-op write refreshed');
-          await w.quiet('data', 300, 'unchanged payload is not re-emitted');
-
-          // A real change emits (and re-arms the hash on the new payload)…
-          mark = statements;
-          await admin`insert into comments (user_id, article_id, content)
-                  values (2, 1, 'm6-changed')`;
-          const changed = await w.next('data');
-          assert(changed.args[0].data.length === 3, 'changed payload emitted');
-          assert(changed.args[1] === true, 'settled');
-          assert(statements - mark === 1, 'one statement for the change');
-
-          // …after which the same no-op is silent again.
-          mark = statements;
-          await admin`update comments set content = content where id = 1`;
-          assert(await refreshed(mark), 'refresh ran after the second no-op');
-          await w.quiet('data', 300, 'still silent on unchanged payload');
-
-          // reload(): an explicit ask always answers, unchanged or not.
-          mark = statements;
-          w.sub.reload();
-          const reloaded = await w.next('data');
-          assert(reloaded.args[0].data.length === 3, 'reload re-answers');
-          assert(statements - mark === 1, 'reload is one statement');
-
-          // patch() with the same query: `patch` → `loading` → unconditional data.
-          w.sub.patch({ where: { articleId: 1 }, orderBy: { id: 'asc' } });
-          const patched = await w.next('data');
-          assert(
-            patched.args[0].data.length === 3,
-            'patch re-answers unchanged',
-          );
-          assert(
-            w.count('patch') === 1 && w.count('loading') >= 2,
-            'patch flow',
-          );
-
-          w.sub.destroy();
-          await admin`delete from comments where content = 'm6-changed'`;
         },
       );
 

@@ -39,6 +39,13 @@ import {
 import { parseLsn } from './replicas.ts';
 import type { Warn } from './warnings.ts';
 import { captureContext } from '../runtime/async-context.ts';
+import {
+  clearInterval,
+  clearTimeout,
+  setInterval,
+  setTimeout,
+  wallNow,
+} from '../runtime/timers.ts';
 
 /** What the engine needs from a live subscription. The surface object owns
  * compilation and emission; the engine owns pacing and invalidation. */
@@ -1209,6 +1216,12 @@ export class LiveEngine {
   /** `$ready()` (B268): resolves once the stream is live — `admits()` —
    * opening it if nothing has yet; rejects when it cannot be opened, or
    * the engine is stopped. */
+  /** `$metrics().live.quietMs` (B306): the transport's silence, null with
+   * no stream yet (nothing subscribed, or the engine stopped). */
+  quietMs(): number | null {
+    return this.stopped ? null : this.options.transport.quietMs();
+  }
+
   ready(): Promise<void> {
     if (this.stopped) {
       return Promise.reject(
@@ -1489,12 +1502,17 @@ export class LiveEngine {
           else for (const key of relay.k) mark(buffer, relay.s, relay.n, key);
         }
       }
-      // Iterator end is COMMIT, so the fork has the commit LSN: a refresh
-      // answering these marks can prove a standby holds them
-      // (specs/read-replicas.md).
-      // deno-coverage-ignore-start -- `lsn` is null only on the fork's
+      // Iterator end is COMMIT, so the fork has the commit record's end: a
+      // refresh answering these marks can prove a standby holds them
+      // (specs/read-replicas.md). The end, not the start (`info.lsn`, B299):
+      // a standby reports `pg_last_wal_replay_lsn()` as the end of the last
+      // record it replayed, so one that replayed everything up to the commit
+      // record but not the commit itself reported exactly its start — and
+      // read as caught up while the rows were still invisible there. Relay
+      // frames carry the end already (relay/mod.ts).
+      // deno-coverage-ignore-start -- `end` is null only on the fork's
       // pre-commit paths, which never reach iterator end.
-      const lsn = info.lsn === null ? null : parseLsn(info.lsn);
+      const lsn = info.end === null ? null : parseLsn(info.end);
       // deno-coverage-ignore-stop
       for (const buffer of buffers.values()) {
         for (const [id, entry] of buffer) {
@@ -1507,7 +1525,7 @@ export class LiveEngine {
       // (specs/observability.md: `lagMs`).
       // deno-coverage-ignore-start -- `date` is null only on the fork's
       // pre-commit paths, which never reach iterator end.
-      if (info.date !== null) live.lagMs = Date.now() - info.date.getTime();
+      if (info.date !== null) live.lagMs = wallNow() - info.date.getTime();
       // deno-coverage-ignore-stop
     } catch {
       // Whole-transaction abort or connection loss: nothing committed —

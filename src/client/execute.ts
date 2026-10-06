@@ -29,6 +29,7 @@ import type { ReadCache } from './read-cache.ts';
 import { type Counters, poolMetrics } from './metrics.ts';
 import { isConnectionError, type ReplicaRouter } from './replicas.ts';
 import type { Verification } from './verify.ts';
+import { clearTimeout, monotonicNow, setTimeout } from '../runtime/timers.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -149,7 +150,7 @@ export async function runStatement<T extends unknown[]>(
   // one back. Not timed as part of the statement.
   if (core.verify?.open === false) await core.verify.ready;
   core.settings?.();
-  const started = performance.now();
+  const started = monotonicNow();
   let rows: T | undefined;
   let failed = false;
   let error: unknown;
@@ -235,7 +236,7 @@ function timing(
   statement: Fragment,
   dispatched: number,
 ): { durationMs: number; queuedMs: number } {
-  const settled = performance.now();
+  const settled = monotonicNow();
   const startedAt = (statement as unknown as { startedAt: number }).startedAt ||
     settled;
   return { durationMs: settled - startedAt, queuedMs: startedAt - dispatched };
@@ -455,7 +456,7 @@ export async function* runCursor(
   refuseEnded(core);
   if (core.verify?.open === false) await core.verify.ready;
   core.settings?.();
-  const started = performance.now();
+  const started = monotonicNow();
   let delivered = 0;
   let error: unknown;
   signal?.throwIfAborted();

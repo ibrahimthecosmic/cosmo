@@ -9,6 +9,534 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found gating the seventeenth round (2026-10-06; landed 2026-10-06)
+
+### B311 — `suppress_test`'s first step retried a write and leaked on failure (landed 2026-10-06)
+
+- **What happened:** the full `pnpm test` gating round 17 ran after a 17-minute
+  Deno coverage run on the same machine. On Node it failed two steps of
+  `suppress_test.ts`: "unchanged refresh runs its statement, emits nothing" on
+  "one statement for the change", and "riders and leaders suppress
+  independently" on "twins share one statement (got 2)". The file passed 3/3 on
+  its own on Node, and in every Deno run. B185's shape, one step earlier.
+- **Why:** two faults in the first step.
+  - It waited for the stream to join by repeating a no-op write up to 30 times,
+    giving each refresh 400 ms. Under load a refresh outran that, so the loop
+    wrote again. The earlier write's refresh ended the loop, and the retry's
+    refresh landed in the next segment's count.
+  - Its cleanup sat at its end. A failure left its subscription live, and the
+    twins step counted that subscription's refresh.
+- **Forced:** making the step throw at "one statement for the change" reproduced
+  the twins message exactly ("got 2"), on Node.
+- **Fix:** the step waits for a streaming walsender (`untilStreaming`, as
+  `live_test` does) and then writes once. Its body sits in a `try`/`finally`
+  that destroys the subscription and deletes the row it inserted. Forced again,
+  the failure stays in its own step and the twins step passes. Unforced: 3/3 on
+  Node, and green on Deno.
+
+## Text beyond ASCII, time passing, a primary and a replica (assessment 2026-10-06, seventeenth round; landed 2026-10-06)
+
+Three lenses, run inline. Probes are in `probe/round17/` (git-excluded). The
+scratch databases are `cosmo_probe_r17_*` on `cosmo-postgis` (PG 18). The
+replica lens ran on a throwaway pair: `r17-primary` (5440) and a streaming
+standby, `r17-standby` (5441), both `postgis/postgis:18-3.6`.
+
+- **Text beyond ASCII.** Every `String` operator, ordering, cursor walks in both
+  directions, `distinct` and `groupBy` were compared against hand-written SQL
+  (`text1.ts`). The rows covered ICU (`und-u-ks-level2` and `und`, both
+  nondeterministic), `tr-x-icu`, `C`, the en_US default and `citext`. The values
+  covered Turkish dotted/dotless i, `ß`/`SS`, NFC vs NFD, ligatures, titlecase
+  digraphs and emoji. Live queries and the read cache were checked against
+  case-different and normalization-different writes (`text_live.ts`). Then
+  LATIN1, WIN1252 and SQL_ASCII databases, and JSON keys.
+  - **Held:**
+    - every compiled comparison, `iEq`/`iContains`, `length`, ordering and
+      cursor walk agrees with Postgres, under every collation;
+    - live narrowing and read-cache invalidation stay sound on nondeterministic
+      columns, a domain over one, `citext`, `varchar` and `char(n)`;
+    - `varchar(n)` and `char(n)` count code points, as Postgres does;
+    - client-side reads and writes work on a LATIN1 / WIN1252 database;
+    - an invalid UTF-8 row in a SQL_ASCII database costs one stream outage, then
+      the stream recovers.
+  - **The yield:** `groupBy` on opaque columns (B302), JSON patch paths (B307),
+    lone surrogates (B308), case-insensitive operators under a nondeterministic
+    collation (B309), `pull` on a LATIN1 database (B310).
+- **Time passing.** Live queries and the read cache over queries that read the
+  database clock (`time1.ts`, `time2.ts`). Wall-clock steps under the read cache
+  (`time3.ts`). The client under Vitest's `vi.useFakeTimers()` and Deno's
+  `FakeTime` (`vt/`). Also where cosmo measures time, and `lagMs`.
+  - **Held:**
+    - relay HA judges peer health on the server's clock
+      (`now() −
+      state_change`), so host clock skew cannot split
+      leadership;
+    - `$sql` reads bypass the read cache;
+    - the server `TimeZone` was already covered (B107, B138, B212) and was not
+      re-run.
+  - **The yield:** fake timers (B300), the clock in a query (B303), durations on
+    the wall clock (B305), `lagMs` (B306).
+- **A primary and a replica.** `connection: { primary, replicas }` against a
+  real streaming standby (`rep/`). Lag was made with `pg_wal_replay_pause()`.
+  The standby was frozen exactly before a commit record with
+  `recovery_target_lsn` (`inclusive = off`). Recovery conflicts were made with
+  `max_standby_streaming_delay = 1s`. Then a promotion while the primary was
+  still up.
+  - **Held:**
+    - plain reads route to the standby;
+    - `$primary` reads its own writes;
+    - a live refresh waits on the replay LSN and falls back to the primary
+      inside `lsnTimeout`;
+    - `lsnFallbacks` counts the fallback.
+  - **The yield:** the barrier one record early (B299), promotion (B301),
+    recovery conflicts (B304).
+  - **Note:** until now the e2e suite has run replicas only against a primary
+    listed as a replica (`replicas_test.ts`), so nothing had read a real
+    standby.
+
+### B299 — a live refresh can read a standby that has not replayed its cause's commit (landed 2026-10-06)
+
+- **Where from:** the replica lens (`probe/round17/rep/r2.ts`).
+- **What a user hits:** the barrier is `info.lsn` from the fork, the commit
+  record's _start_ LSN (`live.ts`, "Iterator end is COMMIT"). The standby
+  reports `pg_last_wal_replay_lsn()`, which is the _end_ of the last record it
+  replayed. A standby that has replayed everything up to the commit record, but
+  not the commit itself, reports exactly the commit's start LSN.
+  `replicas.ts#caughtUp` (`replayed >= barrier`) calls that caught up.
+  Reproduced on PG 18:
+  - The standby was frozen just before the commit of `insert … (400)` with
+    `recovery_target_lsn = <commit start>`.
+  - It reported `pg_last_wal_replay_lsn() = 0/9000358`, the commit's start.
+  - `ReplicaRouter#pickFor(0/9000358)` returned the standby, where
+    `count(*) where id = 400` was 0.
+
+  A live refresh landing there emits the rows from before the change, then sits
+  quiet until an unrelated write. That is the silent staleness
+  `read-replicas.md` exists to rule out. In normal streaming the window opens
+  whenever the standby has received WAL up to a commit's start but not the
+  commit record itself: earlier records flushed by the WAL writer or another
+  commit, with the commit's own bytes still in flight when cosmo polls.
+
+  Relay mode is not affected: its frames carry `info.end` (`relay/mod.ts`).
+- **Candidate fix:** key the barrier on the commit's end LSN, `info.end`. Then
+  `replayed >= end` holds only once the commit record is replayed.
+  `markMissed`'s `pg_current_wal_lsn()` is already an end position.
+  - **Pins:** a unit pin that the mark carries `end`. The e2e is a decision: CI
+    has no standby. `.github/start-postgres.sh` could start a second container
+    from a `pg_basebackup` of the first, and `replicas_test.ts` could gain a
+    real-standby step that freezes replay before a commit with
+    `recovery_target_lsn` (about 10 s of container work per run).
+- **Decision for the user:** add a real standby to CI (and to the `pg-matrix`),
+  or pin with the unit alone.
+- **Landed (2026-10-06):** decision (user): a real standby in CI and the
+  `pg-matrix`. The mark's barrier is `info.end` (`live.ts`, the consume path).
+  `.github/start-standby.sh` starts a `pg_basebackup` standby of the primary
+  `start-postgres.sh` started (a shared Docker network, a replication `pg_hba`
+  line, `max_standby_streaming_delay=1s`) and exports
+  `COSMO_TEST_STANDBY_{URL,CONTAINER,REBUILD}`; `ci.yml` (both e2e jobs) and
+  `pg-matrix.yml` run it and remove it with the primary.
+  `tests/integration/standby_test.ts` (skips without one) freezes the standby
+  with `recovery_target_lsn` at a commit found through `pg_walinspect` (PG 15+),
+  shows `pg_last_wal_replay_lsn()` equals the commit's start with the row
+  absent, and that `ReplicaRouter#pickFor` takes the start but not the end. Unit
+  pin: `live_engine_test.ts` "B299" (a mark's barrier is the end; fails on the
+  start). `read-replicas.md` spec and guide.
+
+### B300 — every cosmo call hangs under the test runners' fake timers (landed 2026-10-06)
+
+- **Where from:** the time lens (`probe/round17/vt/ft.test.ts`, `ft2.test.ts`,
+  `denofake.ts`).
+- **What a user hits:** a test that fakes the clock to exercise "the job becomes
+  due in an hour" hangs at its first database call. On Vitest 3,
+  `vi.useFakeTimers()` with its defaults fakes `setTimeout`, `setImmediate`,
+  `setInterval` and `Date`:
+  - `findMany`, `count`, `create` and `$transaction` hang, even on a pool warmed
+    before the timers were faked.
+  - The raw driver hangs the same way.
+
+  By API:
+  - Faking `setImmediate` alone hangs every query: the fork's `connection.js`
+    batches writes with `setImmediate(nextWrite)`.
+  - Faking `setTimeout` alone hangs every new connection
+    (`setTimeout(connect,
+    0)`).
+  - Deno's `FakeTime`: warm queries pass, a new connection hangs.
+
+  cosmo's own timers would stall next, even with the driver fixed:
+  - a live query's refresh window (`live.ts#schedule`, `setTimeout`);
+  - `loading` (`queueMicrotask`, which Jest fakes by default);
+  - the query timeout and `$disconnect`'s report.
+
+  `docs/testing.md` says nothing about fake timers.
+- **Candidate fix:** in the fork and in cosmo, take the timer functions once at
+  module load
+  (`const { setTimeout, clearTimeout, setImmediate } =
+  globalThis`), so a
+  runner that swaps the globals later cannot reach the driver's own scheduling.
+  Then a database call runs in real time while the test's code sees fake time.
+  cosmo's copies would live in one module (`src/runtime/timers.ts`).
+  - **Docs:** a "Fake timers" section in `docs/testing.md`. It covers what keeps
+    real time (the driver, live refresh windows, timeouts) and what follows the
+    fake clock: `Date.now()`, which `{ now: … }` does not use.
+  - **Pins:** a unit test that replaces the globals with inert fakes after
+    import and runs a query, a transaction and a live refresh. On Node also
+    under `@sinonjs/fake-timers`, which Vitest and Jest both use.
+- **Decision for the user:** confirm that database work keeps real time under a
+  faked clock. The alternative is documenting
+  `vi.useFakeTimers({ toFake: ['Date'] })`.
+- **Landed (2026-10-06):** decision (user): database work keeps real time. Fork
+  **v3.8.14** (tagged and pushed): `src/timers.js` takes `setTimeout`,
+  `setImmediate`, `setInterval`, their clears, `Date.now` and `performance.now`
+  at load; `connection.js`, `index.js` and `subscribe.js` schedule through it,
+  and the cf/deno transpilers skip their `setImmediate` polyfill import for a
+  module that imports it. cosmo's copies are `src/runtime/timers.ts`
+  (`setTimeout`, `setInterval`, `queueMicrotask`, their clears, `wallNow`,
+  `monotonicNow`), imported by every module that schedules. Pins: fork test
+  (inert timer globals: a query, a transaction, an idle-timeout reconnect; fails
+  without the fix), `tests/unit/clock_test.ts` (the copies run with the globals
+  faked), `tests/integration/fake_timers_test.ts` (`@sinonjs/fake-timers`, new
+  dev dependency, installed after load: reads, writes, a transaction and a live
+  refresh on Deno and Node; fails with cosmo's timers on the globals). Found on
+  the way: faking `nextTick` alone still hangs a Node query (Node's sockets) —
+  documented in `docs/testing.md` "Fake timers" (Jest fakes it by default;
+  Vitest does not).
+
+### B301 — a promoted standby keeps serving every read, silently (landed 2026-10-06)
+
+- **Where from:** the replica lens (`probe/round17/rep/r4.ts`).
+- **What a user hits:** `pg_promote()` on the standby while the primary stays
+  up, then five creates through cosmo:
+  - The primary holds 5 rows. Every ordinary read through cosmo returned 0, and
+    went on doing so.
+  - A row written to the promoted node was returned by `findOne`, while
+    `$primary` said null.
+  - `$metrics().replicas` showed only climbing `reads`, with no warning.
+
+  Live refreshes fall back correctly (the null replay LSN). Ordinary reads never
+  ask. `read-replicas.md` decided this ("No promotion detection — a promoted
+  standby is still a perfectly good read target"). That premise holds only when
+  the promoted node _is_ the primary cosmo writes to: a primary listed as a
+  replica by mistake, or a DNS switch. A node promoted beside a live primary has
+  forked history, through a failover drill, a split brain, or an orchestrator
+  promoting during a partition. Reading it is permanent divergence.
+- **Candidate fix:** when a replica answers `pg_is_in_recovery() = false` (the
+  poll already sees a null replay LSN), compare it with the primary. If its
+  `(system_identifier, timeline_id)` (`pg_control_system()`,
+  `pg_control_checkpoint()`) differs from the primary's, it is not the primary.
+  Then:
+  - park it until it is a standby again;
+  - warn once through `onWarning`;
+  - count it, as `$metrics().replicas.nodes[i].diverged`.
+
+  A node that matches the primary keeps today's behaviour (reads yes, barriers
+  no).
+
+  This needs an ordinary-read path that checks too: a cheap periodic
+  `pg_is_in_recovery()` per node, at most one per `cooldown`, piggybacked on
+  selection.
+- **Decision for the user:** reopen the closed non-goal (park a diverged node),
+  or keep it and document the failure in `docs/read-replicas.md`.
+- **Landed (2026-10-06):** decision (user): park a diverged node (the closed
+  non-goal reopened). `ReplicaRouter` takes the primary and `warn`; selection
+  starts an identity check per node at most once per `cooldown` (parked and
+  diverged nodes too), and a null replay LSN forces one. The identity is
+  `pg_is_in_recovery()`, `pg_control_system().system_identifier` and the
+  timeline off `pg_walfile_name(pg_current_wal_lsn())` — not
+  `pg_control_checkpoint()`, which lags a fast promotion until its first
+  checkpoint; all executable by a plain role (probed). Out of recovery and the
+  same cluster + timeline as the primary: keeps serving. Otherwise `diverged`:
+  skipped, `replica-diverged` warned once, reported as `nodes[i].diverged`,
+  rejoined when a check finds it in recovery. A check that cannot be made
+  changes nothing. Pins: `replicas_test.ts` "B301" (park + one warning + rejoin,
+  the primary as a replica, a refused check, the forced check),
+  `standby_test.ts` (`pg_promote()` beside the primary; the file then rebuilds
+  the standby). `read-replicas.md` spec ("A replica that is not in recovery")
+  and guide.
+
+### B302 — `groupBy` on an opaque column: `orderBy` on it fails, and `citext` groups case-sensitively (landed 2026-10-06)
+
+- **Where from:** the text lens (`probe/round17/text3.ts`).
+- **What a user hits:** a column read through a cast (`citext`, `ltree`,
+  `hstore`, `inet`, `money`: every `Opaque` with `cast` or a text carrier) is
+  grouped by its text: `group by "t0"."c"::text`.
+  - **The crash:** `orderBy` on the grouped column orders by the bare column, so
+    `groupBy({ by: ['c'], orderBy: { c: 'asc' } })` fails with Postgres 42803
+    ("column t0.c must appear in the GROUP BY clause") on all five types.
+  - **The wrong groups:** grouping by text splits values the type deems equal.
+    Over `citext` values `Alice` / `alice` / `ALICE`, Postgres makes 1 group and
+    `findMany({ distinct: ['c'] })` returns 1 row, while `groupBy` returns 3.
+- **Candidate fix:** group by the column itself and cast only in the projection:
+  `select "t0"."c"::text … group by "t0"."c"`. `orderBy` and `having` then name
+  the grouped column. The text a group shows is then one member's spelling, as
+  with `distinct`.
+  - **Pins:** each opaque family with `orderBy` in `shapes_test.ts`, and the
+    `citext` case collision.
+- **Landed (2026-10-06):** an awaited `groupBy` groups a date-family or `opaque`
+  column by the column itself (`agg.ts#GROUPS_BY_COLUMN`) and keeps projecting
+  its text; geometry / geography / vector unchanged. Pins: `scalars_test.ts`
+  "B302" (`orderBy` on `citext` and `ltree`, `having` through the codec, a
+  `citext[]` case collision as one group agreeing with `distinct`; the first
+  failed with 42803 before). `aggregates.md` "Edge cases".
+
+### B303 — a query that reads the clock never refreshes as time passes (landed 2026-10-06)
+
+- **Where from:** the time lens (`probe/round17/time1.ts`, `time2.ts`).
+- **What a user hits:** queries that read the clock:
+  - a `$sql` fragment over `now()`, as in the queue guide's
+    `${col('runAt')} <= now()`;
+  - a view defined over `now()` (`due_job`);
+  - a `CustomSql` expression reading it (`isDue: run_at <= now()`).
+
+  Their answer changes with no write. Probed with a job scheduled 3 s ahead
+  (`runAt: { now: { plusMs: 3000 } }`):
+  - **Live:** a live `count` over the `$sql`, and one over the view, stayed at 0
+    after the job came due.
+  - **Read cache:** it served the view's count and the `CustomSql`'s
+    `isDue:
+    false` stale for the whole TTL. `$sql` reads bypass it.
+
+  Nothing in the docs says so:
+  - `raw-sql.md` explains `reads` for fragments over other tables but not the
+    clock;
+  - `queues.md` offers a live `count` as a wake-up. A natural edit adds the
+    `runAt` condition, which would never wake a worker for a delayed retry.
+- **Candidate fix:**
+  - **Docs, in any case:** `live-queries.md`, `read-cache.md`, `raw-sql.md` and
+    `queues.md` (with the `runAt` trap).
+  - **And, if wanted, a timer:** `subscribe: { every: ms }` re-runs a live query
+    on an interval as well as on change (emit suppression keeps an unchanged
+    result quiet).
+  - **And, if wanted, detection:** `pull` reads each view's function
+    dependencies (`pg_depend` from its rewrite rule to `now`,
+    `statement_timestamp`, `clock_timestamp`, `transaction_timestamp`, the
+    `current_date` / `current_time` / `localtime*` family) and records
+    `clock: true`. The read cache then refuses those models, and a live query
+    over one without `every` warns once. A `CustomSql` can declare `clock: true`
+    itself.
+- **Decision for the user:** docs only, docs + `every`, or docs + `every` +
+  detection.
+- **Landed (2026-10-06):** decision (user): docs + `every`, no detection.
+  `subscribe: { every: ms }` on every subscribing surface (`SubscribeKnob`,
+  `ListSubscribeKnob`): an unref'd interval in `BaseLive#start` that calls
+  `LiveEngine#markStale(id, null, false)` — the matview path, so it coalesces,
+  opens the throttle window and stays quiet when unchanged — cleared by
+  `destroy()`; a non-positive or non-finite value is refused at subscribe time.
+  Docs: `live-queries.md` "Queries over the clock", `read-cache.md` (the TTL is
+  the only end for a clock-reading view or `CustomSql`), `raw-sql.md` "A
+  predicate that reads the clock", `queues.md` (the `runAt` trap);
+  `subscriptions.md` spec. Pins: `clock_live_test.ts` (a row coming due over
+  `now()` is seen with no write, unchanged ticks stay quiet, a plain
+  subscription never hears; the refusal), `type-tests.ts` "B303".
+
+### B304 — a standby's recovery conflict reads as "retry the transaction", and does not fail over (landed 2026-10-06)
+
+- **Where from:** the replica lens (`probe/round17/rep/r3.ts`, with
+  `max_standby_streaming_delay = 1s`).
+- **What a user hits:** a replica read cancelled by replay is rejected as
+  `ConcurrencyError`, 40001, "transaction failed on a concurrent write
+  (serialization failure) — retry the transaction". The read was cancelled
+  either because a `VACUUM` removed rows its snapshot sees, or because an
+  `ALTER TABLE` needed its lock. Its cause, "canceling statement due to conflict
+  with recovery", is visible only in `cause`.
+  - The read was in no transaction, and nothing wrote concurrently from its
+    point of view.
+  - The failure belongs to the node, and the primary would have answered. But
+    `read-replicas.md` fails over only on connection-level errors ("A server
+    error never fails over … the same on every node"), and a recovery conflict
+    is the exception to that premise.
+- **Candidate fix:** classify the recovery-conflict SQLSTATEs on a statement a
+  replica served:
+  - 40001 / 40P01 with "conflict with recovery";
+  - 57P04 for a dropped database.
+
+  Retry such a statement once on the primary, as a failover (the node is not
+  parked: the conflict is the statement's, not the node's health). Count it as
+  `$metrics().replicas.conflicts`. If the retry also fails, the mapped error
+  names the conflict, not a transaction. The `stream` form keeps its "before the
+  first row only" rule.
+- **Decision for the user:** retry on the primary, or only re-word the error.
+- **Landed (2026-10-06):** decision (user): retry on the primary.
+  `replicas.ts#isRecoveryConflict` (40001 / 40P01 with "conflict with recovery",
+  in the message or `cause`; 57P04); `ReplicaRouter#failed` retries such a
+  statement without parking and counts `conflicts` (top level and per node).
+  `mapError` words a recovery-conflict 40001 / 40P01 as "a standby cancelled the
+  read on a conflict with recovery — <detail>" (still a retryable
+  `ConcurrencyError`). Pins: `replicas_test.ts` "B304", `standby_test.ts` (a
+  lock conflict from an `ALTER` on the primary while a replica read sleeps —
+  waits for the read to be running there first: cosmo queries are lazy, and the
+  first draft's read had not started). `errors.md`, `read-replicas.md` spec and
+  guide.
+
+### B305 — durations measured on the wall clock (landed 2026-10-06)
+
+- **Where from:** the time lens (`probe/round17/time3.ts`).
+- **What a user hits:** with `Date.now` stepped back an hour (an NTP step, a VM
+  resume) after admission, a read-cache entry with `ttl: 1000` is still a hit
+  2.5 s later (`expired: 0`). The TTL is documented as the ceiling "if
+  invalidation somehow cannot reach it", which is exactly B303's case. More
+  sites do the same `Date.now()` arithmetic:
+  - `replicas.ts`: the `lsnTimeout` deadline, `cooldown` and `notStandbyUntil`.
+    A backward step makes a live refresh wait past `lsnTimeout`, and keeps a
+    parked replica parked.
+  - `relay.ts` (client): `heard`, the relay-silence check. A backward step hides
+    a silent relay for the step's length.
+  - `relay/mod.ts`: `positionDelay` and `lastSent`.
+  - `cli/relay.ts`: `holdUntil`.
+- **Candidate fix:** take durations from `performance.now()` (monotonic). The
+  read cache's comment chose wall time on purpose, so a suspended laptop's
+  entries still age (Linux's monotonic clock stops in suspend). Keep both there
+  and expire when either clock says so. `lagMs` stays wall-clock: it compares
+  against the server's commit time (B306).
+  - **Pins:** unit tests with `Date.now` stepped backwards for the cache TTL,
+    the LSN deadline and the relay silence check.
+- **Landed (2026-10-06):** durations read `monotonicNow()`
+  (`src/runtime/timers.ts`, the B300 module): `replicas.ts` (cooldown,
+  `lsnTimeout`, not-a-standby memory), the client relay's silence watch, the
+  relay's `positionDelay` / idle beat, `cli/relay.ts` (`holdUntil`, the HA
+  preference clock), `migrate` and `seed` durations. The read cache keeps both
+  ends (`expires`, `expiresWall`) and expires on either. `lagMs`, `roleSince`
+  and `connectedAt` stay wall clock (`wallNow()`), as timestamps. Pins:
+  `clock_test.ts` (a read-cache TTL and an `lsnTimeout` hold with `Date.now` an
+  hour behind and the timer globals inert). `read-cache.md`, `read-replicas.md`.
+
+### B306 — `lagMs` freezes between transactions, so a stalled stream is invisible (landed 2026-10-06)
+
+- **Where from:** the time lens, reading `live.ts` and `docs/observability.md`
+  (`probe/round17/time1.ts`: `lagMs` read 16, then 16 again 3 s later).
+- **What a user hits:** the guide says "`lagMs` growing while `transactions`
+  stands still means the stream is stalled". `lagMs` is assigned only when a
+  transaction is consumed. A stalled stream consumes none, so its `lagMs` holds
+  its last value exactly like a healthy idle one, and the advertised alert
+  cannot fire. The spec says the value "stays at its last value between
+  transactions", so the docs contradict the spec. It is also host clock minus
+  the server's commit time, so clock skew shows up as lag (negative when the
+  host runs behind).
+- **Candidate fix:**
+  - correct the guide;
+  - add `$metrics().live.quietMs`: time since the stream last delivered
+    anything, keepalives included. The fork sees each keepalive, so a stall is
+    `quietMs` growing past `wal_sender_timeout` while an idle stream's keepalive
+    keeps resetting it;
+  - say in the docs that `lagMs` includes clock skew.
+
+  Relay mode has the same pair (`relay.lagMs`, its frames' heartbeats).
+- **Decision for the user:** add `quietMs` (name open), or only fix the guide.
+- **Landed (2026-10-06):** decision (user): add `quietMs`. Fork v3.8.14's
+  `SubscriptionHandle.quietMs` (data or keepalive, monotonic; grows through a
+  reconnect); `Transport#quietMs` (the replication transport reads the handle,
+  the relay transport its last frame); `$metrics().live.quietMs` read at the
+  snapshot (`LiveEngine#quietMs`, null when stopped); `cosmo relay`'s
+  `metrics().quietMs` through `Relay#streamQuiet` (null while standing by).
+  `observability.md` spec and guide corrected: `lagMs` holds between
+  transactions and carries clock skew; `quietMs` is the stall signal. Pin: the
+  fork's "subscribe reports how long its stream has been quiet" (an idle stream
+  with `subscribe_timeout: 0.6` stays under 500 ms).
+
+### B307 — a JSON `patch` path splits on every dot, including the dots inside a key (landed 2026-10-06)
+
+- **Where from:** the text lens (`probe/round17/jsonkeys.ts`, `jk/use.ts`,
+  `jtype.ts`).
+- **What a user hits:** `patch` paths are dotted strings (`'.a.b'`), split on
+  `.` at runtime (`payload.ts#jsonPatch`):
+  - **Keys with a dot.** A shape key that contains a dot (a domain, an email, a
+    `com.example.flag` setting) is typed as `'.a.b'`. The type layer accepts it,
+    and the write lands at `{ a: { b } }`, a document that no longer matches its
+    declared shape. With both `'a.b'` and `a.b` in the shape, one path names
+    both.
+  - **Number-like keys.** Each missing parent is created as an array when the
+    next segment looks numeric (`/^-?\d+$/`). So the object key `'0'` under a
+    missing parent (`.c.0` for `c?: { '0'?: number }`) creates `c` as `[]`.
+  - **An optional number-like key fails the type layer.**
+    `Json<{ '404'?:
+    string }>` does not satisfy the `JsonPure` constraint
+    (TS2344), while `Json<{ a?: string }>` does.
+- **Candidate fix:**
+  - **Paths:** accept a segment tuple, `path: ['a.b']`, typed from the same
+    shape walk. Keep the dotted string for keys without dots, and refuse at the
+    type level a dotted path whose key contains a dot.
+  - **Parents:** decide each missing parent's kind from the shape (an array
+    element vs an object key), which the runtime gets from the path form, not a
+    regex.
+  - **Types:** find why an optional number-like key fails `JsonPure` (an
+    interaction with `JsonArray`'s numeric index) and pin it in `type-tests.ts`.
+- **Decision for the user:** the path spelling (a tuple beside the string, or
+  escaping in the string).
+- **Landed (2026-10-06):** decision (user): a segment tuple beside the string.
+  `JsonPatch<T, P, S>` offers `readonly [...S, K]` everywhere and the dotted
+  string only while every key holds no dot and is not number-like (`DottedKey`,
+  `P` → `never` past one). `JsonObject` is `{ [key: string]: JsonPure }`: its
+  `number` index signature was what refused an optional number-like key.
+  Runtime: `payload.ts#checkPatches` accepts a non-empty list of strings and
+  integers; `segmentsOf` normalizes both forms, and a missing parent is an array
+  only for a number segment. Validators take the list too. Pins: `type-tests.ts`
+  "B307" (seven directions), `write_integrity_test.ts` "B307" (a dotted key,
+  `'0'` under a missing parent as an object, an index as an array, a fractional
+  segment refused). `mutation-payloads.md`, `postgres-types.md`, `errors.md`.
+
+### B308 — a lone surrogate is stored as U+FFFD, and a filter with one matches it (landed 2026-10-06)
+
+- **Where from:** the text lens (`probe/round17/text1.ts`).
+- **What a user hits:** a JS string can hold an unpaired surrogate
+  (`'x\uD800y'`), for example from a request body cut mid-character:
+  - A text column stores it as U+FFFD (`78efbfbd79`), silently.
+  - `where: { name: 'x\uD800y' }` then returns that row, which holds a different
+    string.
+  - In `jsonb` the same value fails as 22P02 "invalid input syntax for type
+    json", which names no cause.
+- **Candidate fix:** intake refuses an ill-formed string (`!s.isWellFormed()`,
+  present on Node 20+, Deno and Bun) in values, `where` operands, list elements
+  and JSON (keys included), with the path and the offset. This is the same
+  family of refusal as NUL, which Postgres already refuses for text.
+- **Landed (2026-10-06):** `intake.ts#illFormedAt` (strings, lists, JSON keys
+  and values) runs in `cache.ts#extract` on every bound value before its
+  transform — the one place a hit and a miss both read values, with the caller's
+  path — and refuses with the path and UTF-16 offset. `tsconfig.build` gains
+  `lib: ES2024` for `isWellFormed`. Pins: `input_refusals_test.ts` "B308" (a
+  filter after a warm shape, a list operand, a list element, a JSON key, an
+  emoji passing, nothing written). `query-compilation.md`, `errors.md`.
+
+### B309 — `iEq` / `iContains` on a nondeterministic collation fail as a raw 0A000 (landed 2026-10-06)
+
+- **Where from:** the text lens (`probe/round17/text1.ts`, `text2.ts`; PG 17 by
+  hand).
+- **What a user hits:** on a column whose collation is nondeterministic, every
+  `ILIKE` operator (`iEq`, `iContains`, `iStartsWith`, `iEndsWith`, `iLike`)
+  fails with a bare `PostgresError` 0A000 ("nondeterministic collations are not
+  supported for ILIKE"). On PG 13–17 so do the `LIKE` ones (`contains`,
+  `startsWith`, `endsWith`, `like`); PG 18 allows `LIKE`. The artifact already
+  records the column as `nondeterministic`.
+- **Candidate fix:** refuse the `ILIKE` operators at compile time on a
+  nondeterministic column. The message should say that `eq` already compares
+  under the column's collation, and that `$sql` with an explicit `collate` is
+  the escape hatch. Leave `LIKE` to the server: refusing it would need the
+  server version.
+  - **Pins:** a unit compile refusal; e2e against the fixture's nondeterministic
+    column.
+- **Landed (2026-10-06):** `where.ts#caseFolding` wraps the five `ILIKE`
+  operators and refuses them on a `nondeterministic` column, naming `eq` and
+  `$sql` with `COLLATE`; `LIKE` left to the server. Pins: `canonical_test.ts`
+  "B309" (all five against the fixture's `und-u-ks-level2` column; `eq` and the
+  deterministic column's `iEq` still run). `docs/querying.md`,
+  `query-compilation.md`, `errors.md`.
+
+### B310 — `cosmo pull` fails on a database whose encoding has no em dash (landed 2026-10-06)
+
+- **Where from:** the text lens (`probe/round17/enc.ts`).
+- **What a user hits:** on a LATIN1 database, `cosmo pull` exits 4 with
+  "character with byte sequence 0xe2 0x80 0x94 in encoding "UTF8" has no
+  equivalent in encoding "LATIN1"". The introspection query's SQL comments
+  (`introspect.ts`) carry em dashes, and the server converts the whole statement
+  text, comments included. The client side works on such a database: reads,
+  writes and live queries.
+- **Candidate fix:** keep every statement cosmo sends ASCII. Turn the comments'
+  dashes into `--`, and add a unit pin that scans the introspection and
+  migration-ledger SQL for non-ASCII. A LATIN1 database in the e2e is optional.
+- **Landed (2026-10-06):** the introspection comments' dashes and the
+  `migrate new` template's ellipsis are ASCII. `tests/unit/ascii_sql_test.ts`
+  scans every tagged template (and every template opening with an SQL comment)
+  in `src/` for non-ASCII, with a scanner that skips comments, strings and regex
+  literals; `pull_test.ts` "LATIN1" pulls a LATIN1 database with a `café` table
+  and a Latin-1 comment (failed with 22P05 before). `cli.md` "Edge cases".
+
 ## Randomized writes, a team on one schema, observability in production (assessment 2026-10-06, sixteenth round; landed 2026-10-06)
 
 Three lenses, run inline against the `cosmo-postgis` container (PG 18). Probes

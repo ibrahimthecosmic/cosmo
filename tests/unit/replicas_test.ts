@@ -10,6 +10,7 @@ import { assert, assertEq } from './util.ts';
 import { ConnectionError } from '../../src/client/errors.ts';
 import {
   isConnectionError,
+  isRecoveryConflict,
   parseLsn,
   REPLICA_DEFAULTS,
   ReplicaRouter,
@@ -332,4 +333,164 @@ test('replicas: metrics report per-node reads and failovers', async () => {
     [[1, 0, false], [1, 1, true]],
     'per node, in configuration order',
   );
+});
+
+// ---------------- B304: recovery conflicts ----------------
+
+const conflict = (code = '40001') =>
+  Object.assign(
+    new Error(
+      'cosmo: a standby cancelled the read on a conflict with recovery',
+    ),
+    {
+      name: 'ConcurrencyError',
+      code,
+      cause: new Error('canceling statement due to conflict with recovery'),
+    },
+  );
+
+test('replicas: a recovery conflict retries on the primary and keeps the node (B304)', () => {
+  const r = router([node()]);
+  const [n] = r.nodes;
+  assert(isRecoveryConflict(conflict()), '40001 with the recovery text');
+  assert(isRecoveryConflict(conflict('40P01')), 'the deadlock form');
+  assert(
+    isRecoveryConflict(
+      Object.assign(new Error('db dropped'), { code: '57P04' }),
+    ),
+    "57P04: the standby's database dropped",
+  );
+  assert(!isRecoveryConflict(mappedError()), 'another server answer');
+  assert(
+    !isRecoveryConflict(
+      Object.assign(new Error('could not serialize access'), { code: '40001' }),
+    ),
+    'a plain serialization failure is the statement’s own',
+  );
+  assert(!isRecoveryConflict(null), 'not an error');
+  assert(r.failed(n, conflict()), 'retried on the primary');
+  assertEq(r.counters.conflicts, 1, 'counted');
+  assertEq(r.counters.failovers, 0, 'not a failover');
+  assert(!r.metrics().nodes[0].parked, 'the node stays in service');
+  assertEq(r.metrics().nodes[0].conflicts, 1, 'per node too');
+  assertEq(r.pick()?.index, 0, 'and serves the next read');
+});
+
+// ---------------- B301: a standby promoted beside the primary ----------------
+
+type Ident = { recovery: boolean; system: string; timeline: string | null };
+
+/** A node stand-in that answers the identity check from `ident()` and the
+ * replay-LSN poll from `lsn()`. */
+function identified(
+  ident: () => Ident | Error,
+  lsn: () => string | null = () => '0/0',
+): Sql & { checks: number } {
+  const stub = ((strings: TemplateStringsArray) => {
+    if (strings.join('').includes('pg_is_in_recovery')) {
+      stub.checks++;
+      const answer = ident();
+      return answer instanceof Error
+        ? Promise.reject(answer)
+        : Promise.resolve([answer]);
+    }
+    return Promise.resolve([{ lsn: lsn() }]);
+  }) as unknown as Sql & { checks: number };
+  stub.checks = 0;
+  (stub as unknown as { stats(): unknown }).stats = () => ({
+    max: 1,
+    open: 0,
+    busy: 0,
+    idle: 0,
+    waiting: 0,
+  });
+  return stub;
+}
+
+const PRIMARY: Ident = { recovery: false, system: '7', timeline: '00000001' };
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+test('replicas: a node promoted beside the primary is parked, warned once, and rejoins as a standby (B301)', async () => {
+  let self: Ident = { ...PRIMARY, timeline: '00000002' };
+  const stub = identified(() => self);
+  const warnings: string[] = [];
+  const r = new ReplicaRouter(
+    [{ sql: stub, owned: true }],
+    { cooldown: 20 },
+    {
+      primary: identified(() => PRIMARY),
+      warn: (code, text) => warnings.push(`${code}: ${text}`),
+    },
+  );
+  assertEq(r.pick()?.index, 0, 'the read in hand does not wait for the check');
+  await settle();
+  assertEq(r.pick(), null, 'diverged: the primary answers');
+  assertEq(r.metrics().nodes[0].diverged, true, 'reported');
+  assertEq(warnings.length, 1, 'warned');
+  assert(
+    warnings[0].startsWith(
+      'replica-diverged: replica 0 is not in recovery and is not the primary (system 7, timeline 00000002; the primary: 7, 00000001)',
+    ),
+    warnings[0],
+  );
+  // Checked again only after a cooldown, and still diverged: no new warning.
+  assertEq(stub.checks, 1, 'one check per cooldown');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  r.pick();
+  await settle();
+  assertEq(stub.checks, 2, 'rechecked');
+  assertEq(warnings.length, 1, 'warned once');
+  // Rebuilt as a standby: back in rotation.
+  self = { recovery: true, system: '7', timeline: null };
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  r.pick();
+  await settle();
+  assertEq(r.pick()?.index, 0, 'a standby again');
+  assertEq(r.metrics().nodes[0].diverged, false, 'cleared');
+});
+
+test('replicas: the primary listed as a replica keeps serving (B301)', async () => {
+  const r = new ReplicaRouter(
+    [{ sql: identified(() => PRIMARY), owned: true }],
+    { cooldown: 20 },
+    { primary: identified(() => PRIMARY) },
+  );
+  r.pick();
+  await settle();
+  assertEq(r.pick()?.index, 0, 'same cluster, same timeline');
+  assertEq(r.metrics().nodes[0].diverged, false, 'not diverged');
+});
+
+test('replicas: a check that cannot be made changes nothing (B301)', async () => {
+  const r = new ReplicaRouter(
+    [{ sql: identified(() => new Error('permission denied')), owned: true }],
+    { cooldown: 20 },
+    { primary: identified(() => PRIMARY) },
+  );
+  r.pick();
+  await settle();
+  assertEq(r.pick()?.index, 0, 'still in rotation');
+});
+
+test('replicas: a null replay LSN asks for the identity at once (B301)', async () => {
+  let self: Ident = { recovery: true, system: '7', timeline: null };
+  let lsn: string | null = '0/0';
+  const stub = identified(() => self, () => lsn);
+  const r = new ReplicaRouter(
+    [{ sql: stub, owned: true }],
+    { cooldown: 60_000, lsnTimeout: 50, lsnInterval: 5 },
+    { primary: identified(() => PRIMARY) },
+  );
+  r.pick(); // the first check, at selection: a standby
+  await settle();
+  assertEq(stub.checks, 1, 'checked once');
+  // Promoted: the next barrier's poll sees no replay LSN, and the identity
+  // is asked then — not a cooldown (a minute here) later.
+  self = { ...PRIMARY, timeline: '00000002' };
+  lsn = null;
+  assertEq(await r.pickFor(parseLsn('0/10')), null, 'the primary answers');
+  await settle();
+  assertEq(stub.checks, 2, 'asked at once');
+  assertEq(r.metrics().nodes[0].diverged, true, 'and found diverged');
+  assertEq(r.pick(), null, 'ordinary reads leave it too');
 });

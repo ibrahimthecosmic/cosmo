@@ -22,7 +22,7 @@ import {
   untilStreaming,
   withDatabase,
 } from './util.ts';
-import { assertSame } from './asserts.ts';
+import { assertSame, assertThrows } from './asserts.ts';
 
 // deno-lint-ignore no-explicit-any
 type Loose = any;
@@ -155,6 +155,28 @@ test('canonical equality keys: equal values keyed alike (B106)', async (t) => {
         assertSame(columns.name.nondeterministic, true, 'name');
         assertSame(columns.plain.nondeterministic, undefined, 'plain');
         assertSame(columns.code.nondeterministic, undefined, 'code');
+      });
+
+      await t.step('ILIKE operators are refused by name (B309)', async () => {
+        for (
+          const op of ['iEq', 'iContains', 'iStartsWith', 'iEndsWith', 'iLike']
+        ) {
+          await assertThrows(
+            () =>
+              client.probe.findMany({
+                where: { name: { [op]: 'a' } },
+                select: { id: true },
+              }),
+            `the column's collation is nondeterministic — Postgres has no ILIKE under one`,
+            op,
+          );
+        }
+        // `eq` is the comparison that works, and the deterministic column
+        // keeps its ILIKE.
+        await client.probe.findMany({
+          where: { name: { eq: 'a' }, plain: { iEq: 'a' } },
+          select: { id: true },
+        });
       });
 
       await t.step('an equal write refreshes and evicts', async () => {

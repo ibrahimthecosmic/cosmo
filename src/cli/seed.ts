@@ -8,6 +8,7 @@ import { loadMetadata } from './metadata.ts';
 import { createClient } from '../client/mod.ts';
 import type { ClientOptions } from '../client/mod.ts';
 import type { Client, ModelsCombined } from '../types/mod.ts';
+import { monotonicNow } from '../runtime/timers.ts';
 
 export interface SeedOptions {
   url: string;
@@ -40,7 +41,7 @@ export async function seed(options: SeedOptions): Promise<number> {
       metadata,
     } as unknown as ClientOptions<ModelsCombined>,
   );
-  const started = Date.now();
+  const started = monotonicNow();
   try {
     await run(client);
   } finally {
@@ -48,7 +49,7 @@ export async function seed(options: SeedOptions): Promise<number> {
     // that forgets this is the one that "hangs at the end".
     await client.$disconnect();
   }
-  options.log(`cosmo seed: done in ${Date.now() - started}ms`);
+  options.log(`cosmo seed: done in ${Math.round(monotonicNow() - started)}ms`);
   return 0;
 }
 

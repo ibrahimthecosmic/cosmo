@@ -30,6 +30,13 @@ import {
   tokenProtocol,
   type WatchFrame,
 } from './wire.ts';
+import {
+  clearInterval,
+  clearTimeout,
+  monotonicNow,
+  setInterval,
+  setTimeout,
+} from '../runtime/timers.ts';
 
 export interface RelayClientOptions {
   /** `ws://…/v1/stream` or `wss://…/v1/stream`; a URL with no path
@@ -338,10 +345,10 @@ export class RelayTransport implements Transport {
    * follows as for any close. */
   private heartbeat(socket: WebSocketLike, heartbeat: number): void {
     this.quiet();
-    this.heard = Date.now();
+    this.heard = monotonicNow();
     const limit = heartbeat * HEARTBEAT_MISSES;
     this.watchdog = setInterval(() => {
-      if (Date.now() - this.heard <= limit) return;
+      if (monotonicNow() - this.heard <= limit) return;
       this.lose(
         socket,
         new Error(`relay connection silent for ${limit} ms (heartbeat)`),
@@ -349,6 +356,13 @@ export class RelayTransport implements Transport {
       socket.close(4000, 'heartbeat');
     }, heartbeat);
     (this.watchdog as { unref?: () => void }).unref?.();
+  }
+
+  /** Since the relay connection last delivered a frame (its heartbeats
+   * included); null before the first one. A stalled connection's grows
+   * through the reconnect, until the next frame. */
+  quietMs(): number | null {
+    return this.heard === 0 ? null : monotonicNow() - this.heard;
   }
 
   private quiet(): void {
@@ -408,7 +422,7 @@ export class RelayTransport implements Transport {
       return;
     }
     const relay = this.counters.relay!;
-    this.heard = Date.now();
+    this.heard = monotonicNow();
     switch (frame.t) {
       case 'ready': {
         this.ready = true;

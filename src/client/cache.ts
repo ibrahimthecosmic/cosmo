@@ -30,8 +30,10 @@ import {
   newRecording,
   type Path,
   Placeholder,
+  showPath,
   type ValueNode,
 } from './context.ts';
+import { illFormedAt } from './intake.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -393,6 +395,20 @@ function extractionOf(params: unknown[]): Extraction[] {
   );
 }
 
+/** Every bound value, on a hit and a miss alike, is checked for a lone
+ * surrogate before it binds (B308): the one place every query value passes
+ * through, with its path. */
+function refuseIllFormed(value: unknown, path: Path): void {
+  const found = illFormedAt(value, path);
+  if (found === undefined) return;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: \`${
+      showPath(found.at)
+    }\`: a string with a lone surrogate at offset ${found.offset} — it is not well-formed UTF-16, and Postgres would store U+FFFD in its place (check the input's decoding, or String.prototype.toWellFormed it)`,
+  });
+}
+
 /** Read one recorded path off a query of the entry's shape. A missing step
  * or an undefined leaf cannot happen for a same-shape query; it means an
  * extraction path disagrees with the compiler's traversal — a contract
@@ -420,7 +436,11 @@ export function readPath(query: Rec, path: Path): unknown {
 function extract(extraction: readonly Extraction[], query: Rec): unknown[] {
   return extraction.map((entry) => {
     if (entry.kind === 'constant') return entry.value;
-    const values = entry.paths.map((path) => readPath(query, path));
+    const values = entry.paths.map((path) => {
+      const value = readPath(query, path);
+      refuseIllFormed(value, path);
+      return value;
+    });
     if (entry.many) return entry.transform!(values);
     return entry.transform === undefined
       ? values[0]

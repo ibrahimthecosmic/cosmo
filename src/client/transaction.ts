@@ -12,6 +12,7 @@ import { nearestName, showValue } from './context.ts';
 import { ConcurrencyError, CosmoError, mapError } from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { Counters } from './metrics.ts';
+import { clearTimeout, setTimeout } from '../runtime/timers.ts';
 
 type Rec = Record<string, unknown>;
 

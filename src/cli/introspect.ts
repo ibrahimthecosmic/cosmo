@@ -143,7 +143,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
           JOIN pg_namespace rn ON rn.oid = rc.relnamespace
       ) view_reads ON true
       -- Columns with optional defaults, nullability, identity and generated
-      -- flags (pg_attribute.attgenerated — audit 2026-07 gap)
+      -- flags (pg_attribute.attgenerated -- audit 2026-07 gap)
       LEFT JOIN LATERAL (
         SELECT json_agg(
                  jsonb_strip_nulls(
@@ -189,7 +189,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
         WHERE inh.inhparent = c.oid
           AND cc.relispartition
       ) partition_info ON true
-      -- Partition key columns (specs/partitions.md — PartitionKey tags)
+      -- Partition key columns (specs/partitions.md -- PartitionKey tags)
       LEFT JOIN LATERAL (
         SELECT json_agg(a.attname ORDER BY pk_col.ord) AS partition_key
         FROM pg_partitioned_table pt
@@ -201,7 +201,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
       ) partition_key_info ON true
       -- Unique constraints and plain unique indexes (audit 2026-07 gap;
       -- specs/unique.md). PK and expression indexes excluded, and partial
-      -- ones but for WHERE <column> IS NULL — soft delete's uniqueness
+      -- ones but for WHERE <column> IS NULL -- soft delete's uniqueness
       -- among live rows (B251), recorded with its column.
       LEFT JOIN LATERAL (
         SELECT json_agg(
@@ -237,7 +237,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
             AND 0 <> ALL (i.indkey::int2[])
         ) u
       ) unique_info ON true
-      -- Replica identity index (relreplident = 'i' — audit 2026-07 gap;
+      -- Replica identity index (relreplident = 'i' -- audit 2026-07 gap;
       -- specs/subscriptions.md precision selection)
       LEFT JOIN LATERAL (
         SELECT ic.relname
@@ -275,7 +275,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
           AND fkc.contype = 'f'
       ) foreign_key_info ON true
       -- Foreign keys the direct partitions declare themselves (conparentid =
-      -- 0: not a copy of the parent's), with how many declare each — the
+      -- 0: not a copy of the parent's), with how many declare each -- the
       -- only way to have them before Postgres 11, and dump and restore carry
       -- the shape forward (backlog B115; liftPartitionKeys decides).
       LEFT JOIN LATERAL (

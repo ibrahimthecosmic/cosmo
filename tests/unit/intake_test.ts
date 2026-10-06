@@ -7,7 +7,8 @@
 // unit fixture against a driver instance that never connects, and no case
 // awaits the query it builds, so nothing dispatches.
 import { test } from '../runtime.ts';
-import { assert, assertThrowsMessage, METADATA } from './util.ts';
+import { assert, assertEq, assertThrowsMessage, METADATA } from './util.ts';
+import { illFormedAt } from '../../src/client/intake.ts';
 import { createClient } from '../../src/client/mod.ts';
 
 /** The untyped view of the client: every case here is input the type layer
@@ -555,5 +556,28 @@ test('intake: $raw needs a builder, $refresh keeps its own guards', () => {
     () => client.user.$raw(() => 1, { subscribe: true }),
     "cosmo: user.$raw: unknown option 'subscribe'",
     '$raw has no live form',
+  );
+});
+
+test('intake: illFormedAt finds a lone surrogate by path and offset (B308)', () => {
+  assertEq(illFormedAt('plain'), undefined, 'ASCII');
+  assertEq(illFormedAt('a\u{1F600}b'), undefined, 'a pair');
+  assertEq(illFormedAt('x\uD800y'), { at: [], offset: 1 }, 'a lone high');
+  assertEq(illFormedAt('\u{1F600}\uDC00'), { at: [], offset: 2 }, 'a lone low');
+  assertEq(illFormedAt('ab\uD800'), { at: [], offset: 2 }, 'a high at the end');
+  assertEq(
+    illFormedAt({ a: [1, 'ok', { b: '\uDFFF' }] }, ['data']),
+    { at: ['data', 'a', 2, 'b'], offset: 0 },
+    'deep in a document',
+  );
+  assertEq(
+    illFormedAt({ ['k\uD801']: 1 }),
+    { at: ['k\uD801'], offset: 1 },
+    'a key',
+  );
+  assertEq(
+    illFormedAt([new Date(0), new Uint8Array(1), null, 5]),
+    undefined,
+    'carriers',
   );
 });

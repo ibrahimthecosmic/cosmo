@@ -65,6 +65,7 @@ import {
 } from './verify.ts';
 
 import { type CosmoWarning, prefixOf, type Warn, warner } from './warnings.ts';
+import { clearTimeout, setTimeout } from '../runtime/timers.ts';
 export {
   CheckViolationError,
   ConcurrencyError,
@@ -516,7 +517,10 @@ export function createClient<
     : [];
   const readers = nodes.length === 0
     ? undefined
-    : new ReplicaRouter(nodes, configured as ReplicaConnection);
+    : new ReplicaRouter(nodes, configured as ReplicaConnection, {
+      primary: sql,
+      warn,
+    });
   const schema = buildSchema(
     options.metadata,
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
@@ -740,6 +744,7 @@ export function createClient<
       live.subscriptions.size,
       readers?.metrics(),
       readCache?.stats,
+      engine.quietMs(),
     );
   // $cache (specs/read-cache.md): the one escape hatch — empty the store.
   // Present whether or not the read cache is configured, so calling it is

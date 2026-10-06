@@ -129,6 +129,16 @@ compiles. Without it the query is still correct as a plain read; what it loses
 is invalidation on `comments`, so the subscription above would never refresh for
 a new comment. Bare builders and `{ expr, reads }` entries mix in one array.
 
+### A predicate that reads the clock
+
+`reads` covers other tables; nothing covers time. A fragment over `now()`
+(`${col('runAt')} <= now()`) changes its answer as the clock passes a row's
+value, with no write for a live query to hear, so a subscription over it keeps
+its first answer until something else marks it. Give such a subscription
+`subscribe: { every: ms }` to re-run it on an interval as well
+([Live queries](live-queries.md#queries-over-the-clock)). A plain read is
+unaffected, and a `$sql` read never enters the read cache.
+
 ## `$sql` in `orderBy`
 
 An order key with a raw expression takes the same builder plus a direction:

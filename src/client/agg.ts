@@ -449,6 +449,14 @@ function groupedColumns(scope: Scope, query: Rec): string[] {
   return by;
 }
 
+/** The families whose projection is a cast of the column (compile.ts#
+ * valueExpr, native transport) that the column itself groups correctly. */
+const GROUPS_BY_COLUMN: ReadonlySet<string> = new Set([
+  'date',
+  'scalarList:date',
+  'opaque',
+]);
+
 export interface CompiledGroupBy {
   statement: Fragment;
   assemble(row: Rec): Rec;
@@ -466,10 +474,13 @@ export function compileGroupBy(
   const byItems = by.map((prop) => ({
     prop,
     expr: valueExpr(ctx, scope, prop, undefined, 'native'),
-    // A date-family value projects as text (valueExpr) but groups by the
-    // column, which `orderBy` and `having` read (specs/scalars.md "Naive
-    // timestamps").
-    group: columnOf(scope.model, prop).decode === 'date'
+    // A date-family or opaque value projects as text (valueExpr) but groups
+    // by the column, which `orderBy` and `having` read (specs/scalars.md
+    // "Naive timestamps"). Grouped by its text, an opaque column split what
+    // its type deems equal — `citext`'s `Alice` / `alice` — and an `orderBy`
+    // on it named an ungrouped column, a 42803 (B302). A group then shows one
+    // member's spelling, as `distinct` does.
+    group: GROUPS_BY_COLUMN.has(columnOf(scope.model, prop).decode)
       ? colRef(ctx, scope, prop)
       : undefined,
     decode: valueDecoder(

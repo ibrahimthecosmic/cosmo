@@ -28,10 +28,11 @@ patterns under races, porting from Drizzle, bulk data, Postgres beyond plain
 tables; B244–B259) and the fourteenth (randomized differential, porting from
 Kysely, many databases in one process, the docs executed; B263–B278) are built
 and released in v0.15.0. Tenant scopes (B260), the fifteenth round (tenant
-scopes attacked, job queues, the hot path under a profiler; B282–B289) and the
+scopes attacked, job queues, the hot path under a profiler; B282–B289), the
 sixteenth (randomized writes, a team on one schema, observability in production;
-B290–B298) are built since, on `main`. `docs/compatibility.md` is the draft of
-what 1.0 promises, held by `tests/unit/surface_test.ts`.
+B290–B298) and the seventeenth (text beyond ASCII, time passing, a primary and a
+real standby; B299–B310) are built since, on `main`. `docs/compatibility.md` is
+the draft of what 1.0 promises, held by `tests/unit/surface_test.ts`.
 
 - **Latest release:** v0.15.0 (2026-10-05; B206–B278, rounds ten to fourteen,
   with B243 and B262). `CHANGELOG.md` is the record; it needs driver fork
@@ -47,13 +48,14 @@ Nothing in flight. Unreleased on `main`, toward v0.16.0 (not cut): B260, tenant
 scopes (`specs/tenant-scopes.md`, `docs/tenancy.md`), which bumps the artifact
 to format 3; the fifteenth round, B282–B289; and the sixteenth (randomized
 writes, a team on one schema, observability in production), B290–B298, which
-adds `cosmo migrate reset` and `ConnectionError` (`CHANGELOG.md` "Unreleased").
-B280, `examples/tasks` on `$scope`, is due in the re-pin commit after the tag
-that carries B260 (the user is holding v0.16.0 for now). The seventeenth round
-(text beyond ASCII, time passing, a primary and a replica; B299–B310) is filed
-in `plans/backlog.md` and waits on the user's decisions before its one-pass
-build. When the backlog is otherwise empty, the next step is another assessment
-round (`plans/history/backlog-landed.md` headings list the lenses already run).
+adds `cosmo migrate reset` and `ConnectionError`; and the seventeenth,
+B299–B310, which moves the driver fork to v3.8.14 and adds
+`subscribe: { every }`, `live.quietMs`, segment-list JSON patch paths and
+replica conflict / promotion handling (`CHANGELOG.md` "Unreleased"). B280,
+`examples/tasks` on `$scope`, is due in the re-pin commit after the tag that
+carries B260 (the user is holding v0.16.0 for now). With B280 the only open
+item, the next step is another assessment round
+(`plans/history/backlog-landed.md` headings list the lenses already run).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major).
@@ -88,6 +90,12 @@ user's behalf (a support window narrows only in a major).
     It does not restart with the machine (`docker start cosmo-postgis`) — every
     e2e file failing within a minute on `ECONNREFUSED 127.0.0.1:5433` is the
     container being down, not a regression.
+  - A streaming standby of it for `tests/integration/standby_test.ts` (B299):
+    `PG_NAME=cosmo-postgis STANDBY_PORT=5436 .github/start-standby.sh 18-3.6`
+    (needs the `cosmo-postgres:18-3.6` image `start-postgres.sh` builds), then
+    export the `COSMO_TEST_STANDBY_*` lines it prints. Without them that file
+    skips; the test promotes the standby and rebuilds it through
+    `COSMO_TEST_STANDBY_REBUILD`.
   - Leave the non-`cosmo_e2e_*` databases in it (the examples' dogfood data, and
     a `cosmo_relay_cosmo_tasks` slot in `cosmo_example_tasks`); the suite drops
     only its own.

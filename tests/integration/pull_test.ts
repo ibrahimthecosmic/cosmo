@@ -729,3 +729,34 @@ test('pull: a vector column is scaffolded Hidden, and a new one is named (B241)'
     }
   });
 });
+
+// B310: the server converts a statement's whole text to the database
+// encoding, comments included — an em dash in the introspection query's
+// comments failed every pull on a LATIN1 database.
+test('pull on a LATIN1 database', async () => {
+  const fixture = `
+    CREATE TABLE café (id serial PRIMARY KEY, name text NOT NULL);
+    COMMENT ON TABLE café IS 'Crème brûlée';
+  `;
+  await withDatabase('pull_latin1', fixture, async (url) => {
+    const dir = makeProjectDir();
+    try {
+      const base = join(dir, 'models.base.ts');
+      const result = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--base',
+        base,
+        '--import',
+        importSourceFor(dir),
+      ]);
+      assert(result.code === 0, `pull failed: ${result.err}`);
+      const text = readFileSync(base, 'utf8');
+      assertContains(text, '/** Crème brûlée */');
+      assertContains(text, "'public.café'");
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  }, { encoding: 'LATIN1' });
+});

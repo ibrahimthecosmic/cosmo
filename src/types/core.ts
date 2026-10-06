@@ -319,7 +319,10 @@ export type Tag =
 export type NumericPure<Num extends number | bigint = number | bigint> = Num;
 export type PGScalar = string | NumericPure | boolean;
 export type JsonScalar = PGScalar | null;
-export type JsonObject = { [key: string | number]: JsonPure };
+// A string index only: a number index signature refused an optional
+// number-like key (`{ '404'?: string }` failed `JsonPure`, B307), and a
+// numeric key is a string key in a JSON document anyway.
+export type JsonObject = { [key: string]: JsonPure };
 export type JsonPure = JsonScalar | JsonObject | readonly JsonPure[];
 
 // GeoJSON carriers (specs/postgis.md). Positions are 2D with an optional Z

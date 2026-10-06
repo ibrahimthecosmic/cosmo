@@ -1267,14 +1267,20 @@ function checkJsonPatch(
         );
       }
       const target = entry.path;
-      const spelled = typeof target === 'string' && target.startsWith('.') &&
-        target.length > 1;
+      const spelled = Array.isArray(target)
+        ? target.length > 0 &&
+          target.every((segment) =>
+            typeof segment === 'string' ||
+            (typeof segment === 'number' && Number.isInteger(segment))
+          )
+        : typeof target === 'string' && target.startsWith('.') &&
+          target.length > 1;
       return {
         path: spelled ? target : push(
           issues,
           [...entryAt, 'path'],
           'format',
-          `${at}: a patch path is a dotted shape path like '.a.b'`,
+          `${at}: a patch path is a dotted shape path like '.a.b', or a list of segments like ['a', 0]`,
         ),
         value: checkJson(
           entry.value,

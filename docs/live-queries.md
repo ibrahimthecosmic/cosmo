@@ -361,6 +361,29 @@ const hot = calm.comment.count({
 });
 ```
 
+### Queries over the clock
+
+A live query refreshes when a write could change its answer. A query that reads
+the database's clock — `now()` in a `$sql` fragment, a view defined over
+`now()`, a `CustomSql` expression such as `run_at <= now()` — changes its answer
+as time passes, with no write, so nothing marks it: it would sit on its first
+answer. `subscribe: { every }` re-runs it on an interval (ms) as well as on
+change. Each tick is a mark like a write's: it opens the throttle window,
+coalesces with marks already pending, and a re-run whose result did not change
+emits nothing.
+
+<!-- docs-check: no-run -->
+
+```ts
+const due = calm.comment.count({
+  where: { $sql: (col, sql) => sql`${col('createdAt')} <= now()` },
+  subscribe: { every: 5_000 },
+});
+```
+
+The read cache has the same blind spot: an entry over such a query is served
+until its TTL ends ([Read cache](read-cache.md)).
+
 `concurrency` caps how many refreshes run at once per client (default 8), so a
 hot table cannot stampede the pool. Custom app resolvers re-run on every refresh
 of a query that selects them; the throttle window is the cost lever there.

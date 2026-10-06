@@ -296,6 +296,58 @@ test('extensible scalars: Opaque pass-through and Vector, pull → generate → 
         );
 
         await t.step(
+          'groupBy on opaque columns: grouped and ordered by the column (B302)',
+          async () => {
+            // orderBy on a grouped opaque column named an ungrouped one: a
+            // 42803 for each of citext, ltree and citext[].
+            const byHandle = await client.document.groupBy({
+              by: ['handle'],
+              orderBy: { handle: 'desc' },
+              _count: true,
+            });
+            same(
+              byHandle.map((g: Loose) => g.handle),
+              ['Readme', 'Orphan', 'Api'],
+              'citext ordered by the column',
+            );
+            const byPath = await client.document.groupBy({
+              by: ['path'],
+              orderBy: { path: 'asc' },
+              having: { path: { in: [['docs', 'api'], ['misc']] } },
+              _count: true,
+            });
+            same(
+              byPath.map((g: Loose) => g.path),
+              [['docs', 'api'], ['misc']],
+              'ltree through the codec, grouped, ordered, having',
+            );
+            // Values the type deems equal make one group, as `distinct`
+            // makes one row: citext[] compares case-insensitively.
+            await sql`insert into documents (handle, path, aliases, any_vec)
+              values ('g1', 'g', '{Alice}', '[1]'), ('g2', 'g', '{alice}', '[1]'),
+                     ('g3', 'g', '{ALICE}', '[1]')`;
+            try {
+              const groups = await client.document.groupBy({
+                by: ['aliases'],
+                where: { path: { eq: ['g'] } },
+                orderBy: { aliases: 'asc' },
+                _count: true,
+              });
+              same(groups.length, 1, 'one citext group');
+              same(groups[0]._count, 3, 'holding all three');
+              const distinct = await client.document.findMany({
+                where: { path: { eq: ['g'] } },
+                distinct: ['aliases'],
+                select: { id: true },
+              });
+              same(distinct.length, 1, 'distinct agrees');
+            } finally {
+              await sql`delete from documents where path = 'g'`;
+            }
+          },
+        );
+
+        await t.step(
           'vectors: dWithin per metric, distance ordering, dims',
           async () => {
             const near = await client.document.findMany({

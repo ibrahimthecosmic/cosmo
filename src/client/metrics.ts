@@ -40,6 +40,10 @@ export interface Counters {
     setupFailures: number;
     unheardErrors: number;
     lagMs: number | null;
+    /** Milliseconds since the stream (or the relay connection) last
+     * delivered anything, keepalives and heartbeats included; null before
+     * one is established (B306). Read at the snapshot, not counted. */
+    quietMs: number | null;
     /** Relay-mode counters (specs/relay.md); null on a direct stream. */
     relay: RelayCounters | null;
   };
@@ -64,6 +68,7 @@ export function newCounters(): Counters {
       setupFailures: 0,
       unheardErrors: 0,
       lagMs: null,
+      quietMs: null,
       relay: null,
     },
   };
@@ -84,6 +89,7 @@ export function snapshot(
   subscriptions: number,
   replicas: ReplicaMetrics | undefined,
   readCache: ReadCacheStats | undefined,
+  quietMs: number | null = null,
 ): Metrics {
   return {
     statements: { ...counters.statements },
@@ -94,6 +100,7 @@ export function snapshot(
     live: {
       subscriptions,
       ...counters.live,
+      quietMs,
       relay: counters.live.relay === null ? null : { ...counters.live.relay },
     },
     replicas: replicas ?? null,

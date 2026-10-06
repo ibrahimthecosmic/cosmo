@@ -501,6 +501,45 @@ test('write integrity (B120–B129)', async (t) => {
       );
 
       await t.step(
+        'B307: a segment-list patch path names keys with dots and number-like keys',
+        async () => {
+          await reset();
+          const author = await client.author.create({
+            data: { email: 'k@x', name: 'k' },
+          });
+          await client.author.update({
+            where: { id: author.id },
+            data: {
+              meta: {
+                patch: [
+                  // One key holding dots, not three levels.
+                  { path: ['com.example.flag'], value: true },
+                  // An object key '0' under a missing parent: an object.
+                  { path: ['c', '0'], value: 1 },
+                  // An index under a missing parent: an array.
+                  { path: ['d', 0], value: 2 },
+                ],
+              },
+            } as Loose,
+          });
+          const [{ meta }] = await admin`select meta from authors`;
+          assertSame(
+            meta,
+            { 'com.example.flag': true, c: { '0': 1 }, d: [2] },
+            'each segment as written',
+          );
+          await throwsWith(
+            () =>
+              client.author.update({
+                where: { id: author.id },
+                data: { meta: { patch: [{ path: ['a', 1.5], value: 1 }] } },
+              } as Loose),
+            'must be a non-empty list of keys (strings) and array indexes (integers), got ["a",1.5]',
+          );
+        },
+      );
+
+      await t.step(
         'B128: a to-one nested update that reaches no row throws, and writes nothing',
         async () => {
           await reset();

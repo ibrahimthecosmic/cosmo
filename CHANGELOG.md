@@ -6,7 +6,8 @@ Tenant scopes (B260), the multi-tenant filter moved from every call site into
 the client; then the fifteenth assessment's findings (B282–B289): tenant scopes
 attacked, job queues and background work, and the hot path under a profiler;
 then the sixteenth's (B290–B298): randomized writes, a team on one schema, and
-observability in production.
+observability in production; then the seventeenth's (B299–B310): text beyond
+ASCII, time passing, and a primary with a real streaming standby.
 
 **Upgrading:** re-run `cosmo generate`. The artifact is format 3, which this
 cosmo writes and a format-2 artifact still reads; a cosmo before this release
@@ -23,6 +24,12 @@ is the one the driver's error carried and `cause` is that error, so a check of
 `error.name === 'PostgresError'` for a class-`08` / `57P01` failure does not. A
 payload naming a foreign key beside its relation is refused on `update` /
 `upsert` too (B295), and `skipDuplicates` refuses a `BelongsTo` `create` (B290).
+The driver fork moves to **v3.8.14** (B300, B306). A string holding a lone
+surrogate is refused before it binds (B308); a JSON `patch` path through a key
+that contains a dot or looks like a number no longer type-checks in its dotted
+spelling — write it as a segment list (`['com.example.flag']`, B307); and the
+case-insensitive pattern operators are refused on a nondeterministic collation,
+where Postgres refused them anyway (B309).
 
 ### Added
 
@@ -66,6 +73,31 @@ payload naming a foreign key beside its relation is refused on `update` /
   (`tests/integration/write_differential_test.ts`): seeded random writes with
   every nested op over every relation kind, checked against a reference model of
   the documented semantics.
+- **`subscribe: { every }`** (B303): a live query re-runs on an interval as well
+  as on change, for a query whose answer moves with the clock (`now()` in a
+  `$sql` fragment, a view over `now()`, a `CustomSql` such as
+  `run_at <=
+  now()`), which no write marks. An unchanged result stays quiet.
+  The guides say where the clock hides: [live queries](docs/live-queries.md),
+  the [read cache](docs/read-cache.md), [raw SQL](docs/raw-sql.md) and the queue
+  wake-up in [docs/queues.md](docs/queues.md).
+- **`$metrics().live.quietMs`** (B306): milliseconds since the stream (or the
+  relay connection) last delivered anything, keepalives included — the stall
+  signal `lagMs` could never be, since it holds its value between transactions.
+  A `cosmo relay` reports the same for its own stream. Fork v3.8.14's
+  `SubscriptionHandle.quietMs` underneath.
+- **A JSON patch path as a segment list** (B307): `path: ['a.b', 0, 'c']`, typed
+  from the shape like the dotted string, names a key holding a dot and tells an
+  object key `'0'` from an array index. An optional number-like key
+  (`Json<{ '404'?: string }>`) satisfies `JsonPure` now.
+- **Read replicas against a real standby** (B299, B301, B304): a read the
+  standby cancels on a conflict with recovery is retried on the primary
+  (`$metrics().replicas.conflicts`); a standby promoted beside the live primary
+  is parked as `diverged` and named through `onWarning` (`replica-diverged`),
+  while the primary listed as a replica keeps serving. CI and the `pg-matrix`
+  run the replica e2e against a streaming standby (`.github/start-standby.sh`,
+  `tests/integration/standby_test.ts`).
+- **Fake timers** in [docs/testing.md](docs/testing.md) (B300).
 - **A guide to queues and background work** (B287,
   [docs/queues.md](docs/queues.md)): the claim, short claims, retries with
   backoff, reclaiming on the database clock, deadlocks, advisory locks (and the
@@ -129,6 +161,47 @@ payload naming a foreign key beside its relation is refused on `update` /
 - **`cosmo migrate` pulled another branch's schema into this checkout** (B294)
   when its dev database had run that branch's files. A ledger holding files this
   checkout lacks now skips the pull hand-off and says why; `cosmo pull` warns.
+- **A live refresh could read a standby that had not replayed its cause**
+  (B299). The barrier was the commit record's start, and a standby that had
+  replayed everything up to the commit but not the commit itself reports exactly
+  that: the refresh read it, emitted the old rows and went quiet. It is the
+  commit record's end now.
+- **Every cosmo call hung under a test runner's fake timers** (B300). The driver
+  batched writes with `setImmediate` and connected with `setTimeout`, and
+  cosmo's refresh window, `loading` and timeouts used the globals too. Both take
+  their timers once at load now (fork v3.8.14), so database work keeps real time
+  under `vi.useFakeTimers()`, Jest, `@sinonjs/fake-timers` and Deno's
+  `FakeTime`.
+- **A standby promoted beside the primary served every read, silently** (B301):
+  every read saw a forked history. See "Added".
+- **`groupBy` on a `citext`, `ltree`, `hstore`, `inet` or `money` column**
+  (B302): an `orderBy` on the grouped column failed with 42803, and `citext`
+  grouped by its text, so `Alice` and `alice` were two groups. Such a column now
+  groups by itself and projects its text.
+- **A standby's recovery conflict read as "retry the transaction"** (B304), with
+  no transaction and no concurrent write in sight, and did not fail over. It is
+  retried on the primary, and where it cannot be, says what it is.
+- **Durations on the wall clock** (B305): a host clock stepped back (an NTP
+  step, a VM resume) kept a read-cache entry alive past its TTL, stretched a
+  live refresh's `lsnTimeout`, kept a parked replica parked and hid a silent
+  relay. Durations read the monotonic clock; the read-cache TTL ends on
+  whichever clock ends it first.
+- **`lagMs` was documented as a stall signal it cannot be** (B306); the guide
+  points at `quietMs` and says `lagMs` carries clock skew.
+- **A JSON patch path split on the dots inside a key** (B307): `'.a.b'` for a
+  key `'a.b'` wrote `{ a: { b } }`, and an object key `'0'` under a missing
+  parent created an array.
+- **A lone surrogate was stored as U+FFFD** (B308), after which a filter with
+  the same string matched a row holding a different one; in `jsonb` it failed as
+  a causeless 22P02. A string that is not well-formed UTF-16 — in a value, a
+  filter, a list or a JSON key — is refused by its path and offset.
+- **`iEq` / `iContains` / `iStartsWith` / `iEndsWith` / `iLike` on a
+  nondeterministic collation** (B309) failed as a bare 0A000 from Postgres. They
+  are refused before anything runs, naming `eq` and `$sql` with an explicit
+  `COLLATE`.
+- **`cosmo pull` failed on a LATIN1 database** (B310): the introspection query's
+  comments carried em dashes, which the server converts with the rest of the
+  statement. Every statement cosmo writes is ASCII, held by a unit test.
 
 ## v0.15.0 — 2026-10-05
 

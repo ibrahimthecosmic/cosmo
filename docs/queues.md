@@ -315,6 +315,14 @@ ready.on('data', (n) => {
 });
 ```
 
+It counts `queued` jobs, not _due_ ones, on purpose. A delayed retry's `runAt`
+is in the future when it is written, and it becomes due later with no write at
+all — so a live count with the claim's `runAt <= now()` condition added never
+refreshes when it does, and a worker waiting on it sleeps through the retry. If
+the wake-up must follow due-ness, re-run it on an interval too:
+`subscribe: { every: 5_000 }`
+([Live queries](live-queries.md#queries-over-the-clock)).
+
 ## Draining on shutdown
 
 On `SIGTERM`, stop claiming, let the jobs in hand finish, then disconnect.

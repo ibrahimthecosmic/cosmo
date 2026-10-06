@@ -501,10 +501,15 @@ containment index is 0.03 ms; a sequential scan, 415 ms.
 
 Updates take the whole shape (replacement) or `{ patch: […] }` — an ordered list
 of `{ path, value }` pairs compiled to chained `jsonb_set` calls, where `path`
-is a dotted string **computed from `Shape`** (an array element is a numeric
-segment, e.g. `.keywords.0`) and `value` is typed against exactly what lives
-there. There is no key-deletion op: `Shape` is a closed contract, so deleting a
-key would make the stored value violate it.
+is **computed from `Shape`** and `value` is typed against exactly what lives
+there. A path is a dotted string (an array element is a numeric segment, e.g.
+`.keywords.0`) or a list of segments (`['keywords', 0]`: a key is a string, an
+index a number). The list names any key; the dotted string only keys with no dot
+in them that do not look like a number — `'.com.example.flag'` would split into
+three levels, and `.codes.404` would read `404` as an index — so a key like
+those is reached as `['com.example.flag']` or `['codes', '404']`, and the type
+layer refuses the dotted spelling for it. There is no key-deletion op: `Shape`
+is a closed contract, so deleting a key would make the stored value violate it.
 
 <!-- docs-check: no-run -->
 

@@ -1023,6 +1023,21 @@ export function mapError(
       });
     case '40001':
     case '40P01':
+      // A standby cancelling a read because replay needed what it held
+      // (rows a VACUUM removed, a lock an ALTER took): no transaction and
+      // no concurrent write from the reader's side (B304). A read cosmo
+      // routed there was already retried on the primary; this is what the
+      // retry could not cover — a stream past its first row, a `$replica`
+      // pinned read.
+      if (/conflict with recovery/.test(wire.message)) {
+        return new ConcurrencyError({
+          ...info,
+          message:
+            `cosmo: a standby cancelled the read on a conflict with recovery — ${
+              wire.detail ?? wire.message
+            } — read it again, or on the primary (SQLSTATE ${code})`,
+        });
+      }
       return new ConcurrencyError({
         ...info,
         message: `cosmo: transaction failed on a concurrent write (${

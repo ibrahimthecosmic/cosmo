@@ -287,6 +287,17 @@ regardless of refresh load.
   client methods discriminate on `Q['subscribe'] extends true`
   (`src/types/client.ts`); the widening updates those conditionals and the
   pinned tests (probe → fix → pin loop).
+- **`every`** (B303): `subscribe: { every: ms }` also marks the subscription
+  stale on an interval, for a query that reads the clock (`now()` in a `$sql`
+  fragment, a view over `now()`, a `CustomSql` expression) — its answer moves
+  with no write, so no change ever marks it. A tick is an ordinary non-neutral
+  mark with no transaction (`LiveEngine#markStale(id, null, false)`, the matview
+  `$refresh` path): it opens or joins the throttle window, coalesces, counts in
+  `marks`, and emit suppression keeps an unchanged result quiet. A positive
+  finite number, else refused at subscribe time; the interval is unref'd and
+  cleared by `destroy()`. Not detected: cosmo does not find clock-reading views
+  or expressions on its own (decided 2026-10-06 — docs plus the knob; detection
+  through `pg_depend` was the rejected third option).
 - Refresh = re-run the compiled statement (app resolvers re-run too —
   `custom-columns.md` documents the per-emit cost; the throttle window is the
   cost lever). A refresh that fails leaves the subscription stale and retries

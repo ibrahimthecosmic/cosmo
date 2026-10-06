@@ -424,8 +424,11 @@ const GATES: {
     // relation brand first, when every `BelongsTo` into the hub resolved
     // all of the hub's members (1,000 tables took 33.7 s to check where they
     // now take 10.0 s, while instantiations rose 17 %). 37.7K measured
-    // (2026-09-29).
-    assignability: { registry: 41_500 },
+    // (2026-09-29). Round 17 (2026-10-06): 41,465 → 41,538 — `Metrics`'
+    // new members (`quietMs`, replica `conflicts` / `diverged`) and
+    // `JsonPatch`'s segment-list form (B307: ~17 of the 73); proportional
+    // growth, not a new closure.
+    assignability: { registry: 42_500 },
     ceilings: {
       // B75 — linear, paid once per program. 151K until 2026-09-29, then
       // 166.2K with B154's brand test and 174.4K with B155's enum guard.

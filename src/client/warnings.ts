@@ -20,7 +20,9 @@ export type CosmoWarningCode =
   /** `$disconnect` is waiting on manual transactions. */
   | 'open-transactions'
   /** The relay did not take this client's registrations. */
-  | 'relay-matching-declined';
+  | 'relay-matching-declined'
+  /** A replica is out of recovery and is not the primary (B301). */
+  | 'replica-diverged';
 
 /** One warning, as `onWarning` receives it. */
 export interface CosmoWarning {

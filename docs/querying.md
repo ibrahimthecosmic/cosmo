@@ -141,6 +141,13 @@ const term = '100%'; // from a search box
 await client.post.findMany({ where: { title: { iContains: term } } });
 ```
 
+On a column under a nondeterministic collation (an ICU one with `ks-level2`,
+say), the `i…` operators and `iLike` are refused before anything runs: Postgres
+has no `ILIKE` there. `eq` already compares under the column's collation —
+case-insensitively, for a case-insensitive one — and any other comparison is
+`$sql` with an explicit `COLLATE`. Postgres 13–17 refuse `LIKE` there too
+(`contains`, `startsWith`, `endsWith`, `like`); 18 runs it.
+
 A plain value is always equality shorthand: `{ title: 'x' }` is
 `{ title: { eq: 'x' } }`. A null test is the `isNull` operator, not
 `null`/`{ not: null }` — Postgres's three-valued logic makes a dedicated

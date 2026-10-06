@@ -78,13 +78,20 @@ export type QueryCommon<
 // client-level throttle; the object form overrides the trailing-edge
 // throttle window (milliseconds) per subscription.
 /** @internal */
-export type SubscribeKnob = true | { throttle?: number };
+// `every` (B303): also re-run on an interval, in ms — for a query that reads
+// the clock (`now()` in a `$sql`, a view, a CustomSql), whose answer no write
+// changes.
+export type SubscribeKnob = true | { throttle?: number; every?: number };
 
 // The offset findMany's knob adds `count: false` (B233): the live surface
 // without its total — no refresh counts, and `count`/`pages`/`last()` are
 // typed away. Only the literal: the result type follows it.
 /** @internal */
-export type ListSubscribeKnob = true | { throttle?: number; count?: false };
+export type ListSubscribeKnob = true | {
+  throttle?: number;
+  every?: number;
+  count?: false;
+};
 
 // The streaming knob (specs/streaming-reads.md): `true` walks the result
 // through a server-side cursor in chunks of the default size; the object form

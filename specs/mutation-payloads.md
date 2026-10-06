@@ -72,16 +72,22 @@ export type ScalarListUpdate<Type extends PGScalar> =
     set?: Type[]; // explicit replacement, for symmetry/readability
   };
 
-// One typed patch: a dotted path into Shape plus the value at that path.
-// Arrays contribute a numeric segment and recurse on the element type.
-export type JsonPatch<T, P extends string = ''> = T extends readonly (infer E)[]
-  ?
-    | { path: `${P}.${number}`; value: E }
-    | JsonPatch<E, `${P}.${number}`>
+// One typed patch: a path into Shape plus the value at that path. Arrays
+// contribute a numeric segment and recurse on the element type. Two
+// spellings (B307): a segment list (any key), and the dotted string, offered
+// only while every key on the way holds no dot and does not look like a
+// number (`P` turns `never` past one).
+export type JsonPatch<
+  T,
+  P extends string = '',
+  S extends JsonPathSegment[] = [],
+> = T extends readonly (infer E)[] ?
+    | { path: `${P}.${number}` | readonly [...S, number]; value: E }
+    | JsonPatch<E, `${P}.${number}`, [...S, number]>
   : T extends JsonObject ? {
       [K in keyof T & string]:
-        | { path: `${P}.${K}`; value: T[K] }
-        | JsonPatch<T[K], `${P}.${K}`>;
+        | { path: DottedKey<P, K> | readonly [...S, K]; value: T[K] }
+        | JsonPatch<T[K], DottedKey<P, K>, [...S, K]>;
     }[keyof T & string]
   : never;
 
@@ -278,11 +284,19 @@ client.job.update({
   runtime, and `jsonb_set` creates only the last key: under a missing parent it
   returned the document unchanged (B127). Each deeper patch therefore first sets
   every missing parent, `coalesce(doc #> '{prefix}', <empty>)` with `'[]'` when
-  the next segment is an index and `'{}'` otherwise, read off the path alone.
-  The document is named once, in a sub-select, so a chain of patches never
-  repeats it. A typed patch always lands. A parent that exists but holds a
-  scalar or JSON `null` (a shape violation already in the data) keeps
-  `jsonb_set`'s behaviour: nothing changes.
+  the next segment is an index and `'{}'` otherwise, read off the path alone: in
+  a segment list an index is a number and a key a string, so an object key `'0'`
+  makes an object (B307); in the dotted spelling a digit segment is an index,
+  which the type layer keeps true by offering that spelling only for keys that
+  do not look like a number.
+- **A key holding a dot** (`'com.example.flag'`, an e-mail, a domain): reached
+  only by a segment list (`['com.example.flag']`). The dotted spelling splits on
+  every dot, so it would write `{ com: { example: { flag } } }`, a document that
+  no longer matches its shape; the type layer refuses it for such a key and for
+  any path through one (B307). The document is named once, in a sub-select, so a
+  chain of patches never repeats it. A typed patch always lands. A parent that
+  exists but holds a scalar or JSON `null` (a shape violation already in the
+  data) keeps `jsonb_set`'s behaviour: nothing changes.
 - **Array-index paths past the end** (`.keywords.99` on a 2-element array):
   type-legal (`${number}` can't know lengths); `jsonb_set` appends at the end
   for out-of-range indices — documented runtime semantics, not a type error.
@@ -315,10 +329,10 @@ Postgres judges.
   dropped, so the object compiled to `set col = col` and reported success.
 - **at least one of them** — see the empty-object edge case above.
 - `set` on a list is **an array**; `patch` is a **non-empty list of
-  `{ path, value }`** whose `path` starts with `.`. `patch: 'x'` and an entry
-  with no `path` were raw TypeErrors out of `jsonPatch`, and a path without the
-  leading dot split to an empty array, so `jsonb_set` replaced the whole
-  document.
+  `{ path, value }`** whose `path` starts with `.`, or is a non-empty list of
+  string keys and integer indexes. `patch: 'x'` and an entry with no `path` were
+  raw TypeErrors out of `jsonPatch`, and a path without the leading dot split to
+  an empty array, so `jsonb_set` replaced the whole document.
 
 Several keys stay legal wherever this spec folds them: the numeric order
 (`(current + increment − decrement) × multiply ÷ divide`) and `remove` before

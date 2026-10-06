@@ -135,11 +135,14 @@ the **old** rows — and then nothing, because the mark has been answered. A liv
 query silently stuck on stale data is a worse failure than a slow one.
 
 So cosmo refreshes from a standby only when it can prove that standby already
-has the change. Every invalidation that arrives over replication carries its
-transaction's commit LSN; before refreshing on a replica, cosmo waits for that
-node's `pg_last_wal_replay_lsn()` to pass it. If the node does not catch up
-quickly (250 ms by default), the refresh reads the **primary** instead. Waiting
-is never an error and never delays a refresh beyond that budget.
+has the change. Every invalidation that arrives over replication carries the
+position where its transaction's commit record ends; before refreshing on a
+replica, cosmo waits for that node's `pg_last_wal_replay_lsn()` to reach it.
+(The end, not the start: a standby that has replayed everything up to a commit
+but not the commit itself reports exactly the commit's start.) If the node does
+not catch up quickly (250 ms by default), the refresh reads the **primary**
+instead. Waiting is never an error and never delays a refresh beyond that
+budget.
 
 Some refreshes have no LSN to wait for, and those always read the primary:
 
@@ -172,9 +175,19 @@ and returns normally. That node is then **parked** for a cooldown (10 s by
 default) so the next reads skip it instead of paying for a failed connect each
 time. After the cooldown it is eligible again, and the next read is the probe.
 
+A read the standby itself cancels is retried on the primary too. Replay cannot
+wait forever for a long read: when it needs rows the read's snapshot still sees
+(a `VACUUM` on the primary removed them) or a lock the read holds (an
+`ALTER TABLE`), the standby cancels the read after `max_standby_streaming_delay`
+— "canceling statement due to conflict with recovery". The primary would have
+answered, so cosmo asks it, once; the node stays in service, and the retry is
+counted as `conflicts`. Only where no retry is possible (a `stream` walk past
+its first row) does the error reach you, as a `ConcurrencyError` that says it
+was a recovery conflict.
+
 Two things this deliberately does _not_ do:
 
-- **A server error never fails over.** A syntax error, a permission error, a
+- **No other server error fails over.** A syntax error, a permission error, a
   statement timeout — the server answered, and it answers the same way on every
   node. Retrying it elsewhere buys a second failure and hides which node
   replied.
@@ -195,10 +208,12 @@ if (metrics.replicas !== null) {
   console.log({
     reads: metrics.replicas.reads, // statements a replica served
     failovers: metrics.replicas.failovers, // retried on the primary
+    conflicts: metrics.replicas.conflicts, // cancelled by recovery, retried
     lsnWaits: metrics.replicas.lsnWaits, // refreshes that waited
     lsnWaitMs: metrics.replicas.lsnWaitMs, // total ms spent waiting
     lsnFallbacks: metrics.replicas.lsnFallbacks, // refreshes sent to primary
-    nodes: metrics.replicas.nodes, // per replica: reads, failovers, parked, pool
+    nodes: metrics.replicas.nodes, // per replica: reads, failovers, conflicts,
+    // parked, diverged, pool
   });
 }
 ```
@@ -230,9 +245,16 @@ Two numbers worth an alert:
 - **`lsnFallbacks` climbing in lockstep with `reads`** — the node is answering
   reads but reports no replay position, so it is not a standby at all. A primary
   listed by mistake, a pooler routing to the primary, or a standby that has been
-  promoted. Ordinary reads are still correct; live queries just never get the
-  benefit. cosmo re-checks once per cooldown, so a standby rebuilt behind the
-  same URL starts serving refreshes again without a restart.
+  promoted. If it is the primary itself (same cluster, same timeline), ordinary
+  reads are still correct; live queries just never get the benefit. cosmo
+  re-checks once per cooldown, so a standby rebuilt behind the same URL starts
+  serving refreshes again without a restart.
+- **`nodes[i].diverged`**, with a `replica-diverged` warning — the node is out
+  of recovery and is _not_ the primary: a standby promoted while the primary
+  stayed up (a failover drill, a split brain, an orchestrator acting during a
+  partition). Its history forked at the promotion, so cosmo sends it no reads
+  until it is a standby again. It finds out within a cooldown of the promotion
+  (10 s by default); reads in that window still went there.
 
 ## Tuning
 

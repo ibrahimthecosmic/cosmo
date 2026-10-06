@@ -121,6 +121,26 @@ validators (`validators.md`), so a payload the validators pass is one the
 compiler takes. It stops where a row payload or a filter begins; the walkers'
 own intake reads those.
 
+Two refusals sit outside the walkers, because the value — not its shape — breaks
+before Postgres can judge it:
+
+- **A lone surrogate** (B308). A JS string can hold an unpaired surrogate (a
+  request body cut mid-character); Postgres cannot, and stored it as U+FFFD —
+  after which a filter with the same string matched a row holding a different
+  one — or, in `jsonb`, failed as a causeless 22P02. Every bound value is
+  checked where the statement cache reads it off the query (`cache.ts#extract`,
+  the one place a hit and a miss both pass), so values, filter operands, list
+  elements and JSON documents (keys included) are covered with the caller's path
+  and the offset (`intake.ts#illFormedAt`). `String.prototype.isWellFormed`
+  keeps it O(1) for one-byte strings.
+- **`ILIKE` under a nondeterministic collation** (B309). The artifact records
+  the collation (`ColumnMeta.nondeterministic`), and Postgres has no `ILIKE`
+  there on any version, so `iEq`, `iContains`, `iStartsWith`, `iEndsWith` and
+  `iLike` are refused at compile time, naming `eq` (which already compares under
+  the column's collation) and `$sql` with an explicit `COLLATE`. `LIKE` stays
+  the server's to judge: 18 runs it, 13–17 refuse it, and the compiler does not
+  know the server's version.
+
 `showValue`, `showPath` and `nearestName` live in `context.ts` so every refusal
 names the model, the verb, the path as the caller wrote it and what arrived.
 `errors.md` "Input the database never sees" states the general line between what
