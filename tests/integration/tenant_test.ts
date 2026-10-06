@@ -9,7 +9,7 @@ import { test } from '../runtime.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { createClient } from '../../src/mod.ts';
+import { CosmoError, createClient, NotFoundError } from '../../src/mod.ts';
 import { cacheOf } from '../../src/client/cache.ts';
 import { assertSame } from './asserts.ts';
 import {
@@ -346,7 +346,7 @@ test('tenant scopes (B260)', async (t) => {
           const artifact = JSON.parse(
             readFileSync(join(dir, 'cosmo.metadata.json'), 'utf8'),
           );
-          assert(artifact.version === 3, 'format 3');
+          assert(artifact.version === 4, 'format 4');
           assert(
             artifact.tenantKey.column === 'workspace_id' &&
               artifact.tenantKey.prop === 'workspaceId',
@@ -390,6 +390,26 @@ test('tenant scopes (B260)', async (t) => {
           'seed two workspaces through $unscoped and the scopes',
           async () => {
             assert(db.$unscoped === raw, '$unscoped is built once');
+            // A view on the root, as a scope is (B321): its lifecycle
+            // members were the root's, so `$unscoped.$disconnect()` ended
+            // the app's pool.
+            for (
+              const member of [
+                '$disconnect',
+                '$metrics',
+                '$cache',
+                '$ready',
+                '$verify',
+                '$scope',
+              ]
+            ) {
+              assert(!(member in raw), `$unscoped.${member}`);
+            }
+            assert(
+              typeof (raw as Loose).$transaction === 'function' &&
+                (raw as Loose).$primary !== undefined,
+              '$unscoped keeps $transaction and $primary',
+            );
             await raw.workspace.createMany({
               data: [{ name: 'one' }, { name: 'two' }],
             });
@@ -443,6 +463,10 @@ test('tenant scopes (B260)', async (t) => {
             db.task.findMany();
           } catch (error) {
             message = (error as Error).message;
+            assert(
+              (error as CosmoError).reason === 'tenant-scope',
+              'root refusal reason (B322)',
+            );
           }
           assertContains(
             message,
@@ -621,6 +645,10 @@ test('tenant scopes (B260)', async (t) => {
             });
           } catch (error) {
             guard = (error as Error).message;
+            assert(
+              (error as CosmoError).reason === 'tenant-scope',
+              'stamp guard reason (B322)',
+            );
           }
           assertContains(
             guard,
@@ -720,6 +748,14 @@ test('tenant scopes (B260)', async (t) => {
               await run();
             } catch (error) {
               refused = (error as Error).message;
+              // Its own reason, to alert on (B322) — but a miss stays a
+              // NotFoundError, as a missing row's.
+              assert(
+                error instanceof NotFoundError ||
+                  (error instanceof CosmoError &&
+                    error.reason === 'tenant-scope'),
+                `reason: ${(error as CosmoError).reason}`,
+              );
             }
             assertContains(refused, message);
           };

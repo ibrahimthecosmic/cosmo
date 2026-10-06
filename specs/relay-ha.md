@@ -108,7 +108,7 @@ standby exactly as on a leader, so a rotated token never reads as "not leader".
 
 ### Acquisition
 
-The standby loop, every `acquireIntervalMs` (default 1000), on its own ordinary
+The standby loop, every `acquireInterval` (default 1000), on its own ordinary
 pooled connection. It is **one loop in either role**: a poll reschedules itself
 when it ends, and nothing else starts a poll while one runs — a demotion that
 fires mid-poll replaces only a _pending_ poll (backlog B85).
@@ -149,7 +149,7 @@ partition, a firewall cutting an established connection — leaves it queueing t
 query and retrying the connection forever: `connect_timeout` never fires,
 because connecting succeeded. A standby would then wait in silence, never
 report, never retry, and block its own shutdown. Each poll is therefore held as
-a cancellable query and abandoned after `max(2000, acquireIntervalMs × 3)`:
+a cancellable query and abandoned after `max(2000, acquireInterval × 3)`:
 `cancel()` rejects it at once (57014) and the loop reports and reschedules.
 Probed both ways — the hang itself, and that cancelling is what ends it without
 an unhandled rejection (ending the pool instead raises one from inside the
@@ -165,9 +165,9 @@ slot's confirmed position becomes the replay buffer's `base` and the `head`,
 every table is decoded during the grace, and each connecting app replays from
 its `since`.
 
-The one difference is the grace's length. `graceMs` (default 2000, twice the
+The one difference is the grace's length. `grace` (default 2000, twice the
 client backoff cap) becomes a real configuration key rather than a test knob,
-and takeover gets its own: **`takeoverGraceMs`, default 10000**. A failover's
+and takeover gets its own: **`takeoverGrace`, default 10000**. A failover's
 reconnect is slower than a restart's — the app must notice a dead socket, walk
 its URL list (or wait out an LB probe interval), and the standby's own poll
 precedes all of it.
@@ -178,7 +178,7 @@ is that confirmed position, so rule 1 of `relay.md` "Resumability"
 (`since >= base`) holds. During the grace every table is decoded, so each table
 is complete from the base, which is at or before `since` — rule 2 holds. Both
 rules hold for every app that reconnects inside the grace, which is what
-`takeoverGraceMs` buys.
+`takeoverGrace` buys.
 
 Two apps still reset once, exactly as they do across a restart today:
 
@@ -247,7 +247,7 @@ That is why this frame ships in both modes.
    that the slot is held by another process; which one is the next standby
    poll's news, and printing it twice would mean parsing a server message for a
    number `/healthz` already reports.
-2. **`stallTimeoutMs` (default 30000) with no stream, whatever the cause.** This
+2. **`stallTimeout` (default 30000) with no stream, whatever the cause.** This
    is the partition case: a leader that cannot reach Postgres cannot learn that
    it has been replaced, and its apps must not wait for it. _Built, and the
    reason this signal is not a belt-and-braces one:_ a connection that is
@@ -295,10 +295,10 @@ curl -fsS -XPOST -H "Authorization: Bearer $COSMO_RELAY_TOKEN" \
 `POST /v1/step-down` runs exactly the demotion the fence runs — no `stalled`
 frame (nothing stalled), every connection closed with 1012 `failover`, the
 subscription released and the instance ended, which is what frees `active_pid` —
-and then **holds off**: for `stepDownHoldMs` (default 10 s) this process does
-not attempt the slot again, so the standby's poll is the one that takes it.
-After the hold it polls like any other standby, so a "pair" of one takes its own
-slot back rather than leaving the database unrelayed.
+and then **holds off**: for `stepDownHold` (default 10 s) this process does not
+attempt the slot again, so the standby's poll is the one that takes it. After
+the hold it polls like any other standby, so a "pair" of one takes its own slot
+back rather than leaving the database unrelayed.
 
 The listener stays up throughout, in the standby's role: `/healthz` answers
 `503`, `/metrics` reports `role: "standby"`, and `/v1/stream` refuses upgrades
@@ -383,13 +383,13 @@ URL than the previous one.
 {
   "relay": {
     "ha": true, // stand by instead of exiting when the slot is held
-    "acquireIntervalMs": 1000,
-    "graceMs": 2000, // was a test knob; now configurable
-    "takeoverGraceMs": 10000,
-    "stallTimeoutMs": 30000,
-    "stepDownHoldMs": 10000, // after a step-down, leave the slot alone this long
+    "acquireInterval": 1000,
+    "grace": 2000, // was a test knob; now configurable
+    "takeoverGrace": 10000,
+    "stallTimeout": 30000,
+    "stepDownHold": 10000, // after a step-down, leave the slot alone this long
     "priority": 0, // higher wins; equal is no preference (see below)
-    "failbackAfterMs": 30000 // hand over to a higher priority up this long; 0 disables
+    "failbackAfter": 30000 // hand over to a higher priority up this long; 0 disables
   }
 }
 ```
@@ -397,7 +397,7 @@ URL than the previous one.
 Flags mirror them: `--ha`, `--acquire-interval`, `--grace`, `--takeover-grace`,
 `--stall-timeout`, `--step-down-hold`, `--ha-priority`, `--failback-after`.
 `priority` is any integer (negative included — "never lead if anyone else can"
-is a legitimate wish for a cross-region spare); `failbackAfterMs` is a
+is a legitimate wish for a cross-region spare); `failbackAfter` is a
 non-negative integer, and `0` disables failback while keeping the acquisition
 preference. _Built:_ a negative value needs the `=` form — `--ha-priority=-5`,
 not `--ha-priority -5` — because `parseArgs` cannot tell a dashed value from a
@@ -414,7 +414,7 @@ that made it, so there is nothing for a standby to take over.
   and a readiness probe on `/healthz` works as-is: the standbys fail the probe,
   the Service routes to the leader, and apps need no list. Systemd units on
   separate hosts work too, with every URL in `subscribe.relay.url`.
-- **`wal_sender_timeout` is the failover bound**, not `acquireIntervalMs`. A
+- **`wal_sender_timeout` is the failover bound**, not `acquireInterval`. A
   leader that stops or crashes releases the slot with its TCP connection —
   _probed at 51 ms_ — but a host that vanishes without closing TCP holds
   `active_pid` until the server times the walsender out, **60 s by default**.
@@ -502,7 +502,7 @@ _Probed_ (Postgres 16.15, the fork, two `REPLICATION` roles without superuser):
 
 **Health is freshness.** A standby is healthy when its probe session has run a
 query recently: `state_change` is at most `staleAfterMs` old, where
-`staleAfterMs = max(2000, 3 × acquireIntervalMs)` — the bound a hung poll is
+`staleAfterMs = max(2000, 3 × acquireInterval)` — the bound a hung poll is
 already cancelled at. That is the health that matters: a process that is polling
 the primary every second can take the slot from it; a process whose session is
 idle for longer is hung, partitioned or gone, whatever `kill -0` would say about
@@ -532,13 +532,13 @@ the host vanished, and a peer that is not fresh is not a candidate. Ties fall
 back to today's first-come race.
 
 **Failback.** A leader that sees a healthy standby with a strictly higher
-priority present for `failbackAfterMs` (default 30 000) steps down through the
-existing step-down path — the same `demote()` plus the same `stepDownHoldMs`
+priority present for `failbackAfter` (default 30 000) steps down through the
+existing step-down path — the same `demote()` plus the same `stepDownHold`
 hold-off — so that standby's poll is the one that takes the slot. Nothing about
 the handover is new: apps are closed with 1012 `failover`, walk their URL list,
 find the new leader and resume from their `since` under the takeover grace, so
 **a connected, current app does not reset** — the acceptance the e2e pins.
-`failbackAfterMs: 0` disables failback while keeping the acquisition preference,
+`failbackAfter: 0` disables failback while keeping the acquisition preference,
 for an operator who wants the preferred process to win a race but never wants
 leadership to move on its own. The wait exists so a standby that flickers into
 view does not cost an outage: thirty seconds of continuous health is the bar.
@@ -547,7 +547,7 @@ view does not cost an outage: thirty seconds of continuous health is the bar.
 
 1. Only a _standby_ with a _strictly higher_ priority moves a leader. Once the
    preferred process leads, no one outranks it, and it stays.
-2. The stepping-down leader holds off for `stepDownHoldMs`, and its own deferral
+2. The stepping-down leader holds off for `stepDownHold`, and its own deferral
    applies when it polls again: as a standby that sees the preferred process
    leading, it waits (the slot is held); as one that sees the slot still free
    with the preferred process present, it defers for `deferMs` and then takes
@@ -568,7 +568,7 @@ view does not cost an outage: thirty seconds of continuous health is the bar.
    and unable to acquire — no `REPLICATION`, say). Yielding to the second
    forgets the first, which is a candidate again at the next poll, so the leader
    alternates between them for ever, closing the connected apps once every
-   `failbackAfterMs` and a poll. Replayed over ten minutes of one-second polls,
+   `failbackAfter` and a poll. Replayed over ten minutes of one-second polls,
    the single memory hands over 19 times and the set twice. `decideRole` now
    returns the set to carry to the next poll, already pruned and grown, so the
    whole rule lives in the pure half and the unit suite replays those ten
@@ -629,7 +629,7 @@ them.
 | Pre-check               | `active_pid` query before each attempt               | A bare attempt per second writes a server-side ERROR per second while the leader is healthy. The query is one round trip on a connection already held.         |
 | Takeover grace          | Its own key, default 10 s                            | Failover reconnects are slower than restart reconnects (dead socket, URL walk, probe interval). Inside the grace every table is complete from the base.        |
 | Stall frame             | Both modes, informational, advances the position     | A relay whose stream is down tells nobody today. The client already reports one error per outage; this gives it the event.                                     |
-| Fence signals           | `55006` from the reconnect loop, or `stallTimeoutMs` | The first is free where the database refuses connections; the second is the partition, where the fork's own reconnect hangs and no error ever arrives.         |
+| Fence signals           | `55006` from the reconnect loop, or `stallTimeout`   | The first is free where the database refuses connections; the second is the partition, where the fork's own reconnect hangs and no error ever arrives.         |
 | Demotion teardown       | Close 1012, end the pool, drop all state             | _Probed:_ `sql.end()` is what stops the fork's reconnect loop. Anything less lets a demoted leader silently re-acquire the slot with a stale head.             |
 | Standby on `/v1/stream` | `503 not leader`, no handshake                       | One HTTP round trip to move on, and no socket that looks alive but will never carry a frame. A redirect would need the leader to advertise an address.         |
 | Client failover         | A round per attempt, no preference                   | Leadership does not return to `url[0]`; preferring it costs a wasted 503 on every reconnect and a second storm on failback.                                    |
@@ -639,14 +639,14 @@ them.
 | One poll at a time      | The running poll schedules the next                  | A stall demotion mid-poll once started a second loop: on recovery the loser's `55006` demoted the winner, whose stream kept the slot (B85).                    |
 | Persistent buffer       | Not built — see "Out of scope"                       | The slot re-delivers everything a current app is missing; a file would rescue only apps already behind, and only when both relays share a volume.              |
 | Step-down               | `POST /v1/step-down`, the fence's own teardown       | A planned handover and a fence differ in the trigger, not the work; reusing the path means one demotion to reason about and one to test.                       |
-| Step-down hold-off      | `stepDownHoldMs`, default 10 s, then poll again      | Without it the stepping-down process races the standby for the slot it just released. After the hold a lone process takes its own slot back.                   |
+| Step-down hold-off      | `stepDownHold`, default 10 s, then poll again        | Without it the stepping-down process races the standby for the slot it just released. After the hold a lone process takes its own slot back.                   |
 | Preference              | An integer priority per process; higher wins         | The only question an operator has is "which of these should lead when it can"; one number answers it and the default answers "no preference".                  |
 | Advertisement           | `application_name` on the sessions already held      | _Probed:_ the walsender carries the startup name and is the slot's `active_pid`; the poll re-labels the probe with `set_config`. No channel, no frame.         |
 | Health                  | `state_change` within `max(2 s, 3 × interval)`       | A standby that polls can take the slot; one that has not polled is hung, partitioned or gone. The same bound the hung poll is cancelled at.                    |
 | Role visibility         | One role per set, or `pg_read_all_stats`; else inert | _Probed:_ another role's `application_name` is public but its `state_change` is not — priority is readable, health is not. An unreadable peer is warned once.  |
-| Failback                | The step-down path after `failbackAfterMs`           | A planned handover already exists and is tested with `resets === 0`; a failback is that handover with a different trigger. `0` keeps the acquisition side.     |
+| Failback                | The step-down path after `failbackAfter`             | A planned handover already exists and is tested with `resets === 0`; a failback is that handover with a different trigger. `0` keeps the acquisition side.     |
 | Deferral                | Bounded at `deferMs = staleAfterMs`, then attempt    | A preferred standby that is up and not taking a free slot must not keep the set unrelayed; a dead one leaves or goes stale before the bound is reached.        |
-| One hand-over per peer  | Remember every instance yielded to, as a set         | A standby that was present and did not take the slot would otherwise be offered it every `failbackAfterMs`; one remembered id lets two such alternate.         |
+| One hand-over per peer  | Remember every instance yielded to, as a set         | A standby that was present and did not take the slot would otherwise be offered it every `failbackAfter`; one remembered id lets two such alternate.           |
 | Slot in the name        | An 8-hex fingerprint of the slot                     | _Built:_ `pg_stat_activity` is database-wide, so two sets sharing a database would otherwise defer and hand over to each other. A set is one slot's processes. |
 | Identity                | An 8-hex instance id, not the OS pid                 | _Built:_ pids are not unique across hosts, and the e2e runs a set in one process.                                                                              |
 
@@ -663,14 +663,14 @@ them.
   the process, the standby promotes within one poll, and apps that reconnect
   inside the takeover grace resume without a reset.
 - **Leader partitioned from Postgres, reachable by apps**: `stalled` at once;
-  demotion at `stallTimeoutMs` (or immediately if the fork's retry reaches the
+  demotion at `stallTimeout` (or immediately if the fork's retry reaches the
   server and reports `55006`); apps move on the 1012 close.
 - **Postgres down for everyone**: the leader stalls and demotes; both processes
   poll; apps report one outage each and retry. When the database returns, one
   wins the race and the other logs its pid.
 - **Step-down with no standby running**: the process holds the slot off for
-  `stepDownHoldMs` and then takes it back. Apps see one outage instead of
-  waiting for an operator — the same shape as a relay restart.
+  `stepDownHold` and then takes it back. Apps see one outage instead of waiting
+  for an operator — the same shape as a relay restart.
 - **Step-down on a process that is not leading**: `409` naming the pid its last
   poll saw; nothing moves, and the operator's script can POST to both.
 - **Step-down between `onsubscribe` and the role machine recording the stream**:
@@ -699,9 +699,9 @@ them.
   modes, for the supervisor to restart. Only the **held-slot** check changes
   under `--ha`: it starts a standby instead of exiting.
 - **A preferred standby joins a running lower-priority leader**: the leader sees
-  it healthy for `failbackAfterMs`, steps down, holds off; the standby's next
-  poll finds the slot free with no one above it and takes it. A connected app
-  follows with `resets === 0` (the e2e's acceptance).
+  it healthy for `failbackAfter`, steps down, holds off; the standby's next poll
+  finds the slot free with no one above it and takes it. A connected app follows
+  with `resets === 0` (the e2e's acceptance).
 - **The preferred process crashes right after the leader stepped down**: its
   sessions vanish; nobody takes the slot during the hold; after it the old
   leader polls, sees no candidate, and takes the slot back — one hold-off of an
@@ -715,15 +715,15 @@ them.
   loser stands by and does not outrank the winner, so nothing moves again.
 - **A leader's own priority is raised by a restart**: a restart is a new process
   that starts as a standby (the other holds the slot); the leader sees a
-  healthier-placed standby and yields after `failbackAfterMs`. That is the
+  healthier-placed standby and yields after `failbackAfter`. That is the
   operator's way to move leadership durably: change the priority, restart.
 - **`POST /v1/step-down` on the preferred leader**: it hands over and holds off;
   the lower-priority process defers `deferMs` (the preferred one is still
-  present) and then takes the slot; after `failbackAfterMs` of the preferred
+  present) and then takes the slot; after `failbackAfter` of the preferred
   process standing healthy, leadership returns to it. A step-down moves
   leadership for at most one failback period against a priority — to move it for
   longer, stop the process or lower its priority.
-- **`failbackAfterMs: 0`**: the leader keeps the slot with a higher-priority
+- **`failbackAfter: 0`**: the leader keeps the slot with a higher-priority
   standby healthy beside it, indefinitely; its `/metrics` shows the peer. The
   acquisition preference still decides the next free slot.
 - **A relay under another database role**: seen (public `application_name`),
@@ -742,8 +742,8 @@ them.
 
 - `relay.md`: the "No high availability in v1" non-goal is amended, and the
   "Relay HA" future-work entry becomes this spec. The `stalled` frame joins the
-  wire for both modes; `graceMs` becomes configuration; the held-slot start
-  error keeps its wording without `--ha`.
+  wire for both modes; `grace` becomes configuration; the held-slot start error
+  keeps its wording without `--ha`.
 - `relay-matching.md`: nothing new. Registrations are per connection and a
   reconnect's `hello` carries them all, so a failover re-registers every
   footprint with the new leader through the path a reconnect already uses.
@@ -813,11 +813,11 @@ them.
   passes only under `--ha`. `src/relay/mod.ts` gains `role`, `demote()`,
   `observeLeader()`, the standby route answers and the new counters;
   `streamLost` sends the `stalled` frames and `streamUp` the `streaming` one,
-  and `start(position, graceMs)` takes the grace to use, so promotion differs
-  from a cold start by one argument. `src/client/wire.ts` gains the two frame
-  types (the client's frame switch has no `default`, so an older client ignores
-  them — neither needs negotiating). `src/client/relay.ts` gains the URL round,
-  the stall latch and the three counters; `src/client/transport.ts` +
+  and `start(position, grace)` takes the grace to use, so promotion differs from
+  a cold start by one argument. `src/client/wire.ts` gains the two frame types
+  (the client's frame switch has no `default`, so an older client ignores them —
+  neither needs negotiating). `src/client/relay.ts` gains the URL round, the
+  stall latch and the three counters; `src/client/transport.ts` +
   `src/client/live.ts` the sink's message override and the outage closing on
   `reset`; `src/cli/config.ts` + `src/cli/main.ts` the five keys and their
   flags; `src/types/client.ts` the widened `url` and the metric fields.
@@ -844,7 +844,7 @@ them.
   controls, which is what makes a partition deterministic: cutting it stalls the
   leader (the app hears it), the standby promotes, resuming it lets the old
   leader's own reconnect find `55006` and demote; then a second leader with a
-  short `stallTimeoutMs` demoting on the timeout alone, its app closed with 1012
+  short `stallTimeout` demoting on the timeout alone, its app closed with 1012
   `failover`, the failing poll reported once, and the demoted process
   re-acquiring the slot when the database comes back. **Step-down**: the
   endpoint's two refusals (no `--ha`, and a standby) in the unit route table,
@@ -872,7 +872,7 @@ them.
   (`src/relay/mod.ts`) gains `instance`, `priority`, `observePeers()`,
   `noteDeferral()`, `noteFailback()`, the fields on `/healthz` and `/metrics`
   and the four Prometheus families. `src/cli/config.ts` + `main.ts` the two keys
-  and flags (`priority` any integer; `failbackAfterMs` ≥ 0 — a new `integerFlag`
+  and flags (`priority` any integer; `failbackAfter` ≥ 0 — a new `integerFlag`
   beside `byteFlag`).
 - Tests for preference. **Unit** (`tests/unit/relay_preference_test.ts`, no
   Postgres): the advertisement round trip and its rejections; peer summary (self
@@ -887,12 +887,11 @@ them.
   exposition's new families; the client's round with three URLs. **E2e**
   (`tests/integration/relay_ha_preference_test.ts`, ports 7600–7699): a triple
   where exactly one leads and each member lists the other two; a preferred
-  standby joining a lower-priority leader and taking over inside
-  `failbackAfterMs` with `resets === 0` on a connected client, then no further
-  movement for two more periods (no flap); `failbackAfterMs: 0` leaving the
-  leader alone; a stale preferred standby (black-holed proxy) not blocking a
-  third process's acquisition; the two flags' validation. The pair's e2e passes
-  untouched.
+  standby joining a lower-priority leader and taking over inside `failbackAfter`
+  with `resets === 0` on a connected client, then no further movement for two
+  more periods (no flap); `failbackAfter: 0` leaving the leader alone; a stale
+  preferred standby (black-holed proxy) not blocking a third process's
+  acquisition; the two flags' validation. The pair's e2e passes untouched.
 - Coverage: `src/relay/` and `src/cli/` are gated at 100 % line and branch; the
   new paths join it. The Node listener halves stay `deno-coverage-ignore` ranges
   exercised by `pnpm test`, as today.

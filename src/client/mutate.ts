@@ -40,7 +40,8 @@ import {
   visibilityPredicate,
   withArm,
 } from './context.ts';
-import { columnOf, type RuntimeModel } from './schema.ts';
+import { columnOf, type RuntimeModel, type RuntimeSchema } from './schema.ts';
+import type { ColumnMeta } from '../types/metadata.ts';
 import {
   arrayLiteral,
   columnValue,
@@ -97,6 +98,9 @@ interface Write {
   /** The upsert branch the write sits on: writes on the two branches
    * never both run, so they are no overlap. */
   branch?: 'update' | 'create';
+  /** An update's columns, when a payload set them: a referenced key among
+   * them sets off an `ON UPDATE` action (B320). */
+  sets?: readonly string[];
 }
 
 /** A must-match condition the statement checks (specs/query-compilation.md
@@ -186,6 +190,11 @@ export interface CompiledMutation {
   raising?: boolean;
   /** The uniques a lost insert race hits (B122). */
   races: Race[];
+  /** A foreign-key action the chain sets off reaches rows its projection
+   * may read (B320): the row carries `__row`, the root as text, and the
+   * runtime re-reads the returned tree in a second statement
+   * (`compileReread`). */
+  reread?: true;
 }
 
 function newChain(): Chain {
@@ -350,7 +359,7 @@ function partitionData(
         relation.pairs.every(([local]) => local === model.meta.tenant)
       ) {
         throw new CosmoError({
-          reason: 'invalid-query',
+          reason: 'tenant-scope',
           message: `cosmo: ${model.key} update: ${
             showPath([...at, prop, 'connect'])
           } re-points ${model.meta.tenant}, the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
@@ -370,7 +379,7 @@ function partitionData(
         relation.pairs.every(([, targetProp]) => targetProp === child)
       ) {
         throw new CosmoError({
-          reason: 'invalid-query',
+          reason: 'tenant-scope',
           message: `cosmo: ${model.key} ${verb}: ${
             showPath([...at, prop, linking])
           } re-points ${relation.target}.${child}, the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
@@ -381,7 +390,7 @@ function partitionData(
     }
     if (verb === 'update' && prop === model.meta.tenant) {
       throw new CosmoError({
-        reason: 'invalid-query',
+        reason: 'tenant-scope',
         message: `cosmo: ${model.key} update: ${
           showPath([...at, prop])
         } is the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
@@ -651,7 +660,7 @@ function referenceGuards(
  * one there, and the database would refuse the NOT NULL column. */
 function unscopedCreate(model: RuntimeModel, at: Path): never {
   throw new CosmoError({
-    reason: 'invalid-query',
+    reason: 'tenant-scope',
     message: `cosmo: ${model.key} create on $unscoped needs ${
       showPath(at)
     } — $unscoped stamps no tenant; name it, or create through db.$scope({ ${model.meta.tenant} }) (specs/tenant-scopes.md)`,
@@ -757,7 +766,7 @@ function tenantUnique(
   const prop = model.meta.tenant!;
   if (tenantOf(ctx, model) !== undefined) return true;
   throw new CosmoError({
-    reason: 'invalid-query',
+    reason: 'tenant-scope',
     message: `cosmo: ${model.key}: ${
       showPath(at)
     } is unique only with ${prop}, and $unscoped has no tenant to supply it — name ${prop} (specs/tenant-scopes.md)`,
@@ -2391,6 +2400,10 @@ function mutateRows(
         old: sel,
         label: options.label,
         pick: sel,
+        sets: [
+          ...[...assigned.keys()].map((prop) => columnOf(model, prop).column),
+          ...fkSets.map(([column]) => column),
+        ],
       });
     }
   }
@@ -3506,6 +3519,21 @@ function closeSingular(
   spine.push(...checks.items);
   const { items, images } = imageColumns(ctx, chain, false);
   spine.push(...items);
+  // Every CTE reads one snapshot, and the database's own foreign-key
+  // actions run at statement end: the projection cannot see what they did
+  // (B320). When the chain sets one off, the root rides out as text, and a
+  // second statement reads the tree the write left.
+  const reread = setsOffActions(ctx.schema, chain);
+  if (reread) {
+    const columns = physical(model).map(([, column]) =>
+      sql`f.${ident(sql, column.column)}::text`
+    );
+    spine.push(
+      sql`(select array[${
+        joinFragments(ctx, columns, ', ')
+      }] from (${rootFrom}) as f limit 1) as __row`,
+    );
+  }
   const statement = assemble(
     ctx,
     chain,
@@ -3528,7 +3556,137 @@ function closeSingular(
     tables: [...chain.writes.keys()],
     ...(checks.raising ? { raising: true } : {}),
     races: chain.races,
+    ...(reread ? { reread: true } : {}),
   };
+}
+
+/** Per schema: each table's foreign-key actions, as the tables referencing
+ * it declare them (B320) — whether a delete there sets one off, and which
+ * of its columns an `ON UPDATE` action follows. */
+const actionsOn = new WeakMap<
+  RuntimeSchema,
+  Map<string, { onDelete: boolean; onUpdate: Set<string> }>
+>();
+
+function fkActionsOf(
+  schema: RuntimeSchema,
+): Map<string, { onDelete: boolean; onUpdate: Set<string> }> {
+  let found = actionsOn.get(schema);
+  if (found !== undefined) return found;
+  found = new Map();
+  for (const model of Object.values(schema.models)) {
+    for (const relation of Object.values(model.meta.relations)) {
+      if (relation.onDelete === undefined && relation.onUpdate === undefined) {
+        continue;
+      }
+      const target = schema.models[relation.target];
+      const key = `${target.meta.schema}.${target.meta.table}`;
+      const entry = found.get(key) ?? { onDelete: false, onUpdate: new Set() };
+      if (relation.onDelete !== undefined) entry.onDelete = true;
+      if (relation.onUpdate !== undefined) {
+        for (const [, targetProp] of relation.pairs) {
+          entry.onUpdate.add(columnOf(target, targetProp).column);
+        }
+      }
+      found.set(key, entry);
+    }
+  }
+  actionsOn.set(schema, found);
+  return found;
+}
+
+/** Whether a write of the chain sets off a foreign-key action: a delete of
+ * a table some key cascades or nulls from, or an update of a column an
+ * `ON UPDATE` action follows. A trigger cannot be seen, and is not here. */
+function setsOffActions(schema: RuntimeSchema, chain: Chain): boolean {
+  const actions = fkActionsOf(schema);
+  if (actions.size === 0) return false;
+  for (const [key, writes] of chain.writes) {
+    const on = actions.get(key);
+    if (on === undefined) continue;
+    for (const write of writes) {
+      if (write.kind === 'delete' && on.onDelete) return true;
+      if (write.sets?.some((column) => on.onUpdate.has(column)) === true) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** The physical columns `physicalColumns` projects, with their props. */
+function physical(model: RuntimeModel): [string, ColumnMeta][] {
+  return Object.entries(model.meta.columns).filter(([prop, column]) =>
+    column.custom === undefined && !model.shadowProps.has(prop)
+  );
+}
+
+/** The returned tree of a write that set off a foreign-key action (B320),
+ * read in a second statement after it — in its transaction, so nothing
+ * else commits between. The root is the table's row by primary key, or
+ * the write's own image of it (`image`, its columns as text) when it is
+ * gone: a deleted root is returned as it was, its relations as the
+ * database now has them. */
+export function compileReread(
+  ctx: Ctx,
+  model: RuntimeModel,
+  query: Rec,
+  image: readonly (string | null)[],
+): { statement: Fragment; plan: RowPlan } {
+  const { sql } = ctx;
+  const columns = physical(model);
+  const table = tableRef(ctx, model.meta.schema, model.meta.table);
+  const imaged = () =>
+    sql`(select ${
+      joinFragments(
+        ctx,
+        columns.map(([, column], index) =>
+          sql`${param(ctx, ['__row', index], image[index])}::text::${
+            sql.unsafe(paramCast(column))
+          } as ${ident(sql, column.column)}`
+        ),
+        ', ',
+      )
+    }) as i`;
+  const names = joinFragments(
+    ctx,
+    columns.map(([, column]) => sql`${ident(sql, column.column)}`),
+    ', ',
+  );
+  const keys = model.meta.primaryKey.map((prop) =>
+    ident(sql, columnOf(model, prop).column)
+  );
+  const same = () =>
+    joinFragments(
+      ctx,
+      keys.map((key) => sql`t.${key} = i.${key}`),
+      ' and ',
+    );
+  const rootFrom = keys.length === 0
+    ? sql`select ${names} from ${imaged()}`
+    : sql`select ${
+      joinFragments(
+        ctx,
+        columns.map(([, column]) => sql`t.${ident(sql, column.column)}`),
+        ', ',
+      )
+    } from ${table} as t join ${imaged()} on ${same()} union all select ${names} from ${imaged()} where not exists (select 1 from ${table} as t where ${same()})`;
+  const scope = newScope(ctx, model);
+  const level: Rec = {
+    select: query.select,
+    omit: query.omit,
+    include: query.include,
+    withDeleted: true,
+  };
+  const core = buildLevelCore(
+    ctx,
+    scope,
+    level,
+    'native',
+    [],
+    sql`(${rootFrom}) as ${ident(sql, scope.alias)}`,
+  );
+  return { statement: core.query, plan: core.plan };
 }
 
 /** Close a bulk mutation with its count (+ checks). The count is the rows
@@ -4409,7 +4567,10 @@ export function compileStreamRows(
   );
   return {
     ...closeRows(ctx, chain, core),
-    batched: chain.checks.length === 0,
+    // A foreign-key action reaching the rows the projection reads runs at
+    // statement end (B320): row by row, each row is re-read after it.
+    batched: chain.checks.length === 0 &&
+      !setsOffActions(ctx.schema, chain),
     injected,
   };
 }

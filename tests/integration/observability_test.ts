@@ -525,9 +525,14 @@ test("observability: live work runs in the client's async context, listeners in 
         await admin`insert into topics (name) values ('t-b292')`;
         await admin`insert into counters default values`;
         await admin`insert into labels (name) values ('l-b292')`;
-        for (let i = 0; i < 400 && seen.length < 6; i++) await sleep(25);
+        // Under load a write can be refreshed twice (its mark and the
+        // stream's own change); the context of each event is the property,
+        // not the count, so the set is compared.
+        for (let i = 0; i < 400 && new Set(seen).size < 6; i++) {
+          await sleep(25);
+        }
         assertSame(
-          [...seen].sort(),
+          [...new Set(seen)].sort(),
           [
             'data counter in userC',
             'data label in userA',

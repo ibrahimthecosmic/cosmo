@@ -7,9 +7,15 @@ import { assertEq } from './util.ts';
 import type {
   CacheColumn,
   CacheModel,
+  CacheRelation,
   PullCache,
 } from '../../src/cli/cache.ts';
-import { keepClause, keepLine, vanished } from '../../src/cli/drift.ts';
+import {
+  keepClause,
+  keepLine,
+  relationChanges,
+  vanished,
+} from '../../src/cli/drift.ts';
 
 const column = (name: string, pgType = 'integer'): CacheColumn =>
   ({ column: name, pgType, decode: 'number' }) as CacheColumn;
@@ -118,4 +124,122 @@ test('drift: the line that keeps an old relation name', () => {
     'the warning tail',
   );
   assertEq(keepClause(base, 'TagsBase', 'Posts', 'X'), '', 'none');
+});
+
+test('drift: a relation renamed or gone, and why (B219, B323)', () => {
+  const rel = (
+    kind: CacheRelation['kind'],
+    target: string,
+    pairs: [string, string][],
+    through?: [string, [string, string][]],
+  ): CacheRelation => ({
+    kind,
+    target,
+    pairs,
+    ...(through === undefined
+      ? {}
+      : { through: through[0], targetPairs: through[1] }),
+  });
+  const withRels = (
+    table: string,
+    relations: Record<string, CacheRelation>,
+  ): CacheModel => ({ ...model(table, { id: column('id') }), relations });
+  const through = (
+    kind: 'hasManyThrough' | 'hasOneThrough' = 'hasManyThrough',
+  ) =>
+    rel(kind, 'TagsBase', [['id', 'postId']], ['PostTagsBase', [[
+      'tagId',
+      'id',
+    ]]]);
+  const previous = cache({
+    PostsBase: withRels('posts', {
+      Author: rel('belongsTo', 'UsersBase', [['authorId', 'id']]),
+      Editor: rel('belongsTo', 'UsersBase', [['editorId', 'id']]),
+      Comments: rel('hasMany', 'CommentsBase', [['id', 'postId']]),
+      Stats: rel('hasMany', 'StatsBase', [['id', 'postId']]),
+      TagsViaPostTags: through(),
+      LabelsViaPostLabels: rel('hasManyThrough', 'LabelsBase', [[
+        'id',
+        'postId',
+      ]], ['PostLabelsBase', [['labelId', 'id']]]),
+      BadgesViaPostBadges: rel('hasManyThrough', 'BadgesBase', [[
+        'id',
+        'postId',
+      ]], ['PostBadgesBase', [['badgeId', 'id']]]),
+    }),
+    TagsBase: withRels('tags', {
+      PostsViaPostTags: rel('hasManyThrough', 'PostsBase', [['id', 'tagId']], [
+        'PostTagsBase',
+        [['postId', 'id']],
+      ]),
+    }),
+    GoneBase: withRels('gone', {}),
+  });
+  const postTags = withRels('post_tags', {
+    Post: rel('belongsTo', 'PostsBase', [['postId', 'id']]),
+    Tag: rel('belongsTo', 'TagsBase', [['tagId', 'id']]),
+    AddedBy: rel('belongsTo', 'UsersBase', [['addedBy', 'id']]),
+  });
+  const postBadges = withRels('post_badges', {
+    Post: rel('belongsTo', 'PostsBase', [['postId', 'id']]),
+    Badge: rel('belongsTo', 'BadgesBase', [['badgeId', 'id']]),
+  });
+  const next = cache({
+    PostsBase: withRels('posts', {
+      Author: rel('belongsTo', 'UsersBase', [['authorId', 'id']]),
+      // A unique on comments.post_id: the same key, now one row.
+      Comment: rel('hasOne', 'CommentsBase', [['id', 'postId']]),
+    }),
+    TagsBase: withRels('tags', {}),
+    UsersBase: withRels('users', {}),
+    CommentsBase: withRels('comments', {}),
+    PostTagsBase: postTags,
+    PostBadgesBase: postBadges,
+    BadgesBase: withRels('badges', {}),
+    LabelsBase: withRels('labels', {}),
+  });
+  const base = `export interface PostsBase {
+  Comment: HasOne<Nullable<CommentsBase>, 'Post'>;
+}`;
+  const entry = `export interface Post extends PostsBase {}
+export interface Tag extends TagsBase {}
+export interface PostTag extends PostTagsBase {}`;
+  assertEq(
+    relationChanges(previous, next, base, entry),
+    [
+      'cosmo pull: relation PostsBase.Editor (table public.posts) is gone since the last pull (its foreign key is gone)',
+      "cosmo pull: relation PostsBase.Comments is now PostsBase.Comment (table public.posts) — rename it on the entry model and wherever a query names it, or keep the old name with one line in the entry model: `Comments: HasOne<Nullable<CommentsBase>, 'Post'>;`",
+      'cosmo pull: relation PostsBase.Stats (table public.posts) is gone since the last pull (its target StatsBase is gone)',
+      "cosmo pull: relation PostsBase.TagsViaPostTags (table public.posts) is gone since the last pull (public.post_tags is no longer a join table: 3 foreign keys) — its rows still join; keep it with one line in the entry model: `TagsViaPostTags: HasManyThrough<Tag, 'id', 'PostsViaPostTags', PostTag, 'postId' | 'tagId'>;`",
+      'cosmo pull: relation PostsBase.LabelsViaPostLabels (table public.posts) is gone since the last pull (its join table PostLabelsBase is gone)',
+      'cosmo pull: relation PostsBase.BadgesViaPostBadges (table public.posts) is gone since the last pull (public.post_badges is no longer a join table: its key does not cover its two foreign keys)',
+      "cosmo pull: relation TagsBase.PostsViaPostTags (table public.tags) is gone since the last pull (public.post_tags is no longer a join table: 3 foreign keys) — its rows still join; keep it with one line in the entry model: `PostsViaPostTags: HasManyThrough<Post, 'id', 'TagsViaPostTags', PostTag, 'tagId' | 'postId'>;`",
+    ],
+    'renamed, gone, and why',
+  );
+  // A one-row through: Nullable, as pull emits it. Without the entry, or
+  // without the reverse in the previous cache, no line to offer.
+  const one = cache({
+    ...previous.models,
+    PostsBase: withRels('posts', { TagsViaPostTags: through('hasOneThrough') }),
+  });
+  const [line] = relationChanges(one, next, base, entry);
+  assertEq(
+    line.endsWith(
+      "`TagsViaPostTags: HasOneThrough<Nullable<Tag>, 'id', 'PostsViaPostTags', PostTag, 'postId' | 'tagId'>;`",
+    ),
+    true,
+    'a one-row through',
+  );
+  assertEq(
+    relationChanges(one, next, base, undefined)[0].includes('keep it'),
+    false,
+    'no entry',
+  );
+  const noReverse = cache({ ...one.models, TagsBase: withRels('tags', {}) });
+  assertEq(
+    relationChanges(noReverse, next, base, entry)[0].includes('keep it'),
+    false,
+    'no reverse',
+  );
 });

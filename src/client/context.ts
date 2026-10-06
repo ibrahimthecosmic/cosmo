@@ -16,7 +16,7 @@ import {
 import type { Region } from './footprint.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel, type RuntimeSchema } from './schema.ts';
-import { ident } from './names.ts';
+import { ident, nearestName } from './names.ts';
 import { filterCast } from './qualify.ts';
 
 // Re-exported: every closed key set on the query surface imports it from
@@ -639,6 +639,34 @@ function shadowPick(ctx: Ctx, scope: Scope, item: Fragment): Fragment {
   } as s where ${join} order by ${rank} limit 1`;
 }
 
+/** Refuse a key of a nested option object outside `known` (B319): the top
+ * level of every verb was closed, but `onConflict`, `subscribe`, `stream`,
+ * `lock` and the like took anything — Drizzle's `onConflict: { where }`
+ * ran the upsert without its condition. `hint` words a known foreign
+ * spelling; `where` names the call (`task.createMany`). */
+export function closedOption(
+  where: string,
+  path: string,
+  value: object,
+  known: readonly string[],
+  hint: Readonly<Record<string, string>> = {},
+): void {
+  for (const key of Object.keys(value)) {
+    if (known.includes(key)) continue;
+    const near = nearestName(key, known);
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${where}: unknown option '${path}.${key}'${
+        near === undefined ? '' : ` (did you mean '${path}.${near}'?)`
+      }${
+        Object.hasOwn(hint, key)
+          ? hint[key]
+          : ` — \`${path}\` takes ${known.join(', ')}`
+      }`,
+    });
+  }
+}
+
 /** The tenant scope a statement reaching `model` binds, or undefined when
  * it binds none — an untagged model, or `$unscoped`. The root client
  * reaching a tagged model is refused here, before any SQL
@@ -656,7 +684,7 @@ export function tenantOf(
     ? 'the root client does not reach it'
     : `this statement on ${ctx.rootModel} reaches it on the root client`;
   throw new CosmoError({
-    reason: 'invalid-query',
+    reason: 'tenant-scope',
     message:
       `cosmo: ${model.key} is tenant-scoped (${column}): ${via} — use db.$scope({ ${prop} }) for one tenant's rows, or db.$unscoped for every tenant's (specs/tenant-scopes.md)`,
   });

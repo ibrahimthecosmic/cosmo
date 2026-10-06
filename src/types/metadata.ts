@@ -91,6 +91,13 @@ export type RelationMeta = {
   through?: string;
   /** Through relations: [through property, target property] pairs (far join). */
   targetPairs?: readonly (readonly [string, string])[];
+  /** A `BelongsTo`'s foreign-key actions that change this model's rows
+   * (B320, format 4): what the database does here when the referenced row
+   * is deleted / its key updated. Absent for `NO ACTION` / `RESTRICT`,
+   * which refuse instead, and on a relation the entry declared by hand. A
+   * write that sets one off re-reads its returned rows. */
+  onDelete?: 'cascade' | 'setNull' | 'setDefault';
+  onUpdate?: 'cascade' | 'setNull' | 'setDefault';
   /** Polymorphic `BelongsTo` (specs/polymorphic-relations.md). */
   discriminator?: {
     /** The discriminator property on this model. */
@@ -183,7 +190,7 @@ export type CosmoMetadata<M = unknown> = {
    * runtime reads a range of formats and refuses the rest by name — an older
    * one when a fix needs the artifact regenerated, a newer one rather than
    * dropping members it does not know. */
-  version: 2 | 3;
+  version: 2 | 3 | 4;
   /** The cosmo version whose `generate` wrote the artifact, for the skew
    * message. `generate --check` does not compare it: a newer cosmo that
    * writes the same format finds the artifact current. */

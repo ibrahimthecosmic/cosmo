@@ -170,8 +170,11 @@ type ScopedClient<M, L, InTx = false> =
   & BaseClient<M, L, InTx>     // every model
   & { $transaction: …(client: ScopedClient<M, L, true>) …; $primary: ScopedClient<M, L> };
 
-// Today's Client: every model, its $transaction unscoped too.
-type UnscopedClient<M, L> = BaseClient<M, L> & RootMembers<M, L>;
+// Every model, nothing filtered; a view like ScopedClient (B321): its
+// $transaction is unscoped too, and the lifecycle members are the root's.
+type UnscopedClient<M, L> =
+  & BaseClient<M, L>
+  & { $transaction: …(client: UnscopedTx<M, L>) …; $primary: UnscopedClient<M, L> };
 ```
 
 - Schemas without a `Tenant` column see no change at all: `$scope` and
@@ -183,7 +186,18 @@ type UnscopedClient<M, L> = BaseClient<M, L> & RootMembers<M, L>;
   unscoped.
 - A scoped client has no `$scope` / `$unscoped` (re-scoping is a new
   `db.$scope`).
-- Exported: `ScopedClient<Models>`, `ScopeValue<Models>`, `Tenant`, `TenantKey`.
+- Neither a scoped client nor `$unscoped` has the root's lifecycle members
+  (`$disconnect`, `$metrics`, `$cache`, `$ready`, `$verify`): they share the
+  root's pool, and `db.$unscoped.$disconnect()` ending it took the app down
+  (B321, decided 2026-10-06).
+- Exported: `ScopedClient<Models>`, `UnscopedClient<Models>`,
+  `ScopedTransactionClient<Models>` (what `tx.$scope(…)` returns, B324),
+  `ScopeValue<Models>`, `Tenant`. `TenantKey` is machinery (`@internal`).
+- Every refusal the scope makes is a `CosmoError` with `reason: 'tenant-scope'`
+  (B322, decided 2026-10-06): a stamped or referenced value of another tenant, a
+  write that would move a row between tenants, the root client reaching a tagged
+  model, `$scope`'s value checks, `$unscoped` missing the tenant. A miss stays
+  `NotFoundError`.
 
 ### Payloads and selectors (`src/types/inputs.ts`)
 
@@ -266,7 +280,7 @@ included (B289).
   `tasks.workspace_id` is the foreign key to `workspaces.id`): the value written
   is the parent's, which the compile cannot see. The insert carries a guard —
   the parent key equals the scope — raised the way the cardinality guard is
-  (`specs/mutations.md`), as an `invalid-query` naming the scope. A nested
+  (`specs/mutations.md`), as a `tenant-scope` refusal naming the scope. A nested
   create under a parent created in the same statement (a new workspace with
   tasks) meets the same guard, so it fails unless the new key happens to be the
   scope's: a new tenant root is created through `$unscoped`.
@@ -283,14 +297,14 @@ included (B289).
   target with that key belongs to another tenant
   (`not exists (select 1 from <target> where <key> = <value> and <tenant> <>
   $scope)`),
-  raised through the marker trick as `invalid-query` ("names another tenant's
-  task", `mutate.ts#referenceGuards`). The value is the column as the written
-  row will hold it — the payload's, a stamp, or for an update the row's own when
-  only part of a composite key is written. A polymorphic `belongsTo` checks the
-  arm the discriminator names. A key that names no row is left to the foreign
-  key (`ForeignKeyError`), as on any client; a relation keyed with the tenant
-  column itself is satisfied by the stamp. The cost is one `exists` per such
-  relation, only when one of its columns is in the payload.
+  raised through the marker trick as a `tenant-scope` refusal ("names another
+  tenant's task", `mutate.ts#referenceGuards`). The value is the column as the
+  written row will hold it — the payload's, a stamp, or for an update the row's
+  own when only part of a composite key is written. A polymorphic `belongsTo`
+  checks the arm the discriminator names. A key that names no row is left to the
+  foreign key (`ForeignKeyError`), as on any client; a relation keyed with the
+  tenant column itself is satisfied by the stamp. The cost is one `exists` per
+  such relation, only when one of its columns is in the payload.
 - **The tenant root** (B284, `tenantKey.root`): a scoped client addresses every
   write of the root model — `update`, `updateMany`, `delete`, `deleteMany`,
   `upsert`'s update branch, an `onConflict` update, a nested write that reaches

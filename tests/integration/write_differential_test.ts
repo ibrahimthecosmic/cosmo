@@ -8,9 +8,14 @@
 // under a half of a payload that does not run (B290), through-relation ops
 // on one join row (B291), a foreign key beside its relation (B295) and a
 // listed connect naming one row twice (B296).
+//
+// CI runs seeds 1–8 at 150 calls. `COSMO_DIFF_SEEDS=<from>-<to>` and
+// `COSMO_DIFF_OPS=<n>` widen a local run (B327): round 18 ran 200 more seeds
+// at 300–400 calls, which first needed the reference's two gaps closed.
 // deno-lint-ignore-file no-explicit-any
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
+import process from 'node:process';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import * as E from '../../src/client/errors.ts';
@@ -1112,16 +1117,30 @@ test('write differential (B290, B291, B295, B296)', async (t) => {
         },
       );
 
-      await t.step('randomized: 8 seeds × 150 calls agree', async () => {
-        const findings: string[] = [];
-        for (let seed = 1; seed <= 8; seed++) {
-          findings.push(...await differential(client, sql, seed, 150));
-        }
-        assertSame(findings, [], 'no mismatch');
-      });
+      const [from, to] = seedRange(process.env.COSMO_DIFF_SEEDS ?? '1-8');
+      const ops = Number(process.env.COSMO_DIFF_OPS ?? 150);
+      await t.step(
+        `randomized: seeds ${from}–${to} × ${ops} calls agree`,
+        async () => {
+          const findings: string[] = [];
+          for (let seed = from; seed <= to; seed++) {
+            findings.push(...await differential(client, sql, seed, ops));
+          }
+          assertSame(findings, [], 'no mismatch');
+        },
+      );
     } finally {
       await sql.end();
       rmSync(dir, { recursive: true, force: true });
     }
   });
 });
+
+/** `COSMO_DIFF_SEEDS`: `<from>-<to>`, or one seed. */
+function seedRange(spec: string): [number, number] {
+  const match = /^(\d+)(?:-(\d+))?$/.exec(spec.trim());
+  if (match === null) {
+    throw new Error(`COSMO_DIFF_SEEDS is <from>-<to> or one seed, got ${spec}`);
+  }
+  return [Number(match[1]), Number(match[2] ?? match[1])];
+}

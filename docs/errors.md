@@ -440,6 +440,7 @@ comes from a short, closed set:
 | `reason`             | What cosmo refused                                                                     |
 | -------------------- | -------------------------------------------------------------------------------------- |
 | `'invalid-query'`    | a query, payload or argument: an unknown option or column, a wrong value, a bad shape  |
+| `'tenant-scope'`     | a tenant scope refused the call: another tenant's value or reference, the root client  |
 | `'invalid-option'`   | `createClient`'s options, a cache or relay setting, `customFrom`, a `scalars` codec    |
 | `'invalid-metadata'` | the metadata artifact: a format this cosmo does not read, a hole, a dangling reference |
 | `'invalid-state'`    | a call at the wrong time: an ended transaction, a destroyed subscription               |

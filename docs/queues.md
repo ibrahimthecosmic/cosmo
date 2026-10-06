@@ -167,7 +167,7 @@ await queue.job.update({
       lockedAt: null,
       lockedBy: null,
       lastError: 'timeout',
-      runAt: { now: { plusMs: 2 ** job.attempts * 1_000 } },
+      runAt: { now: { plus: 2 ** job.attempts * 1_000 } },
     },
 });
 ```

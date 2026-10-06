@@ -7,7 +7,6 @@ import {
   type CacheColumn,
   parseCache,
   type PullCache,
-  relationRenames,
   renderCache,
 } from '../../src/cli/cache.ts';
 
@@ -63,7 +62,7 @@ const cache: PullCache = {
 test('renderCache: a column writes only the flags that are set', () => {
   const text = renderCache(cache);
   const written = JSON.parse(text);
-  assertEq(written.cacheVersion, 2, 'format');
+  assertEq(written.cacheVersion, 3, 'format');
   const columns = written.models.PostsBase.columns;
   assertEq(
     columns.authorId,
@@ -81,11 +80,11 @@ test('renderCache: a column writes only the flags that are set', () => {
   assert(text.endsWith('}\n'), 'newline-terminated');
 });
 
-test('renderCache: always writes format 2', () => {
+test('renderCache: always writes the current format (3, B320)', () => {
   assertEq(
     JSON.parse(renderCache({ ...cache, cacheVersion: 1 })).cacheVersion,
-    2,
-    'a format-1 value is written as format 2',
+    3,
+    'a format-1 value is written as format 3',
   );
 });
 
@@ -122,55 +121,9 @@ test('parseCache: objects are prototype-less', () => {
 
 test('parseCache: an unknown format is refused', () => {
   assertThrowsMessage(
-    () => parseCache('{ "cacheVersion": 3 }', 'src/models.base.meta.json'),
+    () => parseCache('{ "cacheVersion": 4 }', 'src/models.base.meta.json'),
     'cosmo: unsupported introspection cache version in ' +
       'src/models.base.meta.json — re-run `cosmo pull`',
-    'format 3',
-  );
-});
-
-test('relationRenames: the same relation under a new property (B117)', () => {
-  const withRelations = (
-    relations: PullCache['models'][string]['relations'],
-  ): PullCache => ({
-    ...cache,
-    models: {
-      PostsBase: { ...cache.models.PostsBase, relations },
-    },
-  });
-  const one = (target: string, pairs: [string, string][]) => ({
-    kind: 'hasOne' as const,
-    target,
-    pairs,
-  });
-  const before = withRelations({
-    Profiles: one('ProfilesBase', [['id', 'postId']]),
-    Stats: one('StatsBase', [['id', 'postId']]),
-    Gone: one('GoneBase', [['id', 'postId']]),
-  });
-  const after = withRelations({
-    Profile: one('ProfilesBase', [['id', 'postId']]),
-    Stats: one('StatsBase', [['id', 'postId']]),
-    Came: one('CameBase', [['id', 'postId']]),
-  });
-  assertEq(
-    relationRenames(before, after),
-    [{ model: 'Posts', from: 'Profiles', to: 'Profile' }],
-    'one rename; an unchanged, a removed and an added relation are not',
-  );
-  // Two old names for one shape, or two new ones: not a rename to name.
-  const twins = withRelations({
-    A: one('ProfilesBase', [['id', 'postId']]),
-    B: one('ProfilesBase', [['id', 'postId']]),
-  });
-  const renamedTwins = withRelations({
-    C: one('ProfilesBase', [['id', 'postId']]),
-    D: one('ProfilesBase', [['id', 'postId']]),
-  });
-  assertEq(relationRenames(twins, renamedTwins), [], 'ambiguous');
-  assertEq(
-    relationRenames({ ...cache, models: {} }, after),
-    [],
-    'a model the previous pull did not have',
+    'format 4',
   );
 });

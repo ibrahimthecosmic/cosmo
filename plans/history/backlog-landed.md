@@ -9,6 +9,349 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## The 1.0 surface again, the differentials widened, names under schema change (assessment 2026-10-06, eighteenth round; landed 2026-10-06)
+
+The first round judged against the 1.0 bar: a finding counts most when its fix
+would be a breaking change after 1.0. Three lenses, run inline. Probes are in
+`probe/round18/` (git-excluded); the scratch databases are `cosmo_probe_*` on
+`cosmo-postgis` (PG 18).
+
+- **The 1.0 surface since round 11.** Everything added to the covered surface
+  since B225–B232 (tenant scopes, `ConnectionError`, `CosmoWarning`, `DbNow`,
+  `onConflict`, value cursors, `label`, `subscribe.every`/`count`, the new
+  `cosmo.json` keys), probed as a consumer uses it (`s1/p1.ts`–`p5.ts`).
+  - **Held:**
+    - every `$` member's type matches the runtime, on the root, scoped and
+      unscoped clients;
+    - typing helpers as `BaseClient<Models>` works under tenant scopes: the root
+      client is refused, and scoped, unscoped and scoped-transaction clients
+      fit;
+    - declaration emit of scoped, unscoped and scoped-transaction clients, bulk
+      upserts, value cursors and `DbNow` payloads names everything through
+      `import("cosmo")` under TypeScript 5.9 and 7 (`tests/consumer` runs
+      `examples/blog`, which has no tenant column, so this had never run);
+    - the new options refuse bad values (`$scope`, `label`, `cursor.after`,
+      `DbNow`, `subscribe.every`, `offset`, `name`, `onWarning`);
+    - warnings route through one function; `ConnectionError` names the call
+      site.
+  - **The yield:** open nested option objects (B319), `$unscoped.$disconnect`
+    (B321), tenant refusals' `reason` (B322), accidental public types (B324),
+    gaps in `compatibility.md` (B325), duration names (B326).
+- **The differentials widened.** A new randomized tenant-isolation harness
+  (`s2/rand.ts`): random writes through `$scope(T)` drawing ids from every
+  tenant, over nine tables covering every relation kind, one composite tenant
+  key and one untagged global table. After each call: no other tenant's row
+  changed, no reference crosses tenants, a failed call changed nothing, scoped
+  reads leak nothing and match an unscoped read filtered by T, and each tenant's
+  live query matches a fresh read. Then the existing write differential, past
+  CI's 8 seeds × 150: 200 more seeds at 300–400 calls (`wd/wd_test.ts`).
+  - **Held:**
+    - tenant isolation across 20 seeds × 400 calls, and 8 × 300 with live
+      queries. This includes reads through the untagged `Assignee`/`User` hops,
+      `_count`, `aggregate` and `groupBy`. A run sending 30% of calls through
+      `$unscoped` raised 14 problems, so the harness does see leaks;
+    - the write compiler across ~70,000 calls, outside one shape (B320).
+  - **The yield:** returned rows and same-statement cascades (B320), the
+    differential's reference gaps (B327).
+- **Names under schema change.** Fifteen additive changes to a v0 schema; each
+  pulled and generated in the same project, with a user file written at v0
+  type-checked at v1 (`s4/names.py`).
+  - **Held:** a new table, a view, a second self FK, a plain column on a join
+    table, the same table name in a new schema and a renamed unique constraint
+    leave v0 code compiling unchanged; a relation renamed whole is reported with
+    the line that keeps its old name (B117).
+  - **The yield:** a new FK can take an existing relation's name (B318), and
+    relations vanish without a word (B323).
+
+### B318 — a new foreign key can take an existing relation's name, so unchanged code follows a different key (landed 2026-10-06)
+
+- **Where from:** the names lens (`probe/round18/s4/names.py` cases 1 and 2,
+  `s4/case1/swap.ts`).
+- **What a user hits:** belongsTo names are deduplicated by sorting each model's
+  FKs by column list, and a later collision gets `Ref`
+  (`relations.ts#deriveRelations`, pass 1). An inverse that collides with a
+  belongsTo takes the `Via` form (B54). So an additive migration can move a name
+  onto a different relation:
+  - `shipments.warehouse_id → warehouses(id)` is `Shipment.Warehouse`. Add
+    `warehouse_code → warehouses(code)`: `warehouse_code` sorts first, takes
+    `Warehouse`, and the old relation becomes `WarehouseRef`. v0 code compiles
+    unchanged. A shipment with `warehouse_id = 1` now reads `Warehouse: null`,
+    and `Warehouse: { connect: { where: { id: 2 } } }` writes
+    `warehouse_code = 'B'`, leaving `warehouse_id` at 1.
+  - `profiles.user_id unique` is the hasOne `User.Profile`. Add
+    `users.profile_id → profiles`: `Profile` becomes that belongsTo, and the
+    hasOne becomes `ProfileViaUser`. `include: { Profile: true }` compiles
+    unchanged and follows the other key; only a nested `Profile.create` stops
+    compiling.
+
+  `pull` says nothing in either case. Its rename notice fires for a relation
+  that reappears under a new name, but here the old name still exists. It
+  reported only the inverse's rename (`Warehouse.Shipments`), not the belongsTo
+  whose meaning changed.
+- **Candidate fix:** make names sticky. The introspection cache is committed,
+  and `pull` already reads the previous one (`drift.ts`). A relation the
+  previous pull named (same kind, target and pairs) keeps its name, and a new
+  relation that would take an existing name gets the suffixed form instead. Then
+  the order-independence B54 wanted holds per project history, not per schema
+  snapshot. At minimum, `pull` refuses (exit 4) or warns loudly when a name now
+  denotes a different key:
+  `relation Shipment.Warehouse now follows
+  (warehouse_code); it followed (warehouse_id), now WarehouseRef`.
+- **Decision for the user:** sticky names (the derived names depend on the
+  committed cache, so a fresh pull with no cache could name differently), or
+  keep schema-only naming and make the swap a refusal or a warning. Either way,
+  `compatibility.md` should say whether the names `pull` derives are covered
+  (B325): today a cosmo release could change the naming rules, and every query
+  naming a relation would follow.
+- **Landed:** decision (user, 2026-10-06): sticky names. `pull` reads the
+  previous cache before emitting; `relations.ts#deriveRelations` takes the names
+  it held (keyed by `shapeKey`: kind, target, pairs, through and far pairs),
+  claims them before naming anything new, and a new `BelongsTo` that would take
+  a held name gets `Ref`, a new inverse the `Via` form. Without a cache the
+  names are the schema's alone, unchanged. `emit.ts` derives twice (schema-only
+  and sticky) and `stickyNames` prints one note per relation at the pull where
+  the two first part, recording the schema-only name in the cache as `derived`
+  so the note is said once. The old rename notice (`relationRenames`) could no
+  longer fire for a same-shape relation; it became `drift.ts#relationChanges`
+  (B323). `compatibility.md` covers the derived names given the committed cache.
+  Pins: `relations_test.ts` (both repros, a through name held), `pull_test.ts`
+  (a pre-B117 plural name now held, and the e2e warehouse swap).
+
+### B319 — nested option objects accept unknown keys, so a misspelled or foreign option is silently ignored (landed 2026-10-06)
+
+- **Where from:** the surface lens (`probe/round18/s1/p4.ts`, `p5.ts`).
+- **What a user hits:** the top-level options are closed (`createClient`,
+  `cache`, `cache.reads`, every verb, `$transaction` and `retry`,
+  `include.<rel>`, `orderBy`, a JSON update, nested relation ops). The nested
+  ones are open: unknown keys are accepted and ignored in `onConflict`,
+  `subscribe` (on every verb), the `stream` knob, `lock`, `$disconnect(options)`
+  and a `_count.select.<rel>` entry. Drizzle's spelling
+  `onConflict: { target, update, where }` runs the upsert without the `where`,
+  updating rows the caller meant to exclude; `subscribe: { throtle: 100 }` runs
+  unthrottled. The type layer catches literals, but a JS caller, a variable
+  typed wider, or an `as` does not. `compatibility.md` promises that what is
+  refused today stays refused; the converse is that what 1.0 accepts, it must
+  keep accepting.
+- **Candidate fix:** one closed-object check (the one `createClient` uses, with
+  `nearestName`) on every nested option object, naming the path
+  (`task.createMany: unknown option 'onConflict.where'`). For `onConflict.where`
+  and `set`, the message names cosmo's spelling of a conditional upsert.
+  `input_refusals_test.ts` gains one row per object.
+- **Landed:** `context.ts#closedOption` (the did-you-mean, the path, a hint per
+  foreign spelling) on `onConflict` (hints for `where` and `set`), `subscribe`,
+  `stream`, `lock` (a claim's takes no `mode`), every verb's intake
+  (`model-client.ts#nestedOptions`), a `_count.select` entry
+  (`compile.ts#countEntry`, which also refuses `false`, which counted every
+  row), and `$disconnect(options)` (rejects; `timeout` checked as a non-negative
+  number). Pins in `intake_test.ts`.
+
+### B320 — a write's returned rows ignore what its own foreign-key cascades did (landed 2026-10-06)
+
+- **Where from:** the differential lens: write differential seed 83, isolated in
+  `probe/round18/s3/casc.ts`.
+- **What a user hits:** every CTE of a statement reads one snapshot, and FK
+  actions run at statement end. cosmo already folds its own CTEs' writes into
+  the returned tree, but not the database's cascades:
+  - `author.update({ data: { Posts: { delete: {} } }, include: { Comments: true } })`
+    returns comment 100, which the `on delete cascade` from its post just
+    removed; `_count.Comments` reads 2 where the database has 1;
+  - `post.delete({ include: { Author: { include: { Comments: true } } } })`
+    returns the deleted post's cascaded comment.
+
+  `ON DELETE SET NULL` and triggers have the same blind spot. Round 10's
+  differential recorded that with cascades "the returned rows matched the
+  database", but it never included a table a cascade had reached. No guide
+  mentions it.
+- **Candidate fix:** re-read the returned tree in a second statement, in the
+  same transaction, when the write deletes or re-keys rows of a table that an FK
+  action references. That takes FK actions in the artifact: `pull` already
+  introspects the constraints, so add `onDelete`/`onUpdate` to relation
+  metadata, a format bump. A trigger cannot be seen, so document the residue.
+  Alternatively, document the snapshot rule and leave the cost alone.
+- **Decision for the user:** the re-read (correct, one extra statement on
+  affected writes, artifact format 4), or document only.
+- **Landed:** decision (user, 2026-10-06): the re-read. `pull` introspects
+  `confdeltype`/`confupdtype` (cascade / set null / set default; no action and
+  restrict are absent), the cache records them on a `belongsTo` (cache version
+  3) and the artifact's `RelationMeta` carries `onDelete`/`onUpdate` (format 4).
+  `mutate.ts#setsOffActions` decides at compile time (a delete of a table an
+  `onDelete` key references, or an update whose payload sets a column an
+  `onUpdate` key follows — writes now record `sets`); such a write carries its
+  root as text (`__row`), and `execute.ts#rereadSingular` runs `compileReread`:
+  the root by primary key, else its image (a deleted root as it was, its
+  relations as they are now), inside the caller's transaction or one of cosmo's
+  own. Stream slices that set an action off run row by row, each re-read.
+  Judgment call: the artifact floor stays at 2 — the member needs a `pull`,
+  which a forced regenerate could not supply, and the pinned examples read
+  format 3 — so `generate` warns on a cache before version 3. Found on the way:
+  with replicas, `$primary` was a bare model client (`db.$primary.$scope` and a
+  scope's `$primary.$transaction` undefined though typed); fixed in
+  `mod.ts#withMembers`. Pins: `fk_actions_test.ts` (cascade, set null, on update
+  cascade, no-PK root, no action = one statement, in a transaction, a stream).
+
+### B321 — `db.$unscoped.$disconnect()` ends the root client's pool (landed 2026-10-06)
+
+- **Where from:** the surface lens (`probe/round18/s1/p2.ts`).
+- **What a user hits:** `$unscoped` is typed `Client<M, L, 'unscoped'>`, with
+  `$disconnect`, `$metrics`, `$cache`, `$ready` and `$verify`, and all of them
+  work at runtime (the spec's sketch gives it `RootMembers` on purpose). Its
+  `$disconnect` is the root's: after `db.$unscoped.$disconnect()`, every query
+  on `db` fails with `ConnectionError (CONNECTION_ENDED)`. A cron job that
+  "closes its admin client" when done takes down the app. A scoped client has
+  none of these members, and the guide says the derived clients share the root's
+  pool.
+- **Candidate fix:** give `$unscoped` the scoped client's members: models,
+  `$execute`, `$transaction` and `$primary`. Drop `$disconnect`, `$metrics`,
+  `$cache`, `$ready` and `$verify` from its type and its runtime object (they
+  are the root's, reached as `db.…`). Removing them after 1.0 would be a break.
+- **Decision for the user:** narrow `$unscoped` as above, or keep it and
+  document that its lifecycle members are the root's.
+- **Landed:** decision (user, 2026-10-06): narrow. `$unscoped` is
+  `withMembers('unscoped')` alone, typed `UnscopedClient` (models, `$execute`,
+  `$transaction`, `$primary`). Pins: `type-tests.ts`, `tenant_test.ts` (unit:
+  the members, with and without replicas) and the e2e.
+
+### B322 — every tenant refusal is `reason: 'invalid-query'`, so a cross-tenant attempt cannot be told from a typo (landed 2026-10-06)
+
+- **Where from:** the surface lens (`probe/round18/s1/p3.ts`).
+- **What a user hits:** a create stamped with another tenant's value, a scalar
+  FK naming another tenant's row, and the root client reaching a tagged model
+  all raise `CosmoError` with `reason: 'invalid-query'`, the reason a misspelled
+  operator carries. Another tenant's id in a request is what an IDOR probe looks
+  like, and an app that wants to alert on it can only match the message, which
+  `compatibility.md` does not cover. After 1.0, moving these to a new reason
+  changes an existing error's meaning.
+- **Candidate fix:** a new `CosmoErrorReason`, `'tenant-scope'`, on every
+  refusal the scope makes: a stamped or referenced value of another tenant, the
+  root client reaching a tagged model, `$scope`'s value checks, `$unscoped`'s
+  missing tenant. `NotFoundError` stays as it is: "or another tenant's" is
+  deliberately indistinguishable from "missing".
+- **Decision for the user:** a reason, or a `TenantScopeError` class (the
+  hierarchy in `errors.md` is covered, so either is a 1.0 commitment).
+- **Landed:** decision (user, 2026-10-06): the reason `'tenant-scope'`, on every
+  refusal naming `specs/tenant-scopes.md` (eleven sites: the root client's model
+  and compile refusals, `$scope`'s value, stamp and reference guards, a move
+  between tenants, `$unscoped`'s missing tenant). `docs/errors.md` and
+  `docs/tenancy.md` say so; pinned in `tenant_test.ts` and `type-tests.ts`.
+
+### B323 — relations vanish without a word from `pull`, and the tenancy guide's advice removes join tables' through relations (landed 2026-10-06)
+
+- **Where from:** the names lens (`probe/round18/s4/names.py` cases 3, 4 and
+  12).
+- **What a user hits:** a join table is a table with exactly two FKs and a key
+  over them. Adding a third FK (an `added_by` audit column) or the tenant column
+  with its FK to the root (what `docs/tenancy.md` says to put on every tenant
+  table) removes `Post.TagsViaPostTags` and `Tag.PostsViaPostTags`. Code then
+  fails with `unknown query key: TagsViaPostTags`, and `pull` prints nothing:
+  its notice covers a relation that reappears under a new name, not one that is
+  gone.
+- **Candidate fix:**
+  - `pull` reports each relation gone since the last pull, with the reason when
+    it is the join-table rule
+    (`post_tags is no longer a join table: 3
+    foreign keys`), and the entry
+    line that declares the relation by hand.
+  - With `tenantKey` set, the FK on the tenant column does not count toward the
+    two, so a tenant join table keeps its through relations.
+  - `docs/tenancy.md` says so.
+- **Landed:** `drift.ts#relationChanges` reports each relation gone since the
+  last pull with why (its key, target or join table gone, or the join table no
+  longer one: `N foreign keys`, or its key not covering the pair), and for a
+  join table that stopped being one the entry line, naming the entry models,
+  that keeps it by hand — the e2e runs `generate` with it and reads through it.
+  A same-key relation under another name (a kind change) stays a rename with
+  `keepClause`. With `tenantKey` set, `relations.ts#joinTables` leaves a key on
+  the tenant column alone out of the two, and lets the key include the column.
+  `docs/tenancy.md` and `specs/cli.md` say so.
+
+### B324 — `TenantKey` is public by accident, beside three plumbing types (landed 2026-10-06)
+
+- **Where from:** the surface lens (the public-type sweep against `docs/` and
+  `specs/`).
+- **What a user hits:** `TenantKey` is a key selector in `core.ts` without the
+  `@internal` tag every sibling selector (`DeletedAtKey`, `PKeyKey`, …) carries,
+  so `surface_test.ts` sorted it into the covered public list. No guide or spec
+  names it as an API. `TenancyClient` (the only name for `tx.$scope(…)`'s type),
+  `CustomOption` and `Tenancy` are public too and named by nothing but their
+  declarations; `Tenancy` is `Client`'s third parameter, which is fine.
+- **Candidate fix:** `@internal` on `TenantKey` and `CustomOption`. Either
+  `@internal` on `TenancyClient`, or a public alias for the scoped transaction
+  client (`ScopedTransactionClient<M, L>`) that a helper can name.
+- **Landed:** `@internal` on `TenantKey`, `CustomOption` and `TenancyClient`;
+  `ScopedTransactionClient` and `UnscopedClient` (B321) are the public names.
+
+### B325 — `compatibility.md` leaves out `cosmo.json#project`, the warning codes' growth, and the derived names (landed 2026-10-06)
+
+- **Where from:** the surface lens.
+- **What a user hits:**
+  - the covered `cosmo.json` keys omit `project`, which is the ledger and
+    publication identity (B264): changing it makes `migrate` see none of its
+    history;
+  - `CosmoErrorReason` says a new reason may arrive in a minor;
+    `CosmoWarningCode`, a closed union a logger switches on, says nothing;
+  - whether the relation and model names `pull` derives are covered is unsaid
+    (B318);
+  - the machinery `<summary>` says 154, the list holds 159 (it said 153 for 154
+    at round 11), and no test pins the count;
+  - `config.ts`'s `CliError` comment says a config error exits 1; it exits 2.
+- **Candidate fix:** add `project`; state the warning-code rule (a new code in a
+  minor); state the derived-names rule decided in B318; let `surface_test.ts`
+  check the count, or drop it from the summary; fix the comment.
+- **Landed:** all five: `project` with what changing it costs, the warning
+  codes' growth, the derived names (B318), the machinery count checked by
+  `surface_test.ts` (161 now), the `CliError` comment (exit 4, or 2 as a
+  `UsageError`). Also the duration rule (B326) and that a later cosmo reads the
+  names an older cache recorded.
+
+### B326 — duration names: inputs are bare except `DbNow.plusMs` and the relay block (landed 2026-10-06)
+
+- **Where from:** the surface lens (a sweep of every duration-valued name).
+- **What a user hits:** the pattern is that options are bare (`lockTimeout`,
+  `queryTimeout`, `statementTimeout`, `throttle`, `every`, `timeout`) and
+  readings carry `Ms` (`durationMs`, `queuedMs`, `lagMs`, `quietMs`). The inputs
+  that break it are `DbNow`'s `plusMs` and every duration in the relay config
+  block (`graceMs`, `stallTimeoutMs`, `acquireIntervalMs`, …), whose CLI flags
+  are bare (`--grace <ms>`). So one `cosmo.json` has `migrations.lockTimeout`
+  beside `relay.stallTimeoutMs`. All are milliseconds; only the spelling
+  differs, and 1.0 freezes it.
+- **Candidate fix:** state the rule in `compatibility.md` ("inputs bare,
+  readings `…Ms`"), and rename the exceptions with the old spellings refused by
+  name, pointing at the new ones. Or state the relay block as the exception.
+- **Decision for the user:** rename or document.
+- **Landed:** decision (user, 2026-10-06): rename. `relay.acquireInterval`,
+  `grace`, `takeoverGrace`, `stallTimeout`, `stepDownHold`, `failbackAfter` (the
+  internal relay options keep their names), and `DbNow`'s `{ plus }`; each old
+  spelling is refused by name with the new one. `compatibility.md` states "a
+  duration you give is bare, one cosmo reports carries `Ms`".
+
+### B327 — the write differential's reference has two gaps, so it cannot run wider than CI's 8 seeds (landed 2026-10-06)
+
+- **Where from:** the differential lens (seeds 24, 45, 63, 70, 93 and 4 of
+  109–208; isolated in `probe/round18/s3/ups.ts` and `ovl.ts`).
+- **What a user hits:** nothing; this is test infrastructure. The reference in
+  `write_differential_ref.ts` models B290's refusal (a create nested under a row
+  `skipDuplicates` may skip) for `create`, but not inside an `upsert`'s `create`
+  branch, which cosmo refuses statically, whichever branch would run. It also
+  counts an empty through `update` (`data: { relation: {} }`) as an overlap with
+  a `delete`; cosmo correctly sees no write. Every wider run fails on these,
+  which hides real findings (B320 surfaced among them).
+- **Candidate fix:** fix both in the reference. Take the seed range and the call
+  count from the environment (`COSMO_DIFF_SEEDS`, `COSMO_DIFF_OPS`), keeping 8 ×
+  150 as CI's default. Promote `probe/round18/s2/rand.ts` to an e2e randomized
+  tenant-isolation suite beside it.
+- **Landed:** the reference refuses B290's shape statically inside an upsert's
+  create branch (`skipDuplicatesScan`) and no longer touches a row an empty
+  through `relation` update reaches. `COSMO_DIFF_SEEDS` / `COSMO_DIFF_OPS` widen
+  the run; seeds 9–90 × 300 then failed only on seed 83 (B320), and after B320
+  seeds 9–208 × 300 agreed. `tests/integration/tenant_differential_test.ts` is
+  the randomized isolation harness (4 seeds × 200, a live seed × 150, and a 30%
+  `$unscoped` fault run that must find leaks; `COSMO_TENANT_SEEDS` /
+  `COSMO_TENANT_OPS`).
+- **Found by the round's gate:** `observability_test.ts`'s B292 step counted
+  refresh events, and under the full Node suite's load one write was refreshed
+  twice (passed 5/5 alone); it compares the set now, which is the property it
+  pins (the context of each event).
+
 ## Found shipping v0.16.0 (2026-10-06; landed 2026-10-06)
 
 Two small things the re-pin of `examples/tasks` (B280) showed. Neither blocks

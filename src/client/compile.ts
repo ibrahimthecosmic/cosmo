@@ -10,6 +10,7 @@ import {
   allOf,
   armPredicate,
   asConstant,
+  closedOption,
   colRef,
   constant,
   type Ctx,
@@ -972,6 +973,23 @@ function countLateral(
   return { lateral, expr: sql`${ident(sql, alias)}.n` };
 }
 
+/** A `_count.select` entry: `true` or a rows clause, closed like every
+ * option object (B319) — `{ wher: … }` counted every row. */
+function countEntry(model: RuntimeModel, value: unknown, at: Path): void {
+  if (value === true) return;
+  if (!plainObject(value)) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${model.key}: \`${
+        showPath(at)
+      }\` must be true or { where, withDeleted?, onlyDeleted? }, got ${
+        showValue(value)
+      } (specs/aggregates.md)`,
+    });
+  }
+  closedOption(model.key, showPath(at), value as Rec, ROWS_CLAUSE);
+}
+
 function buildCount(
   ctx: Ctx,
   scope: Scope,
@@ -996,6 +1014,7 @@ function buildCount(
     }
   }
   for (const [prop, value] of picks) {
+    countEntry(scope.model, value, [...at, 'select', prop]);
     const { lateral, expr } = countLateral(ctx, scope, prop, value, [
       ...at,
       'select',

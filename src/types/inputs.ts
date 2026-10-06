@@ -1218,10 +1218,10 @@ type Unwritable<Model> = {
 
 /** The database clock as a date/timestamp column's payload value (B286,
  * specs/mutation-payloads.md "The database clock"): `now()` on the server,
- * optionally offset by `plusMs` milliseconds — one clock for a claim's stamp
+ * optionally offset by `plus` milliseconds — one clock for a claim's stamp
  * and the reclaim that compares against it, whatever each worker host's
  * clock says. */
-export type DbNow = { now: true | { plusMs: number } };
+export type DbNow = { now: true | { plus: number } };
 
 /** A create payload's columns with `DbNow` beside every date-family
  * value. */

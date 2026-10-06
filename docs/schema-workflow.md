@@ -134,16 +134,27 @@ its registered model by a table lookup instead of a structural scan.
 with the original DB spelling preserved in the metadata mapping — the TypeScript
 side never has to match database spelling. A `BelongsTo` drops the referenced
 column's suffix (`author_id` → `Author`); an inverse takes the owner's model
-name, pluralized for `HasMany` and **singularized for `HasOne`** — before v0.13,
-a unique-FK inverse was pluralized like any other, so a relation that held
-exactly one row sat under a plural name (`User.Profiles`). `pull` now emits
-`User.Profile`, and a `HasOneThrough` inverse the same way. Re-running `pull`
-against a schema whose relations moved prints the rename it made, by name, so
-the entry file and every call site that still says the old one fail to compile
-at the exact spot:
+name, pluralized for `HasMany` and **singularized for `HasOne`**, and a `Via`
+form (`PostsViaEditor`) when two relations would share one name.
+
+**Names stick.** A relation keeps the name the last pull gave it, read from the
+committed introspection cache, so a migration that only adds never moves a name
+your code uses onto another key. Add a second foreign key from `shipments` to
+`warehouses` and the new one is `WarehouseRef`, while `Warehouse` still follows
+the key it always did; `pull` says which name it held and what the schema alone
+would have called it:
 
 ```
-relation User.Profiles is now User.Profile — rename it in the entry file and wherever a query names it
+relation ShipmentsBase.Warehouse (belongsTo → WarehousesBase on (warehouseId)) keeps its name, as the last pull named it — derived from this schema alone it would be WarehouseRef
+```
+
+Keep `models.base.meta.json` under version control: without it, `pull` names by
+the schema alone. A relation that is gone since the last pull is reported with
+the reason, and when a join table stops being one (a third foreign key, such as
+an `added_by` audit column) with the entry line that keeps its relation by hand:
+
+```
+relation PostsBase.TagsViaPostTags (table public.posts) is gone since the last pull (public.post_tags is no longer a join table: 3 foreign keys) — its rows still join; keep it with one line in the entry model: `TagsViaPostTags: HasManyThrough<Tag, 'id', 'PostsViaPostTags', PostTag, 'postId' | 'tagId'>;`
 ```
 
 `pull` never edits the entry file except to **scaffold** a stub for a table with

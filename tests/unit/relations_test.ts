@@ -5,7 +5,11 @@
 import { test } from '../runtime.ts';
 import { assertEq } from './util.ts';
 import { camelCase, modelName } from '../../src/cli/naming.ts';
-import { deriveRelations } from '../../src/cli/relations.ts';
+import {
+  type DeriveOptions,
+  deriveRelations,
+  shapeKey,
+} from '../../src/cli/relations.ts';
 import type { IntrospectedTable } from '../../src/cli/introspect.ts';
 
 interface TableSpec {
@@ -36,9 +40,8 @@ function table(spec: TableSpec): IntrospectedTable {
   };
 }
 
-/** model → its relation props, in emission order. */
-function propsOf(specs: TableSpec[]): Record<string, string[]> {
-  const derived = deriveRelations(
+function derive(specs: TableSpec[], options: DeriveOptions = {}) {
+  return deriveRelations(
     specs.map((spec) => {
       const built = table(spec);
       return {
@@ -47,7 +50,16 @@ function propsOf(specs: TableSpec[]): Record<string, string[]> {
         propOf: (column: string) => camelCase(column),
       };
     }),
+    options,
   );
+}
+
+/** model → its relation props, in emission order. */
+function propsOf(
+  specs: TableSpec[],
+  options: DeriveOptions = {},
+): Record<string, string[]> {
+  const derived = derive(specs, options);
   return Object.fromEntries(
     [...derived].map(([model, rels]) => [model, rels.map((rel) => rel.prop)]),
   );
@@ -194,5 +206,195 @@ test('relations: a hasOne is named in the singular, through or not (B117)', () =
     props.Badges,
     ['UserBadges', 'UsersViaUserBadges'],
     'the many side stays plural',
+  );
+});
+
+/** What a pull of `specs` names, as the next pull holds it (B318). */
+function namesOf(specs: TableSpec[]): DeriveOptions['previous'] {
+  return new Map(
+    [...derive(specs)].map(([model, rels]) => [
+      model,
+      new Map(rels.map((rel) => [shapeKey(rel), rel.prop])),
+    ]),
+  );
+}
+
+/** model.prop → the local half of its pairs: which key a name follows. */
+function keysOf(specs: TableSpec[], options: DeriveOptions = {}) {
+  return Object.fromEntries(
+    [...derive(specs, options)].flatMap(([model, rels]) =>
+      rels.map((rel) => [
+        `${model}.${rel.prop}`,
+        rel.pairs.map(([local]) => local).join(','),
+      ])
+    ),
+  );
+}
+
+test('relations: a name the last pull gave stays on its key (B318)', () => {
+  const v0: TableSpec[] = [
+    { name: 'warehouses', columns: ['id', 'code'] },
+    {
+      name: 'shipments',
+      columns: ['id', 'warehouse_id', 'warehouse_code'],
+      foreignKeys: [{ table: 'warehouses', columns: { warehouse_id: 'id' } }],
+    },
+  ];
+  const v1: TableSpec[] = [v0[0], {
+    ...v0[1],
+    foreignKeys: [
+      ...v0[1].foreignKeys!,
+      { table: 'warehouses', columns: { warehouse_code: 'code' } },
+    ],
+  }];
+  // The schema alone: warehouse_code sorts first and takes the name, and
+  // unchanged code would follow it.
+  assertEq(keysOf(v1)['Shipments.Warehouse'], 'warehouseCode', 'schema-only');
+  const held = keysOf(v1, { previous: namesOf(v0) });
+  assertEq(held['Shipments.Warehouse'], 'warehouseId', 'held');
+  assertEq(held['Shipments.WarehouseRef'], 'warehouseCode', 'the new key');
+  assertEq(held['Warehouses.Shipments'], 'id', 'the inverse held');
+  assertEq(
+    propsOf(v1, { previous: namesOf(v0) }).Warehouses,
+    ['Shipments', 'ShipmentsViaWarehouseRef'],
+    'the new inverse takes the Via form',
+  );
+  // A hasOne held against a new belongsTo of its name.
+  const p0: TableSpec[] = [
+    { name: 'users', columns: ['id', 'profile_id'] },
+    {
+      name: 'profiles',
+      columns: ['id', 'user_id'],
+      uniques: [{ name: 'profiles_user_id_key', columns: ['user_id'] }],
+      foreignKeys: [{ table: 'users', columns: { user_id: 'id' } }],
+    },
+  ];
+  const p1: TableSpec[] = [{
+    ...p0[0],
+    foreignKeys: [{ table: 'profiles', columns: { profile_id: 'id' } }],
+  }, p0[1]];
+  assertEq(propsOf(p1).Users, ['Profile', 'ProfileViaUser'], 'schema-only');
+  const sticky = derive(p1, { previous: namesOf(p0) });
+  const users = sticky.get('Users')!;
+  assertEq(
+    users.map((rel) => `${rel.prop}:${rel.kind}`),
+    ['ProfileRef:belongsTo', 'Profile:hasOne'],
+    'the hasOne keeps Profile',
+  );
+  // Each side names the other as it is now called.
+  const profiles = sticky.get('Profiles')!;
+  assertEq(
+    profiles.map((rel) => `${rel.prop}<-${rel.reverseProp}`),
+    ['User<-Profile', 'Users<-ProfileRef'],
+    'reverse props',
+  );
+  // Through names hold too, and a fresh one never takes a held name.
+  const t0: TableSpec[] = [
+    { name: 'posts', columns: ['id'] },
+    { name: 'tags', columns: ['id'] },
+    {
+      name: 'post_tags',
+      columns: ['post_id', 'tag_id'],
+      primaryKey: ['post_id', 'tag_id'],
+      foreignKeys: [
+        { table: 'posts', columns: { post_id: 'id' } },
+        { table: 'tags', columns: { tag_id: 'id' } },
+      ],
+    },
+  ];
+  const renamed = namesOf(t0)!;
+  // Stand in for a cosmo whose rule named it otherwise.
+  const posts = new Map(renamed.get('Posts'));
+  for (const [key, prop] of posts) {
+    if (prop === 'TagsViaPostTags') posts.set(key, 'Tags');
+  }
+  const previous = new Map(renamed);
+  previous.set('Posts', posts);
+  const through = derive(t0, { previous });
+  assertEq(
+    through.get('Posts')!.map((rel) => rel.prop),
+    ['PostTags', 'Tags'],
+    'the through name held',
+  );
+  assertEq(
+    through.get('Tags')!.find((rel) => rel.kind === 'hasManyThrough')!
+      .reverseProp,
+    'Tags',
+    'its reverse names it',
+  );
+});
+
+test('relations: a tenant join table keeps its through relations (B323)', () => {
+  const tenantFk = { table: 'workspaces', columns: { workspace_id: 'id' } };
+  const pair: NonNullable<TableSpec['foreignKeys']> = [
+    { table: 'tasks', columns: { task_id: 'id' } },
+    { table: 'labels', columns: { label_id: 'id' } },
+  ];
+  const schema = (join: Partial<TableSpec>): TableSpec[] => [
+    { name: 'workspaces', columns: ['id'] },
+    { name: 'tasks', columns: ['id', 'workspace_id'] },
+    { name: 'labels', columns: ['id', 'workspace_id'] },
+    {
+      name: 'task_labels',
+      columns: ['id', 'workspace_id', 'task_id', 'label_id'],
+      primaryKey: ['task_id', 'label_id'],
+      foreignKeys: [tenantFk, ...pair],
+      ...join,
+    },
+  ];
+  const throughs = (specs: TableSpec[], tenantKey?: string) =>
+    (derive(specs, tenantKey === undefined ? {} : { tenantKey }).get('Tasks') ??
+      [])
+      .filter((rel) => rel.kind === 'hasManyThrough').map((rel) => rel.prop);
+  assertEq(throughs(schema({})), [], 'three foreign keys: not a join table');
+  assertEq(
+    throughs(schema({}), 'workspace_id'),
+    ['LabelsViaTaskLabels'],
+    'the tenant FK does not count',
+  );
+  assertEq(
+    throughs(
+      schema({ primaryKey: ['workspace_id', 'task_id', 'label_id'] }),
+      'workspace_id',
+    ),
+    ['LabelsViaTaskLabels'],
+    'the tenant column in the key',
+  );
+  assertEq(
+    throughs(
+      schema({
+        primaryKey: ['id'],
+        uniques: [{
+          name: 'task_labels_key',
+          columns: ['workspace_id', 'task_id', 'label_id'],
+        }],
+      }),
+      'workspace_id',
+    ),
+    ['LabelsViaTaskLabels'],
+    'a surrogate key and a unique with the tenant column',
+  );
+  assertEq(
+    throughs(
+      schema({ primaryKey: ['id'], uniques: [] }),
+      'workspace_id',
+    ),
+    [],
+    'no key over the pair',
+  );
+  // An audit FK is a third key whatever the tenancy.
+  assertEq(
+    throughs(
+      schema({
+        columns: ['workspace_id', 'task_id', 'label_id', 'added_by'],
+        foreignKeys: [tenantFk, ...pair, {
+          table: 'tasks',
+          columns: { added_by: 'id' },
+        }],
+      }),
+      'workspace_id',
+    ),
+    [],
+    'four foreign keys',
   );
 });

@@ -88,7 +88,6 @@ CursorFindManyQuery
 CursorPaginatedResult
 Custom
 CustomConfig
-CustomOption
 CustomResolver
 CustomSql
 CustomSqlResolver
@@ -192,6 +191,7 @@ ScalarsOption
 SchemaDifference
 ScopeValue
 ScopedClient
+ScopedTransactionClient
 SeedClientOptions
 SeedModule
 Select
@@ -205,9 +205,7 @@ SubscriptionData
 SubscriptionEvents
 SubscriptionQuery
 Tenancy
-TenancyClient
 Tenant
-TenantKey
 Time
 TimeOperators
 TransactionClient
@@ -220,6 +218,7 @@ TsWeight
 UncountedPaginatedResult
 Unique
 UniqueWhere
+UnscopedClient
 Unwrap
 UnwrapModel
 UpdatedAt
@@ -251,7 +250,7 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (154)</summary>
+<summary>The machinery type exports (161)</summary>
 
 <!-- surface: cosmo machinery -->
 
@@ -279,6 +278,7 @@ CustomDefiner
 CustomDeps
 CustomFrom
 CustomKey
+CustomOption
 CustomSource
 CustomSqlKey
 CustomSqlTag
@@ -390,6 +390,8 @@ Strict
 StripModelTags
 SubscribeKnob
 Tag
+TenancyClient
+TenantKey
 TenantTag
 TimeTag
 TopScope
@@ -444,10 +446,13 @@ SubscriptionSetupOptions
 ### Options
 
 `ClientOptions` and every verb's options — their names, what each value means,
-their defaults, and their units. Every duration is in milliseconds
-(`queryTimeout`, `statementTimeout`, `lockTimeout`, `$disconnect({ timeout })`,
-`subscribe.throttle`). An option that is refused today (an unknown key, a wrong
-kind of value) stays refused.
+their defaults, and their units. Every duration is in milliseconds, and the
+names say which way it flows: a duration you give is bare (`queryTimeout`,
+`statementTimeout`, `lockTimeout`, `$disconnect({ timeout })`,
+`subscribe.throttle`, `{ now: { plus } }`, `relay.stallTimeout`), and a duration
+cosmo reports carries `Ms` (`durationMs`, `queuedMs`, `lagMs`, `quietMs`). An
+option that is refused today (an unknown key at any depth, a wrong kind of
+value) stays refused.
 
 ### Errors
 
@@ -456,6 +461,9 @@ kind of value) stays refused.
 - `reason` on an error cosmo raises as the base `CosmoError`, from the closed
   set `CosmoErrorReason` lists. A new reason may arrive in a minor release; an
   existing one keeps its meaning.
+- `code` on a `CosmoWarning`, from the closed set `CosmoWarningCode` lists, on
+  the same terms: a new code may arrive in a minor release (a `switch` over
+  codes keeps a default branch); an existing one keeps its meaning.
 - Which failures map to which class: a `23505` is a `UniqueViolationError`, a
   statement past `queryTimeout` a `QueryTimeoutError`. A driver error cosmo does
   not map passes through in the driver's own shape.
@@ -464,9 +472,9 @@ kind of value) stays refused.
 
 The commands, their flags and positionals, `cosmo --version`, the `cosmo.json`
 keys (`url`, `models.base`, `models.entry`, `metadata`, `classes`, `seed`,
-`publication`, `tenantKey`, `subscription.tenantKey`, `import`, `pull.exclude`,
-`migrations.dir`, `migrations.table`, `migrations.lockTimeout`, the `relay`
-block), and the exit codes, which scripts branch on
+`publication`, `project`, `tenantKey`, `subscription.tenantKey`, `import`,
+`pull.exclude`, `migrations.dir`, `migrations.table`, `migrations.lockTimeout`,
+the `relay` block), and the exit codes, which scripts branch on
 ([specs/cli.md "Exit codes"](../specs/cli.md)):
 
 | Code | Meaning                                                          |
@@ -478,6 +486,12 @@ block), and the exit codes, which scripts branch on
 | 4    | the command ran and failed                                       |
 | 130  | interrupted                                                      |
 
+`project` is an identity, not a setting: `migrate` tags its ledger rows with it
+and `subscription-setup` records its tables under it (B263, B264), so changing
+its value makes `migrate` see none of the history recorded under the old one.
+Its meaning is covered like the other keys'; a project that changes its value
+has to move the ledger rows itself.
+
 ### Files on disk
 
 - **The metadata artifact** is versioned by format
@@ -488,6 +502,12 @@ block), and the exit codes, which scripts branch on
   is a step at upgrade, not a break, and it can come in any release.
 - **The base file** `cosmo pull` writes: the public type names it imports, and
   that the entry file extends what it declares.
+- **The names `cosmo pull` derives**, given the committed introspection cache. A
+  relation the cache names keeps its name at every later pull, whichever cosmo
+  runs it (B318): a release may change how a _new_ relation or table is named,
+  never one your code already uses. Model and column names follow the table and
+  column names by rules that change only in a major. Without the cache (a first
+  pull, a deleted file), the names are the schema's alone.
 - **The migrations ledger table** and the migration file conventions
   (`-- cosmo: no-transaction`, the file-name pattern).
 
@@ -518,6 +538,8 @@ A window narrows only in a major release, and widens in any.
 - **The introspection cache** (`models.base.meta.json`). It is committed so that
   `generate` runs offline, and versioned, so a mismatched cosmo refuses it, but
   its shape is the CLI's own ([specs/cli.md](../specs/cli.md) "Runtime notes").
+  One part of it is covered, through the names above: a later cosmo reads the
+  relation names an earlier one recorded there.
 - **Printed types**: how an inferred row or an error reads in an editor, and the
   type-checking cost of a query (which `bench/types.ts` holds under ceilings,
   but which may move).

@@ -140,23 +140,23 @@ and generate options its hand-off uses):
                          relay.ha; specs/relay-ha.md).
   --acquire-interval <ms>
                          relay: how often a standby polls for the slot
-                         (config: relay.acquireIntervalMs; default 1000).
+                         (config: relay.acquireInterval; default 1000).
   --grace <ms>           relay: decode-everything window at start (config:
-                         relay.graceMs; default 2000).
+                         relay.grace; default 2000).
   --takeover-grace <ms>  relay: the same window after taking over (config:
-                         relay.takeoverGraceMs; default 10000).
+                         relay.takeoverGrace; default 10000).
   --stall-timeout <ms>   relay: how long a leader with no stream keeps
                          serving before it demotes (config:
-                         relay.stallTimeoutMs; default 30000).
+                         relay.stallTimeout; default 30000).
   --step-down-hold <ms>  relay: how long a process that stepped down leaves
-                         the slot alone (config: relay.stepDownHoldMs;
+                         the slot alone (config: relay.stepDownHold;
                          default 10000).
   --ha-priority <n>      relay: this process's standing among an --ha set —
                          higher wins, equal is no preference (config:
                          relay.priority; default 0; any integer).
   --failback-after <ms>  relay: how long a healthier-placed standby must
                          stand before this process hands the slot over; 0
-                         disables failback (config: relay.failbackAfterMs;
+                         disables failback (config: relay.failbackAfter;
                          default 30000).
   -h, --help             Show this help.
   -v, --version          Print cosmo's version.
@@ -406,22 +406,22 @@ export async function main(args: string[]): Promise<number> {
           ha: values.ha === true || config.relay?.ha === true,
           acquireIntervalMs:
             byteFlag(values['acquire-interval'], '--acquire-interval') ??
-              config.relay?.acquireIntervalMs,
-          graceMs: byteFlag(values.grace, '--grace') ?? config.relay?.graceMs,
+              config.relay?.acquireInterval,
+          graceMs: byteFlag(values.grace, '--grace') ?? config.relay?.grace,
           takeoverGraceMs:
             byteFlag(values['takeover-grace'], '--takeover-grace') ??
-              config.relay?.takeoverGraceMs,
+              config.relay?.takeoverGrace,
           stallTimeoutMs:
             byteFlag(values['stall-timeout'], '--stall-timeout') ??
-              config.relay?.stallTimeoutMs,
+              config.relay?.stallTimeout,
           stepDownHoldMs:
             byteFlag(values['step-down-hold'], '--step-down-hold') ??
-              config.relay?.stepDownHoldMs,
+              config.relay?.stepDownHold,
           priority: integerFlag(values['ha-priority'], '--ha-priority') ??
             config.relay?.priority,
           failbackAfterMs:
             integerFlag(values['failback-after'], '--failback-after', 0) ??
-              config.relay?.failbackAfterMs,
+              config.relay?.failbackAfter,
           log: console.error,
         });
       }

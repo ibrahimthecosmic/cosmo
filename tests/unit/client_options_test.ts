@@ -559,6 +559,11 @@ test('artifact: a column states its decode, and it is one this library has', () 
 test('artifact: a relation carries its kind, its join, and both halves of a through', () => {
   artifacts('relations', [
     [
+      'onDelete: a spelling nothing produces (B320)',
+      (a) => a.models.user.relations.posts.onDelete = 'restrict',
+      'cosmo: invalid metadata — user.posts.onDelete must be one of cascade, setNull, setDefault',
+    ],
+    [
       'kind: a spelling nothing produces',
       (a) => a.models.user.relations.posts.kind = 'hasLots',
       'cosmo: invalid metadata — user.posts.kind must be one of hasOne, hasMany, belongsTo, hasOneThrough, hasManyThrough',

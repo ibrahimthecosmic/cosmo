@@ -742,6 +742,18 @@ a row `skipDuplicates` skipped. A `skipDuplicates` row cannot `create` its
 is skipped; `connect: { where, create }` says "find the parent or create it",
 either way.
 
+**What a write returns is the database after it, foreign-key actions included.**
+A delete that a key cascades from (`on delete cascade`, `set null`,
+`set default`), or an update of a key an `on update` action follows, changes
+rows the database's own way, at the end of the statement. cosmo then reads the
+returned rows again, in a second statement inside the same transaction, so
+`author.update({ data: { Posts: { delete: {} } }, include: { Comments: true } })`
+no longer lists the comments the cascade removed with the posts. A deleted row
+is returned as it was, and its relations as they are now. Writes that set off no
+action stay one statement. `pull` reads the actions from the database, so re-run
+`cosmo pull` and `cosmo generate` after upgrading from 0.16. A trigger that
+writes other rows is not seen: query them after the write.
+
 ### Atomic update ops
 
 Numeric columns take a plain replacement or an ops object
@@ -805,7 +817,7 @@ await client.post.update({
 ### The database clock
 
 A date or timestamp column takes the server's clock instead of a value:
-`{ now: true }`, or `{ now: { plusMs } }` offset by a number of milliseconds
+`{ now: true }`, or `{ now: { plus } }` offset by a number of milliseconds
 (negative for the past). It works in a create or an update, `createMany` and the
 bulk verbs included, and writes the same clock cosmo's own `UpdatedAt` stamps
 do: `now()`, or its UTC wall clock or day for a naive `timestamp` or a `date`.
@@ -820,12 +832,12 @@ await client.post.update({
 // Scheduled a minute ahead.
 await client.post.update({
   where: { id: 2 },
-  data: { publishedAt: { now: { plusMs: 60_000 } } },
+  data: { publishedAt: { now: { plus: 60_000 } } },
 });
 client.post.update({
   where: { id: 1 },
   // @ts-expect-error the offset is milliseconds, a number
-  data: { publishedAt: { now: { plusMs: '1 minute' } } },
+  data: { publishedAt: { now: { plus: '1 minute' } } },
 });
 ```
 

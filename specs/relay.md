@@ -287,7 +287,7 @@ Two mechanisms keep the per-table rule from resetting more than it must:
   from" position intact, so the connection that comes straight back (the
   client's backoff caps at 1 s) resumes instead of resetting. Without it a
   `backlog` close would reset every app that was the sole watcher of a table.
-- **Start-up grace.** _Built._ For `graceMs` (default 2000 — twice the client
+- **Start-up grace.** _Built._ For `grace` (default 2000 — twice the client
   backoff cap) after start the relay decodes and buffers **every** table,
   whoever is connected: a durable slot's retained transactions stream in the
   moment the relay subscribes, while the apps take their backoff to reconnect

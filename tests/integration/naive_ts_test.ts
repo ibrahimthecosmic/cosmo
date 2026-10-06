@@ -405,20 +405,20 @@ test('naive timestamps read back as the instant written (B107)', async (t) => {
           for (const hours of [1, -2]) {
             const updated = await client.payment.update({
               where: { id: key },
-              data: { localTs: { now: { plusMs: hours * 3_600_000 } } },
+              data: { localTs: { now: { plus: hours * 3_600_000 } } },
               select: { localTs: true },
             });
             near(
               updated.localTs,
               (await clock()) + hours * 3_600_000,
-              `plusMs ${hours}h`,
+              `plus ${hours}h`,
             );
           }
           // timestamptz, through updateMany, and createMany's per-row path
           // beside a batched row.
           await client.comment.updateMany({
             where: { id: 1 },
-            data: { createdAt: { now: { plusMs: -30_000 } } },
+            data: { createdAt: { now: { plus: -30_000 } } },
           });
           near(
             (await client.comment.findOne({ where: { id: 1 } })).createdAt,
@@ -446,10 +446,15 @@ test('naive timestamps read back as the instant written (B107)', async (t) => {
             const [value, message] of [
               [{ now: false }, 'the database clock is { now: true }'],
               [{ now: true, at: 1 }, 'the database clock is { now: true }'],
-              [{ now: { plus: 1 } }, 'the database clock is { now: true }'],
+              [{ now: { minus: 1 } }, 'the database clock is { now: true }'],
+              // The spelling before 1.0, refused by name (B326).
               [
-                { now: { plusMs: 'soon' } },
-                '`data.localTs.now.plusMs` is a finite number of milliseconds, got "soon"',
+                { now: { plusMs: 1 } },
+                '`data.localTs.now.plusMs` is now `plus` — { now: { plus: <ms> } }',
+              ],
+              [
+                { now: { plus: 'soon' } },
+                '`data.localTs.now.plus` is a finite number of milliseconds, got "soon"',
               ],
             ] as const
           ) {
@@ -472,7 +477,7 @@ test('naive timestamps read back as the instant written (B107)', async (t) => {
           try {
             await client.payment.update({
               where: { id: key },
-              data: { localTs: { now: { plusMs: Infinity } } },
+              data: { localTs: { now: { plus: Infinity } } },
             });
           } catch (error) {
             hit = (error as Error).message;

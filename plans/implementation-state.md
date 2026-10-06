@@ -45,15 +45,20 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing in flight, and the backlog is empty. v0.16.0 is tagged (2e08bac), and
-both examples are re-pinned to it, `examples/tasks` on `$scope` (B280). B316 and
-B317, two small findings from the re-pin, landed after the tag and sit under
-`CHANGELOG.md`'s `Unreleased`. The user decided on 2026-10-06 to ship before
-running another assessment round, so the next round waits for the user to ask
-(`plans/history/backlog-landed.md` headings list the lenses already run).
+Nothing. The eighteenth round (B318–B327, judged against the 1.0 bar) is merged
+on `main`, with B316/B317 before it, all under `CHANGELOG.md`'s `Unreleased`;
+the backlog is empty. The release waits: the user's call (2026-10-07) is to
+accumulate a few more assessment rounds before cutting v0.17.0. When it is cut
+it ships a format 4 artifact and cache version 3 (its upgrading note says to
+re-run `pull` then `generate`), and the examples' re-pin must regenerate them
+with it. Next is the nineteenth round. The 1.0 exit rule discussed with the
+user: release after two rounds in a row whose findings could all ship as a 1.x
+patch or minor — round 18's could not (renames, a narrowed `$unscoped`, a new
+error reason).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
-user's behalf (a support window narrows only in a major).
+user's behalf (a support window narrows only in a major; derived names stick to
+the committed cache).
 
 ## Cutting a release
 

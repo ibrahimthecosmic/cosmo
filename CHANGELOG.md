@@ -2,7 +2,64 @@
 
 ## Unreleased
 
+The eighteenth assessment's findings (B318–B327), the first round judged against
+the 1.0 bar: what 1.0 would freeze that a later release could only change by
+breaking it.
+
+**Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
+foreign-key actions (introspection cache version 3) and the artifact carries
+them (format 4, B320); a format-3 artifact still reads, without the re-read
+below. Several spellings change: `relay.graceMs` and the other relay durations
+lose their `Ms` (`relay.grace`, `relay.stallTimeout`, …), and `DbNow`'s
+`{ now: { plusMs } }` is `{ now: { plus } }` (B326) — each old spelling is
+refused by name, pointing at the new one. `db.$unscoped` no longer has
+`$disconnect`, `$metrics`, `$cache`, `$ready` or `$verify` (B321): use them on
+`db`. A tenant refusal's `reason` is `'tenant-scope'`, not `'invalid-query'`
+(B322). Unknown keys inside `onConflict`, `subscribe`, `stream`, `lock`,
+`$disconnect()` and a `_count.select` entry are refused (B319).
+
+### Changed
+
+- **Relation names stick to the committed cache** (B318). `pull` keeps the name
+  the previous pull gave a relation, and a new one never takes a held name: a
+  second key from `shipments` to `warehouses` is `WarehouseRef`, and `Warehouse`
+  keeps following the key it always did. Derived from the schema alone, the new
+  key sorted first and took the name, and unchanged code read and wrote the
+  other key. `pull` says once where the two differ.
+- **`db.$unscoped` is a view on the root, like a scoped client** (B321): models,
+  `$execute`, `$transaction` and `$primary`, typed `UnscopedClient`.
+  `db.$unscoped.$disconnect()` ended the app's pool.
+- **Tenant refusals carry `reason: 'tenant-scope'`** (B322), so a cross-tenant
+  attempt can be told from a typo.
+- **Duration options are bare, readings carry `Ms`** (B326): the relay's
+  `cosmo.json` keys match their flags, and `DbNow` takes `{ plus }`.
+- **`TenantKey`, `CustomOption` and `TenancyClient` are machinery** (B324);
+  `ScopedTransactionClient` names what `tx.$scope(…)` returns.
+- **`docs/compatibility.md`** covers `cosmo.json#project`, the warning codes'
+  growth, the derived names and the duration rule (B325).
+
 ### Fixed
+
+- **A write's returned rows ignored its own foreign-key actions** (B320). A
+  cascade, `set null` or `on update cascade` runs at statement end, after the
+  projection read:
+  `author.update({ data: { Posts: { delete: {} } }, include:
+  { Comments: true } })`
+  returned the comments the cascade had removed. A write that sets one off now
+  re-reads its returned tree in a second statement, in its transaction; one that
+  sets none off stays one statement.
+- **Nested option objects accepted unknown keys** (B319). Drizzle's
+  `onConflict: { target, update, where }` ran the upsert without the `where`,
+  and `subscribe: { throtle: 100 }` ran unthrottled.
+- **`pull` dropped relations without a word** (B323), and a join table that
+  carries the tenant column with its key to the root — what `docs/tenancy.md`
+  says to do — lost its through relations. With `tenantKey` set that key does
+  not count against the join-table rule; a relation that is gone is reported
+  with why, and a join table that stopped being one with the line that keeps its
+  relation by hand.
+- **`$primary` with read replicas lacked members its type names**:
+  `db.$primary.$scope` and a scoped client's `$primary.$transaction` were
+  undefined.
 
 - **`subscription-setup --tenant-key` built a second index beside a unique on
   the same columns** (B316). A table with `unique (workspace_id, id)` — the

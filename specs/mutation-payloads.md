@@ -243,14 +243,14 @@ client.job.updateMany({
 });
 client.job.update({
   where: { id },
-  data: { runAt: { now: { plusMs: 30_000 } }, attempts: { increment: 1 } },
+  data: { runAt: { now: { plus: 30_000 } }, attempts: { increment: 1 } },
 });
 ```
 
 - **What it compiles to**: `now()` for `timestamptz`; the UTC wall clock for a
   naive `timestamp` (`now() at time zone 'UTC'`, B107/B212); the UTC day for a
   `date` — the same expression cosmo's own stamps write (`UpdatedAt`,
-  `DeletedAt`; `payload.ts#nowExpr`). `plusMs` is a bound parameter,
+  `DeletedAt`; `payload.ts#nowExpr`). `plus` is a bound parameter,
   `$n::float8 * interval '1 millisecond'`, added before the conversion; it may
   be negative.
 - **Why**: a visibility timeout compares a claim's stamp with the clock at
@@ -258,13 +258,13 @@ client.job.update({
   read the database's clock (`where.$sql`); before this the claim could only
   write a worker host's `new Date()`, and a host 40 s behind had its fresh
   claims reclaimed at once — two workers ran the job.
-- **Spelling**: `{ now: true }` or `{ now: { plusMs: number } }` — milliseconds,
+- **Spelling**: `{ now: true }` or `{ now: { plus: number } }` — milliseconds,
   the unit every other duration in the API uses; a string interval would be a
   second vocabulary. `true` is shape (the statement cache keeps the leaf
-  literal); `plusMs` is a value, checked finite on every execution.
+  literal); `plus` is a value, checked finite on every execution.
 - **Types**: `DbNow` beside `Date` on every date-family column of
   `CreatePayload` and `UpdatePayload`; nowhere else.
-- **Refused**: any other key, `now: false`, a non-finite `plusMs` — an
+- **Refused**: any other key, `now: false`, a non-finite `plus` — an
   `invalid-query` naming the path. On a column of another family the object is
   that family's own refusal (an unknown op, or the scalar-container rule below).
   A validator refuses it (`validators.md`): the clock is the server code's to

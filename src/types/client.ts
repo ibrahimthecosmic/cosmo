@@ -1091,7 +1091,8 @@ export type ScalarsOption<M extends ModelsCombined> = [
  * a compile error at `createClient` — it was optional, and the omission
  * threw `invalid metadata — Custom column … has no resolver configured` at
  * run time. Optional without `strictNullChecks`, where `createClient`'s one
- * error is the setting's (`RequireStrictNullChecks`, B227). */
+ * error is the setting's (`RequireStrictNullChecks`, B227).
+ * @internal */
 export type CustomOption<M extends ModelsCombined> = undefined extends string
   ? { custom?: CustomConfig<M> }
   : [CustomModelKey<M>] extends [never] ? { custom?: CustomConfig<M> }
@@ -1362,7 +1363,10 @@ export type ScopeValue<M extends ModelsCombined> = {
 
 /** The models of one client flavor, with `$execute`: every model, except on
  * the root client of a schema with tenant-scoped models, which leaves them
- * out and offers `$scope` / `$unscoped` instead. */
+ * out and offers `$scope` / `$unscoped` instead. Plumbing — the flavors are
+ * named `ScopedClient`, `UnscopedClient`, `ScopedTransactionClient` and
+ * `TransactionClient` (B324).
+ * @internal */
 export type TenancyClient<
   M extends ModelsCombined,
   L extends LangConfig = DefaultLangConfig,
@@ -1384,7 +1388,7 @@ export type TenancyClient<
       /** Every model, no tenant filter: cron jobs, admin tools, a login
        * lookup that has no tenant yet. */
       $unscoped: InTx extends true ? TenancyClient<M, L, true, 'unscoped'>
-        : Client<M, L, 'unscoped'>;
+        : UnscopedClient<M, L>;
     }
   : BaseClient<M, L, InTx>;
 
@@ -1394,6 +1398,25 @@ export type ScopedClient<
   M extends ModelsCombined,
   L extends LangConfig = DefaultLangConfig,
 > = TenancyClient<M, L, false, 'scoped'> & TransactionMembers<M, L, 'scoped'>;
+
+/** What `db.$unscoped` is: every model, no tenant filter, with the scoped
+ * client's members — `$transaction` (unscoped too) and `$primary`. The
+ * lifecycle members (`$disconnect`, `$metrics`, `$cache`, `$ready`,
+ * `$verify`) are the root client's, reached as `db.…` (B321). */
+export type UnscopedClient<
+  M extends ModelsCombined,
+  L extends LangConfig = DefaultLangConfig,
+> =
+  & TenancyClient<M, L, false, 'unscoped'>
+  & TransactionMembers<M, L, 'unscoped'>;
+
+/** What `tx.$scope(value)` returns inside a root transaction: every model,
+ * each tenant-scoped one filtered and stamped, on the transaction's
+ * connection (B324). */
+export type ScopedTransactionClient<
+  M extends ModelsCombined,
+  L extends LangConfig = DefaultLangConfig,
+> = TenancyClient<M, L, true, 'scoped'>;
 
 // cosmo's types need `strictNullChecks` (B227). Without it `undefined` is
 // assignable to everything, so the overloads keyed on `stream?: true` /
@@ -1444,6 +1467,7 @@ type TransactionMembers<
    * read-your-writes after a mutation. Identical to the client itself when
    * no replicas are configured. */
   $primary: Mode extends 'scoped' ? ScopedClient<M, L>
+    : Mode extends 'unscoped' ? UnscopedClient<M, L>
     : TenancyClient<M, L, false, Mode>;
 };
 

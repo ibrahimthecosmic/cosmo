@@ -97,7 +97,7 @@ export function scopeValue(schema: RuntimeSchema, arg: unknown): TenantScope {
   const tenant = tenantColumn(schema)!;
   const fail = (why: string): never => {
     throw new CosmoError({
-      reason: 'invalid-query',
+      reason: 'tenant-scope',
       message:
         `cosmo: $scope takes { ${tenant.prop}: <value> } — ${why} (specs/tenant-scopes.md)`,
     });
@@ -153,7 +153,7 @@ export function refuseOnRoot(prototype: Rec, model: RuntimeModel): void {
     configurable: true,
     get() {
       throw new CosmoError({
-        reason: 'invalid-query',
+        reason: 'tenant-scope',
         message:
           `cosmo: ${model.key} is tenant-scoped (${column}): the root client does not reach it — use db.$scope({ ${prop} }) for one tenant's rows, or db.$unscoped for every tenant's (specs/tenant-scopes.md)`,
       });

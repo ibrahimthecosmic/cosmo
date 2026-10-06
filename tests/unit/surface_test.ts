@@ -95,7 +95,13 @@ test('surface: docs/compatibility.md lists every export, and nothing else', asyn
   const publicTypes = listed('cosmo types');
   const machinery = listed('cosmo machinery');
   const both = publicTypes.filter((name) => machinery.includes(name));
+  // The machinery list sits under a `<summary>` that counts it; the count
+  // drifted twice before this checked it (B325).
+  const counted = PAGE.match(/The machinery type exports \((\d+)\)/)?.[1];
   const problems = [
+    counted === String(machinery.length)
+      ? undefined
+      : `the machinery <summary> counts ${counted}, the list holds ${machinery.length}`,
     both.length > 0
       ? `listed as public and as machinery: ${both.join(', ')}`
       : undefined,

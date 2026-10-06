@@ -51,7 +51,7 @@ import {
   isPublicationName,
   PUBLICATION_RULE,
 } from './transport.ts';
-import { showValue, type TenantScope } from './context.ts';
+import { closedOption, showValue, type TenantScope } from './context.ts';
 import { scopeValue } from './tenancy.ts';
 import {
   type RelayClientOptions,
@@ -690,13 +690,20 @@ export function createClient<
   const openTransactions: OpenTransactions = new Set();
   /** A client over the pool with its `$primary` and `$transaction`, under
    * one tenancy (specs/tenant-scopes.md): the root client, a `$scope`
-   * client, `$unscoped`. */
-  const withMembers = (tenant?: TenantScope | 'unscoped') => {
+   * client, `$unscoped`. `route` is the replica router; `$primary` is the
+   * same client built without one, so it carries every member its type
+   * names — with replicas it was a bare model client, and
+   * `db.$primary.$scope` / `db.$scope(…).$primary.$transaction` were
+   * undefined. */
+  const withMembers = (
+    tenant: TenantScope | 'unscoped' | undefined,
+    route: ReplicaRouter | undefined,
+  ): Record<string, unknown> => {
     const built = base(
       sql,
       selfWrite,
       undefined,
-      readers,
+      route,
       undefined,
       undefined,
       tenant,
@@ -704,15 +711,9 @@ export function createClient<
     // $primary (specs/read-replicas.md): the same models on the primary, for
     // read-your-writes. Without replicas every read is already on the
     // primary, so the client is its own.
-    built.$primary = readers === undefined ? built : base(
-      sql,
-      selfWrite,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      tenant,
-    );
+    built.$primary = route === undefined
+      ? built
+      : withMembers(tenant, undefined);
     built.$transaction = makeTransaction(
       sql,
       schema,
@@ -722,9 +723,21 @@ export function createClient<
       counters,
       openTransactions,
     );
+    if (tenancy && tenant === undefined) {
+      // `$scope` builds one client per call — a request's — whose model
+      // clients compile with the tenant bound (specs/tenant-scopes.md).
+      built.$scope = (value: unknown) =>
+        withMembers(scopeValue(schema, value), route);
+      // `$unscoped` is every model with no tenant filter: models,
+      // `$execute`, `$transaction` and `$primary`, as a scoped client has.
+      // The lifecycle members are the root's, reached as `db.…` — on
+      // `$unscoped` they read as its own, and `db.$unscoped.$disconnect()`
+      // ended the app's pool (B321).
+      lazily(built, '$unscoped', () => withMembers('unscoped', route));
+    }
     return built;
   };
-  const client = withMembers();
+  const client = withMembers(undefined, readers);
   // $verify (specs/metadata.md "Schema verification"): the same check
   // `verifySchema` makes, run on demand and reported to the caller. Always
   // present — whether it is worth asking is the caller's call, not a
@@ -756,6 +769,13 @@ export function createClient<
   // end. Idempotent through one shared promise.
   let disconnected: Promise<void> | undefined;
   client.$disconnect = (opts?: { timeout?: number }): Promise<void> => {
+    // Closed like every other option object (B319): `{ timout: 5000 }`
+    // waited without a bound.
+    try {
+      if (opts !== undefined) disconnectOptions(opts);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     disconnected ??= (async () => {
       for (const subscription of [...live.subscriptions]) {
         subscription.destroy();
@@ -781,30 +801,32 @@ export function createClient<
     })();
     return disconnected;
   };
-  if (tenancy) {
-    // `$scope` builds one client per call — a request's — whose model
-    // clients compile with the tenant bound (specs/tenant-scopes.md).
-    client.$scope = (value: unknown) => withMembers(scopeValue(schema, value));
-    // `$unscoped` is today's client: every model, and the lifecycle members
-    // of the client it belongs to.
-    lazily(client, '$unscoped', () => {
-      const unscoped = withMembers('unscoped');
-      for (
-        const member of [
-          '$disconnect',
-          '$metrics',
-          '$cache',
-          '$verify',
-          '$ready',
-        ]
-      ) {
-        unscoped[member] = client[member];
-      }
-      return unscoped;
-    });
-  }
   if (cache !== undefined) attachCache(client, cache);
   return client as unknown as Client<M, L>;
+}
+
+/** `$disconnect`'s options: `{ timeout }`, a non-negative number of ms. */
+function disconnectOptions(opts: unknown): void {
+  const timeout = (opts as { timeout?: unknown } | null)?.timeout;
+  if (typeof opts !== 'object' || opts === null || Array.isArray(opts)) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: $disconnect takes { timeout? }, got ${showValue(opts)}`,
+    });
+  }
+  closedOption('$disconnect', 'options', opts, ['timeout']);
+  if (
+    timeout !== undefined &&
+    !(typeof timeout === 'number' && Number.isFinite(timeout) && timeout >= 0)
+  ) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: $disconnect: \`timeout\` is milliseconds, a non-negative number — got ${
+          showValue(timeout)
+        }`,
+    });
+  }
 }
 
 /** `target[key]`, built on first read and kept: `$unscoped` costs a client
