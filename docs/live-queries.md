@@ -307,10 +307,13 @@ pnpm exec cosmo subscription-setup --replica-identity-full comments \
 ```
 
 `--tenant-key` builds its index with `CREATE UNIQUE INDEX CONCURRENTLY`, so the
-table keeps taking writes while it builds. A build that fails is dropped and
-reported, the other tables go on, and the command exits 4; a re-run retries it.
-Two `subscription-setup` runs at once (one per replica at boot, say) take turns
-instead of failing: the second waits for the first, then finds nothing to do.
+table keeps taking writes while it builds. A table that already has a unique on
+`(pk…, org_id)` — a composite foreign-key target, say — gets that unique as its
+identity instead of a second index on the same columns. A build that fails is
+dropped and reported, the other tables go on, and the command exits 4; a re-run
+retries it. Two `subscription-setup` runs at once (one per replica at boot, say)
+take turns instead of failing: the second waits for the first, then finds
+nothing to do.
 
 On Postgres 18 a full identity has one condition: every generated column in it
 must be published, or Postgres refuses the table's `UPDATE`s and `DELETE`s.

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`subscription-setup --tenant-key` built a second index beside a unique on
+  the same columns** (B316). A table with `unique (workspace_id, id)` — the
+  composite foreign-key target `docs/tenancy.md` recommends — got
+  `<table>_cosmo_ri` on `(id, workspace_id)` too, and every write paid for both.
+  A unique the schema already has on exactly `(pk…, tenant)`, in any order, now
+  becomes the identity instead. A database an earlier setup already provisioned
+  is left as it is: the run reports it provisioned and prints the two statements
+  that move the identity to your unique and drop ours.
+- **`cosmo migrate` named `subscription.tenantKey` when the config set
+  `tenantKey`** (B317). The hand-off line for a tenant table still waiting on
+  `subscription-setup` now names the key `cosmo.json` actually sets.
+
 ## v0.16.0 — 2026-10-06
 
 Tenant scopes (B260), the multi-tenant filter moved from every call site into

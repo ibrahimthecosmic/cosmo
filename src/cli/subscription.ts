@@ -676,6 +676,15 @@ interface TenantTable {
   indexes: string[];
   /** The table's INVALID index names (a concurrent build that died). */
   invalid: string[];
+  /** Every valid, immediate, non-partial unique index on plain NOT NULL
+   * columns other than the primary key, by name, with its key columns
+   * (INCLUDE columns are not part of the identity): the ones `USING INDEX`
+   * accepts. */
+  uniques: { name: string; columns: string[] }[];
+  /** Those of `uniques` whose columns are exactly the key plus the tenant
+   * column, in any order, by name, not counting `tenantIndexName(table)`:
+   * an identity index the schema already has (B316). */
+  covering: string[];
   /** `tenantIndexName(table)` already exists on this table, valid. */
   hasIndex: boolean;
   /** `tenantIndexName(table)` exists but is INVALID: an earlier run's build
@@ -718,7 +727,7 @@ async function tenantTables(
   column: string,
 ): Promise<TenantTable[]> {
   const tables = await sql<
-    Omit<TenantTable, 'hasIndex' | 'staleIndex'>[]
+    Omit<TenantTable, 'hasIndex' | 'staleIndex' | 'covering'>[]
   >`
     SELECT n.nspname AS schema,
            c.relname AS table,
@@ -747,7 +756,30 @@ async function tenantTables(
              SELECT json_agg(ic.relname)
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
              WHERE i.indrelid = c.oid AND NOT i.indisvalid
-           ), '[]'::json) AS invalid
+           ), '[]'::json) AS invalid,
+           COALESCE((
+             SELECT json_agg(json_build_object(
+                      'name', ic.relname,
+                      'columns', (
+                        SELECT json_agg(ua.attname ORDER BY k.ord)
+                        FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ord)
+                          JOIN pg_attribute ua
+                            ON ua.attrelid = c.oid AND ua.attnum = k.attnum
+                        WHERE k.ord <= i.indnkeyatts
+                      )
+                    ) ORDER BY ic.relname)
+             FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
+             WHERE i.indrelid = c.oid
+               AND i.indisunique AND NOT i.indisprimary
+               AND i.indisvalid AND i.indimmediate
+               AND i.indpred IS NULL AND i.indexprs IS NULL
+               AND NOT EXISTS (
+                 SELECT FROM unnest(i.indkey) WITH ORDINALITY k(attnum, ord)
+                   JOIN pg_attribute ua
+                     ON ua.attrelid = c.oid AND ua.attnum = k.attnum
+                 WHERE k.ord <= i.indnkeyatts AND NOT ua.attnotnull
+               )
+           ), '[]'::json) AS uniques
     FROM pg_attribute a
       JOIN pg_class c ON c.oid = a.attrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -762,19 +794,26 @@ async function tenantTables(
   return tables.map((t) => {
     const name = tenantIndexName(t.table);
     const stale = t.invalid.includes(name);
+    const key = [...t.pk, column].sort().join('\0');
     return {
       ...t,
       hasIndex: !stale && t.indexes.includes(name),
       staleIndex: stale,
+      covering: t.uniques
+        .filter((u) =>
+          u.name !== name && [...u.columns].sort().join('\0') === key
+        )
+        .map((u) => u.name),
     };
   });
 }
 
 /** Why `subscription-setup` leaves `t` as it is — the log line — or
  * undefined when it would provision the identity. The USING INDEX rules
- * Postgres enforces (unique, non-partial, plain columns, all NOT NULL) hold
- * by construction for the index we create; the one input to check is the
- * tenant column's nullability. */
+ * Postgres enforces (unique, non-partial, immediate, plain columns, all NOT
+ * NULL) hold by construction for the index we create and by selection for a
+ * covering unique; the one input to check is the tenant column's
+ * nullability. */
 function tenantKeySkip(t: TenantTable, column: string): string | undefined {
   const name = `${t.schema}.${t.table}`;
   const indexName = tenantIndexName(t.table);
@@ -798,8 +837,23 @@ function tenantKeySkip(t: TenantTable, column: string): string | undefined {
         quoted(t.schema, t.table)
       } REPLICA IDENTITY DEFAULT restores it`;
   }
+  if (t.riIndex !== null && t.covering.includes(t.riIndex)) {
+    return `cosmo subscription-setup: ${name}: already provisioned (REPLICA IDENTITY USING INDEX ${t.riIndex})`;
+  }
   if (t.hasIndex && t.riIndex === indexName) {
-    return `cosmo subscription-setup: ${name}: already provisioned (REPLICA IDENTITY USING INDEX ${indexName})`;
+    const line =
+      `cosmo subscription-setup: ${name}: already provisioned (REPLICA IDENTITY USING INDEX ${indexName})`;
+    // An earlier setup created ours beside a unique on the same columns:
+    // a second index on every write. Dropping it is the user's call (B316).
+    return t.covering.length === 0
+      ? line
+      : `${line}; ${
+        t.covering[0]
+      } covers the same columns, so ${indexName} only costs writes — ALTER TABLE ${
+        quoted(t.schema, t.table)
+      } REPLICA IDENTITY USING INDEX ${
+        quoted(t.covering[0])
+      }; DROP INDEX CONCURRENTLY ${quoted(t.schema, indexName)} removes it`;
   }
   return undefined;
 }
@@ -848,16 +902,23 @@ async function provisionTenantKey(
       continue;
     }
     const name = `${t.schema}.${t.table}`;
-    const indexName = tenantIndexName(t.table);
-    const index = sql`${ident(sql, t.schema)}.${ident(sql, indexName)}`;
+    const ours = tenantIndexName(t.table);
+    const index = sql`${ident(sql, t.schema)}.${ident(sql, ours)}`;
     const columns = [...t.pk, column];
+    // A unique the schema already has on these columns is the identity, not
+    // a second index beside it (B316); one of ours that exists wins, since
+    // an earlier run already paid for it.
+    const reuse = !t.hasIndex && t.covering.length > 0;
+    const indexName = reuse ? t.covering[0] : ours;
     if (t.staleIndex) {
       await guard.run(sql`DROP INDEX CONCURRENTLY ${index}`);
       log(
-        `cosmo subscription-setup: ${name}: dropped INVALID index ${indexName} (an earlier build failed or was killed) to rebuild it`,
+        `cosmo subscription-setup: ${name}: dropped INVALID index ${ours} (an earlier build failed or was killed)${
+          reuse ? '' : ' to rebuild it'
+        }`,
       );
     }
-    if (!t.hasIndex) {
+    if (!t.hasIndex && !reuse) {
       const error = await guard.run(
         sql`CREATE UNIQUE INDEX CONCURRENTLY ${ident(sql, indexName)} ON ${
           ident(sql, t.schema)
@@ -890,7 +951,11 @@ async function provisionTenantKey(
     );
     log(
       `cosmo subscription-setup: ${name} → REPLICA IDENTITY USING INDEX ${indexName} (${
-        t.hasIndex ? 'existing index' : `created on (${columns.join(', ')})`
+        reuse
+          ? 'existing unique index'
+          : t.hasIndex
+          ? 'existing index'
+          : `created on (${columns.join(', ')})`
       })`,
     );
   }

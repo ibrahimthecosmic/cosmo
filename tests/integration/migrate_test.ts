@@ -1211,6 +1211,20 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
         // the first migrate of a tenant-scoped table pulls before it
         // exists, and a check would call the artifact stale and send the
         // developer to `generate` — baking the missing unique in.
+        // The line names the key the config set (B317): the top-level
+        // tenantKey implies the subscription one, which the user never wrote.
+        writeConfig({ ...config, tenantKey: 'workspace_id' });
+        const K = '20260301000394_boards.sql';
+        write(
+          K,
+          'CREATE TABLE boards (id serial PRIMARY KEY, workspace_id int NOT NULL);',
+        );
+        const top = await run([]);
+        assert(top.code === 0, `apply: ${top.err}\n${top.out}`);
+        assertContains(
+          top.out,
+          'cosmo migrate: public.boards: no tenant-key replica identity yet (tenantKey = workspace_id), so the pull read the schema without it',
+        );
         writeConfig({ ...config, subscription: { tenantKey: 'workspace_id' } });
         const L = '20260301000395_projects.sql';
         write(
@@ -1223,7 +1237,7 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
         assertContains(result.out, 'cosmo pull: ');
         assertContains(
           result.out,
-          'cosmo migrate: public.projects: no tenant-key replica identity yet (subscription.tenantKey = workspace_id)',
+          'cosmo migrate: public.boards, public.projects: no tenant-key replica identity yet (subscription.tenantKey = workspace_id)',
         );
         assertContains(
           result.out,

@@ -46,6 +46,30 @@ const FIXTURE = `
     total numeric NOT NULL
   );
   CREATE UNIQUE INDEX invoices_cosmo_ri ON invoices (id, org_id);
+  -- …beside a unique on the same columns: ours, which exists, stays the
+  -- identity, and the re-run says how to drop the duplicate (B316)
+  ALTER TABLE invoices
+    ADD CONSTRAINT invoices_org_id_id_key UNIQUE (org_id, id);
+  -- reused: a unique the schema has on the same columns, in another order,
+  -- is the identity — no second index beside it (B316). INCLUDE columns are
+  -- not part of it.
+  CREATE TABLE members (
+    id serial PRIMARY KEY,
+    org_id integer NOT NULL,
+    name text NOT NULL,
+    CONSTRAINT members_org_id_id_key UNIQUE (org_id, id) INCLUDE (name)
+  );
+  -- none of these uniques can be the identity, so ours is created:
+  -- deferrable, partial, wider, over an expression
+  CREATE TABLE notes (
+    id serial PRIMARY KEY,
+    org_id integer NOT NULL,
+    body text NOT NULL,
+    CONSTRAINT notes_deferred UNIQUE (org_id, id) DEFERRABLE,
+    CONSTRAINT notes_wider UNIQUE (org_id, id, body)
+  );
+  CREATE UNIQUE INDEX notes_partial ON notes (id, org_id) WHERE body <> '';
+  CREATE UNIQUE INDEX notes_lower ON notes (id, org_id, lower(body));
   -- left alone: already FULL
   CREATE TABLE audits (id serial PRIMARY KEY, org_id integer NOT NULL);
   ALTER TABLE audits REPLICA IDENTITY FULL;
@@ -650,6 +674,16 @@ test('subscription-setup', async (t) => {
           out,
           'public.invoices → REPLICA IDENTITY USING INDEX invoices_cosmo_ri (existing index)',
         );
+        // A covering unique is the identity; one Postgres would refuse is
+        // not (B316).
+        assertContains(
+          out,
+          'public.members → REPLICA IDENTITY USING INDEX members_org_id_id_key (existing unique index)',
+        );
+        assertContains(
+          out,
+          'public.notes → REPLICA IDENTITY USING INDEX notes_cosmo_ri (created on (id, org_id))',
+        );
         // Reported, not touched.
         assertContains(
           out,
@@ -696,6 +730,7 @@ test('subscription-setup', async (t) => {
           const [schema, table] of [
             ['public', 'projects'],
             ['public', 'invoices'],
+            ['public', 'notes'],
             ['auth', 'sessions'],
           ]
         ) {
@@ -705,6 +740,11 @@ test('subscription-setup', async (t) => {
             `${schema}.${table} identity: ${JSON.stringify(identity)}`,
           );
         }
+        assert(
+          (await identityOf('public', 'members')).index ===
+            'members_org_id_id_key',
+          'the covering unique is the identity',
+        );
         const [def] = await sql`
           SELECT indexdef FROM pg_indexes
           WHERE schemaname = 'public' AND indexname = 'projects_cosmo_ri'
@@ -737,6 +777,7 @@ test('subscription-setup', async (t) => {
         );
       });
 
+      let rerun = '';
       await t.step('--tenant-key: idempotent re-run', async () => {
         const result = await runCli([
           'subscription-setup',
@@ -748,8 +789,14 @@ test('subscription-setup', async (t) => {
           'org_id',
         ]);
         assert(result.code === 0, `setup failed: ${result.err}`);
+        rerun = result.out;
         for (
-          const table of ['public.projects', 'public.invoices', 'auth.sessions']
+          const table of [
+            'public.projects',
+            'public.invoices',
+            'public.notes',
+            'auth.sessions',
+          ]
         ) {
           assertContains(
             result.out,
@@ -765,8 +812,88 @@ test('subscription-setup', async (t) => {
         const [{ n }] = await sql`
           SELECT count(*)::int AS n FROM pg_indexes WHERE indexname LIKE '%_cosmo_ri'
         `;
-        assert(n === 4, `exactly the four indexes exist, got ${n}`);
+        assert(n === 5, `exactly the five indexes exist, got ${n}`);
+        assertContains(
+          result.out,
+          'public.members: already provisioned (REPLICA IDENTITY USING INDEX members_org_id_id_key)',
+        );
+        assertContains(
+          result.out,
+          'public.invoices: already provisioned (REPLICA IDENTITY USING INDEX invoices_cosmo_ri); invoices_org_id_id_key covers the same columns, so invoices_cosmo_ri only costs writes — ALTER TABLE "public"."invoices" REPLICA IDENTITY USING INDEX "invoices_org_id_id_key"; DROP INDEX CONCURRENTLY "public"."invoices_cosmo_ri" removes it',
+        );
+        assert(
+          !result.out.includes(
+            'public.projects: already provisioned (REPLICA IDENTITY USING INDEX projects_cosmo_ri);',
+          ),
+          'no hint without a covering unique',
+        );
       });
+
+      await t.step(
+        '--tenant-key: the duplicate hint runs as printed; a stale index of ours gives way to a covering unique (B316)',
+        async () => {
+          const hint = /public\.invoices: .* — (ALTER TABLE .*) removes it/
+            .exec(rerun)?.[1];
+          assert(hint !== undefined, `the hint: ${rerun}`);
+          // DROP INDEX CONCURRENTLY runs outside a transaction: one
+          // statement per call.
+          for (const statement of hint.split('; ')) {
+            await sql.unsafe(statement);
+          }
+          // A build of ours that died leaves an INVALID index behind.
+          await sql.unsafe(`
+            CREATE TABLE badges (
+              id serial PRIMARY KEY,
+              org_id integer NOT NULL,
+              CONSTRAINT badges_org_id_id_key UNIQUE (org_id, id)
+            );
+            INSERT INTO badges (org_id) VALUES (1), (1);
+          `);
+          await sql
+            .unsafe(
+              'CREATE UNIQUE INDEX CONCURRENTLY badges_cosmo_ri ON badges (org_id)',
+            )
+            .then(
+              () => assert(false, 'the duplicate org_id fails the build'),
+              () => undefined,
+            );
+          try {
+            const result = await runCli([
+              'subscription-setup',
+              '--url',
+              url,
+              '--metadata',
+              artifactPath,
+              '--tenant-key',
+              'org_id',
+            ]);
+            assert(result.code === 0, `setup failed: ${result.err}`);
+            assertContains(
+              result.out,
+              'public.invoices: already provisioned (REPLICA IDENTITY USING INDEX invoices_org_id_id_key)',
+            );
+            assert(
+              !result.out.includes('invoices_cosmo_ri'),
+              `the duplicate is gone: ${result.out}`,
+            );
+            assertContains(
+              result.out,
+              'public.badges: dropped INVALID index badges_cosmo_ri (an earlier build failed or was killed)\n',
+            );
+            assertContains(
+              result.out,
+              'public.badges → REPLICA IDENTITY USING INDEX badges_org_id_id_key (existing unique index)',
+            );
+            const [{ n }] = await sql`
+              SELECT count(*)::int AS n FROM pg_indexes
+              WHERE indexname = 'badges_cosmo_ri'
+            `;
+            assert(n === 0, 'nothing of ours left on badges');
+          } finally {
+            await sql.unsafe('DROP TABLE badges');
+          }
+        },
+      );
 
       await t.step('the server’s notices are relayed as lines', async () => {
         // An event trigger stands in for the notices a real server sends
@@ -938,7 +1065,9 @@ test('subscription-setup', async (t) => {
         assert(result.code === 0, `pull failed: ${result.err}`);
         const cache = readFileSync(join(dir, 'models.base.meta.json'), 'utf8');
         assertContains(cache, '"index:projects_cosmo_ri"');
-        assertContains(cache, '"index:invoices_cosmo_ri"');
+        // A covering unique is read as the identity it is (B316).
+        assertContains(cache, '"index:invoices_org_id_id_key"');
+        assertContains(cache, '"index:members_org_id_id_key"');
         // The identity index puts org_id in a second unique constraint; the
         // business key it already had survives beside it (B49).
         assertContains(

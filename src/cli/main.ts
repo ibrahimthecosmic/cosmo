@@ -103,7 +103,8 @@ and generate options its hand-off uses):
                          (repeatable).
   --tenant-key <column>  subscription-setup: on every table carrying the
                          column, REPLICA IDENTITY USING INDEX over
-                         (pk…, column) (config: subscription.tenantKey).
+                         (pk…, column) (config: tenantKey or
+                         subscription.tenantKey).
   --drop-slot <name>     subscription-setup: drop a durable replication
                          slot (and do nothing else); errors while active.
   --prune                subscription-setup: drop every table no model of
@@ -457,7 +458,7 @@ export async function main(args: string[]): Promise<number> {
           narrow: values.narrow === true,
           allTables: values['all-tables'] === true,
           replicaIdentityFull: values['replica-identity-full'] ?? [],
-          tenantKey: values['tenant-key'] ?? replicaTenantKey(config),
+          tenantKey: values['tenant-key'] ?? replicaTenantKey(config)?.column,
           dropSlot: values['drop-slot'],
           project: config.project,
           prune: values.prune === true,
@@ -858,20 +859,20 @@ class HandOff {
     await pull(options);
     if (this.noArtifact()) return;
     const metadataPath = this.metadataPath;
-    // The tenant-key identity indexes are not in migrations/: until
-    // subscription-setup creates them, the pull above cannot see the unique
-    // each adds, and a check would send the developer to `generate` —
-    // baking the gap into the artifact (backlog B86). Name the order that
-    // closes it.
+    // The tenant-key identities are not in migrations/: until
+    // subscription-setup sets them, the pull above cannot see them (nor the
+    // unique an identity index adds), and a check would send the developer
+    // to `generate` — baking the gap into the artifact (backlog B86). Name
+    // the order that closes it, and the config key the user wrote (B317).
     const tenantKey = replicaTenantKey(config);
     const pending = tenantKey === undefined
       ? []
-      : await pendingTenantKey(url, tenantKey);
-    if (pending.length > 0) {
+      : await pendingTenantKey(url, tenantKey.column);
+    if (tenantKey !== undefined && pending.length > 0) {
       console.log(
         `cosmo migrate: ${
           pending.join(', ')
-        }: no tenant-key replica identity yet (subscription.tenantKey = ${tenantKey}), so the pull read no (pk…, ${tenantKey}) unique — run \`cosmo subscription-setup\`, then \`cosmo pull\` and \`cosmo generate\` (generate --check skipped)`,
+        }: no tenant-key replica identity yet (${tenantKey.key} = ${tenantKey.column}), so the pull read the schema without it — run \`cosmo subscription-setup\`, then \`cosmo pull\` and \`cosmo generate\` (generate --check skipped)`,
       );
       return;
     }
