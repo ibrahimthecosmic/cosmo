@@ -292,16 +292,16 @@ load balancer you can keep a single URL instead and let the readiness probe on
 **A handover keeps history.** The relay acknowledges the slot when it has
 written a transaction to its sockets, so everything an app has not seen is still
 WAL the slot retains. The next leader resumes exactly there, decodes that gap
-under a longer takeover grace (`takeoverGraceMs`, 10 s) and replays it to each
-app from where it was. An app that was connected and current at the failover
-resumes without a reset — watch `$metrics().live.relay.resets` stay put while
+under a longer takeover grace (`takeoverGrace`, 10 s) and replays it to each app
+from where it was. An app that was connected and current at the failover resumes
+without a reset — watch `$metrics().live.relay.resets` stay put while
 `reconnects` and `failovers` move.
 
 **A leader that goes blind stops serving.** If its own replication stream drops,
 it tells every connected app at once (one `error` per subscription, and the read
 cache stops admitting, since no invalidation can arrive). Then it fences itself:
 as soon as its reconnect finds the slot held by another process — or after
-`stallTimeoutMs` (30 s) with no stream at all — it closes every connection with
+`stallTimeout` (30 s) with no stream at all — it closes every connection with
 `failover`, ends its pool and goes back to standby. Which signal fires depends
 on how the database went away: a refused connection is reported and the relay
 learns it was replaced within a second, while a connection that is accepted and
@@ -320,8 +320,8 @@ curl -fsS -XPOST -H "Authorization: Bearer $COSMO_RELAY_TOKEN" \
 
 It runs the same handover a failover does — apps are closed and find the other
 relay on their next connect, history intact — and then leaves the slot alone for
-`stepDownHoldMs` (10 s) so the standby is the process that takes it. Afterwards
-it polls like any standby, so if you step down the only relay you have, it takes
+`stepDownHold` (10 s) so the standby is the process that takes it. Afterwards it
+polls like any standby, so if you step down the only relay you have, it takes
 its own slot back after the hold instead of leaving the database unrelayed. The
 listener stays up throughout, answering `503 {"error":"not leader"}`, which is
 how an app that knows only that URL is told to look elsewhere.
@@ -349,13 +349,13 @@ form, `--ha-priority=-5`, because a bare `-5` reads as another flag. Two things
 follow from a priority:
 
 - **A spare that takes over gives the slot back.** Once the preferred process is
-  up and healthy again for `failbackAfterMs` (30 s), the leader hands over
-  through the same path `/v1/step-down` uses — apps are closed, walk their URL
-  list and resume, so a connected, current app does not reset. Each process is
-  offered the slot once: one that is up but does not take it — it lacks
-  `REPLICATION`, say — is not offered it again while it stays up, and the leader
-  keeps serving. Set `--failback-after 0` to switch failback off and still keep
-  the preference below.
+  up and healthy again for `failbackAfter` (30 s), the leader hands over through
+  the same path `/v1/step-down` uses — apps are closed, walk their URL list and
+  resume, so a connected, current app does not reset. Each process is offered
+  the slot once: one that is up but does not take it — it lacks `REPLICATION`,
+  say — is not offered it again while it stays up, and the leader keeps serving.
+  Set `--failback-after 0` to switch failback off and still keep the preference
+  below.
 - **A free slot goes to the best-placed process.** When the slot frees, a
   standby that can see a healthier-placed one waits a few seconds instead of
   racing it, so leadership lands where you asked for it the first time rather
@@ -384,16 +384,16 @@ role or to a member of `pg_read_all_stats`. A relay running as a different role
 is still seen and still races for the slot normally; it is just ignored when
 preference is decided, and the relay says so once in its log.
 
-| Flag                 | Config key                | Default | What it sets                                            |
-| -------------------- | ------------------------- | ------- | ------------------------------------------------------- |
-| `--ha`               | `relay.ha`                | off     | Stand by when the slot is held, instead of exiting      |
-| `--acquire-interval` | `relay.acquireIntervalMs` | 1000    | How often a standby asks whether the slot is free       |
-| `--grace`            | `relay.graceMs`           | 2000    | Decode-everything window at start                       |
-| `--takeover-grace`   | `relay.takeoverGraceMs`   | 10000   | The same window after taking over                       |
-| `--stall-timeout`    | `relay.stallTimeoutMs`    | 30000   | How long a leader with no stream serves before demoting |
-| `--step-down-hold`   | `relay.stepDownHoldMs`    | 10000   | How long a stepped-down process leaves the slot alone   |
-| `--ha-priority`      | `relay.priority`          | 0       | Which process should lead; higher wins, equal is a tie  |
-| `--failback-after`   | `relay.failbackAfterMs`   | 30000   | How long a preferred standby stands before taking over  |
+| Flag                 | Config key              | Default | What it sets                                            |
+| -------------------- | ----------------------- | ------- | ------------------------------------------------------- |
+| `--ha`               | `relay.ha`              | off     | Stand by when the slot is held, instead of exiting      |
+| `--acquire-interval` | `relay.acquireInterval` | 1000    | How often a standby asks whether the slot is free       |
+| `--grace`            | `relay.grace`           | 2000    | Decode-everything window at start                       |
+| `--takeover-grace`   | `relay.takeoverGrace`   | 10000   | The same window after taking over                       |
+| `--stall-timeout`    | `relay.stallTimeout`    | 30000   | How long a leader with no stream serves before demoting |
+| `--step-down-hold`   | `relay.stepDownHold`    | 10000   | How long a stepped-down process leaves the slot alone   |
+| `--ha-priority`      | `relay.priority`        | 0       | Which process should lead; higher wins, equal is a tie  |
+| `--failback-after`   | `relay.failbackAfter`   | 30000   | How long a preferred standby stands before taking over  |
 
 Three things to know before you rely on it:
 

@@ -111,6 +111,7 @@ type Shape =
   | 'identity'
   | 'decode'
   | 'relationKind'
+  | 'fkAction'
   | 'pairs';
 
 type Members = readonly (readonly [
@@ -127,7 +128,7 @@ const NO_PROPS: ReadonlySet<string> = new Set();
  * version", B226). Every change to what the artifact records bumps it, an
  * additive member included: a runtime refuses a format newer than its own
  * rather than dropping members it does not know. */
-export const ARTIFACT_FORMAT = 3;
+export const ARTIFACT_FORMAT = 4;
 
 /** The oldest format this cosmo reads. A release whose fix needs a
  * regenerate — a member whose absence means the old, wrong behaviour —
@@ -214,7 +215,16 @@ const RELATION_MEMBERS: Members = [
   ['kind', 'relationKind'],
   ['target', 'name'],
   ['pairs', 'pairs'],
+  ['onDelete', 'fkAction', true],
+  ['onUpdate', 'fkAction', true],
 ];
+
+/** A foreign-key action that changes rows (B320, `RelationMeta.onDelete`). */
+const FK_ACTIONS: ReadonlySet<string> = new Set([
+  'cascade',
+  'setNull',
+  'setDefault',
+]);
 
 /** A through relation joins through a third model, so both halves of the
  * join are its own members; the compiler reads them without a guard. */
@@ -309,6 +319,10 @@ function shapeMiss(
       return RELATION_KINDS.has(value as string)
         ? undefined
         : `must be one of ${[...RELATION_KINDS].join(', ')}`;
+    case 'fkAction':
+      return FK_ACTIONS.has(value as string)
+        ? undefined
+        : `must be one of ${[...FK_ACTIONS].join(', ')}`;
     case 'identity':
       return IDENTITIES.has(value as string) ||
           (typeof value === 'string' && value.startsWith('index:') &&

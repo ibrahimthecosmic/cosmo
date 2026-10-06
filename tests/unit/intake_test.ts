@@ -581,3 +581,119 @@ test('intake: illFormedAt finds a lone surrogate by path and offset (B308)', () 
     'carriers',
   );
 });
+
+test('intake: nested option objects are closed too (B319)', () => {
+  // The top level of every verb was closed, the objects inside it open: an
+  // unknown key was ignored, so Drizzle's `onConflict: { where }` ran the
+  // upsert without its condition and `subscribe: { throtle }` unthrottled.
+  table('nested options', [
+    [
+      'onConflict.where (Drizzle)',
+      () =>
+        client.tag.createMany({
+          data: [{ name: 'a' }],
+          onConflict: { target: 'name', update: 'all', where: {} },
+        }),
+      "cosmo: tag.createMany: unknown option 'onConflict.where' — a bulk upsert has no condition",
+    ],
+    [
+      'onConflict.set',
+      () =>
+        client.tag.createMany({
+          data: [{ name: 'a' }],
+          onConflict: { target: 'name', set: { name: 'b' } },
+        }),
+      "cosmo: tag.createMany: unknown option 'onConflict.set' — `onConflict.update` names what to set",
+    ],
+    [
+      'onConflict typo',
+      () =>
+        client.tag.createMany({
+          data: [{ name: 'a' }],
+          onConflict: { target: 'name', updates: 'all' },
+        }),
+      "cosmo: tag.createMany: unknown option 'onConflict.updates' (did you mean 'onConflict.update'?)",
+    ],
+    [
+      'subscribe.throtle',
+      () => client.user.findMany({ subscribe: { throtle: 100 } }),
+      "cosmo: user.findMany: unknown option 'subscribe.throtle' (did you mean 'subscribe.throttle'?)",
+    ],
+    [
+      'subscribe on count',
+      () => client.user.count({ subscribe: { debounce: 100 } }),
+      "cosmo: user.count: unknown option 'subscribe.debounce' — `subscribe` takes throttle, every, count",
+    ],
+    [
+      'stream.chunkSize',
+      () => client.user.findMany({ stream: { chunkSize: 10 } }),
+      "cosmo: user.findMany: unknown option 'stream.chunkSize' — `stream` takes chunk",
+    ],
+    [
+      'lock.skip_locked',
+      () =>
+        client.user.findMany({
+          lock: { mode: 'update', skip_locked: true },
+        }),
+      "cosmo: user.findMany: unknown option 'lock.skip_locked'",
+    ],
+    [
+      'a claim lock has no mode',
+      () =>
+        client.user.updateMany({
+          where: {},
+          data: { name: 'x' },
+          lock: { mode: 'update' },
+        }),
+      "cosmo: user.updateMany: unknown option 'lock.mode' — `lock` takes skipLocked, nowait",
+    ],
+    [
+      '_count.select entry',
+      () =>
+        client.user.findMany({
+          select: { _count: { select: { Posts: { wher: {} } } } },
+        }).toSQL(),
+      "unknown option 'select._count.select.Posts.wher' (did you mean 'select._count.select.Posts.where'?)",
+    ],
+    [
+      '_count.select entry false',
+      () =>
+        client.user.findMany({
+          select: { _count: { select: { Posts: false } } },
+        }).toSQL(),
+      '`select._count.select.Posts` must be true or { where, withDeleted?, onlyDeleted? }, got false',
+    ],
+  ]);
+});
+
+test('intake: $disconnect takes { timeout } and nothing else (B319)', async () => {
+  const db = createClient({
+    connection: 'postgres://unit:unit@127.0.0.1:1/unit',
+    metadata: METADATA,
+  } as never) as unknown as {
+    $disconnect(options?: unknown): Promise<void>;
+  };
+  for (
+    const [options, expected] of [
+      [
+        { timout: 5 },
+        "unknown option 'options.timout' (did you mean 'options.timeout'?)",
+      ],
+      [
+        { timeout: -1 },
+        '`timeout` is milliseconds, a non-negative number — got -1',
+      ],
+      ['5s', 'cosmo: $disconnect takes { timeout? }, got "5s"'],
+    ] as const
+  ) {
+    let message = '';
+    await db.$disconnect(options).catch((error: Error) => {
+      message = error.message;
+    });
+    assert(
+      message.includes(expected),
+      `${JSON.stringify(options)}: ${message}`,
+    );
+  }
+  await db.$disconnect({ timeout: 0 });
+});

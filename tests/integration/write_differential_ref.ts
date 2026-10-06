@@ -726,8 +726,13 @@ function nested(
     const reach = snapKids.filter((k) =>
       evalWhere(tx.snap, rel.target, k, op.update.where) === true
     );
+    // An empty `relation` writes nothing, so it overlaps nothing: cosmo
+    // sees no write there and a `delete` beside it is no conflict (B327).
+    const writes = Object.values(op.update.data.relation ?? {}).some((v) =>
+      v !== undefined
+    );
     for (const h of reach) {
-      tx.touch(rel.target, h, label('update'));
+      if (writes) tx.touch(rel.target, h, label('update'));
       applyScalars(
         rel.target,
         tx.live(rel.target, h)!,
@@ -782,6 +787,46 @@ function updateRoot(tx: Tx, table: string, snapRow: Row, data: Row) {
   return row;
 }
 
+/** B290's refusal over a whole create payload, as cosmo makes it while
+ * compiling: a row of a `skipDuplicates` create may be skipped, so a
+ * belongsTo create inside it is refused. `create` checks the rows it
+ * inserts; this walks the rows a branch that never runs would have. */
+function skipDuplicatesScan(table: string, data: Row, skipDup = false) {
+  for (const [k, v] of Object.entries(data ?? {})) {
+    const rel = RELS[table][k];
+    if (rel === undefined || v === undefined) continue;
+    const op = v as any;
+    if (rel.kind === 'belongsTo') {
+      if (op.create) {
+        if (skipDup) {
+          throw new RefError(
+            'Refused',
+            `${table}.${k} create under skipDuplicates`,
+          );
+        }
+        skipDuplicatesScan(rel.target, op.create);
+      }
+      if (op.connect?.create) skipDuplicatesScan(rel.target, op.connect.create);
+      continue;
+    }
+    const through = rel.kind === 'through';
+    const rows = (elements: any[]) =>
+      elements.map((e) => through ? e.relation : e);
+    if (op.create !== undefined) {
+      const list = rel.kind !== 'hasOne';
+      const elements = list ? (op.create.data ?? [op.create]) : [op.create];
+      for (const d of rows(elements)) {
+        skipDuplicatesScan(rel.target, d, list && !!op.create.skipDuplicates);
+      }
+    }
+    if (op.connect?.create !== undefined) {
+      for (const d of rows([op.connect.create].flat())) {
+        skipDuplicatesScan(rel.target, d);
+      }
+    }
+  }
+}
+
 /** Apply one top-level call. Returns the new state and the expected count
  * (bulk) / key (singular). Throws RefError for an expected failure. */
 function apply0(
@@ -804,6 +849,9 @@ function apply0(
     }
     case 'upsert': {
       fkMix(table, args.update);
+      // B290's refusal is static: cosmo refuses the create branch's payload
+      // whichever branch runs (B327).
+      skipDuplicatesScan(table, args.create);
       const hit = findUnique(st0, table, args.where);
       const row = hit
         ? updateRoot(tx, table, hit, args.update)

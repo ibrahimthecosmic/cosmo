@@ -6,12 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import postgres from 'postgres';
 import { nearestName } from '../client/context.ts';
 import { MARKS_TABLE } from '../client/wire.ts';
-import {
-  parseCache,
-  type PullCache,
-  relationRenames,
-  renderCache,
-} from './cache.ts';
+import { parseCache, type PullCache, renderCache } from './cache.ts';
 import { UsageError } from './config.ts';
 import {
   introspectCasts,
@@ -28,7 +23,12 @@ import {
   renderEntryAppendix,
   renderEntryScaffold,
 } from './emit.ts';
-import { customShadows, keepClause, newVectors, vanished } from './drift.ts';
+import {
+  customShadows,
+  newVectors,
+  relationChanges,
+  vanished,
+} from './drift.ts';
 import { entryNames } from './naming.ts';
 
 export interface PullOptions {
@@ -130,13 +130,23 @@ export async function pull(options: PullOptions): Promise<void> {
       ? allTypes
       : allTypes.filter((type) => options.schemas.includes(type.schema));
 
+    const cachePath = options.basePath === undefined
+      ? undefined
+      : cachePathFor(options.basePath, options.split);
+    const previous = cachePath === undefined
+      ? undefined
+      : previousCache(cachePath);
     const emitted = emitPull(
       tables,
       types,
       options.importSource,
       options.tenantKey,
+      previous,
     );
     for (const line of emitted.tenantReports) {
+      options.warn(`cosmo pull: ${line}`);
+    }
+    for (const line of emitted.nameNotes) {
       options.warn(`cosmo pull: ${line}`);
     }
     if (Object.keys(extensions).length > 0) {
@@ -149,7 +159,6 @@ export async function pull(options: PullOptions): Promise<void> {
     }
 
     let entryImportPath: string;
-    let cachePath: string;
     if (options.split) {
       // `--split`: `src/models.base.ts` → directory `src/models.base/` with
       // one file per model + `mod.ts` barrel; cache sits inside.
@@ -159,25 +168,23 @@ export async function pull(options: PullOptions): Promise<void> {
         writeFileSync(join(dir, file), text);
       }
       entryImportPath = join(dir, 'mod.ts');
-      cachePath = join(dir, 'models.base.meta.json');
     } else {
       mkdirSync(dirname(options.basePath), { recursive: true });
       writeFileSync(options.basePath, emitted.base);
       entryImportPath = options.basePath;
-      cachePath = options.basePath.replace(/\.ts$/, '.meta.json');
     }
     const entryText = options.entryPath !== undefined &&
         existsSync(options.entryPath)
       ? readFileSync(options.entryPath, 'utf8')
       : undefined;
     reportChanges(
-      cachePath,
+      previous,
       emitted.cache,
       emitted.base,
       entryText,
       options.warn,
     );
-    writeFileSync(cachePath, renderCache(emitted.cache));
+    writeFileSync(cachePath as string, renderCache(emitted.cache));
     options.log(
       `cosmo pull: ${emitted.models.length} models, ` +
         `${Object.keys(emitted.cache.enums).length} enums → ` +
@@ -296,36 +303,29 @@ function checkSchemas(
   }
 }
 
+/** The previous pull's cache, or undefined when there is none to read
+ * (absent, from a newer cosmo, edited by hand): pull goes on without the
+ * names it held (B318) and without the notes. */
+function previousCache(cachePath: string): PullCache | undefined {
+  try {
+    return parseCache(readFileSync(cachePath, 'utf8'), cachePath);
+  } catch {
+    return undefined;
+  }
+}
+
 /** What changed since the previous pull, against its cache: each relation
- * now emitted under another property, and the tables and columns that are
- * gone (B219). A previous cache that cannot be read (absent, from a newer
- * cosmo, edited by hand) has nothing to compare, and pull goes on without
- * the notes. */
+ * renamed or gone (B219, B323), and the tables and columns that are gone. */
 function reportChanges(
-  cachePath: string,
+  previous: PullCache | undefined,
   next: PullCache,
   baseText: string,
   entryText: string | undefined,
   warn: (line: string) => void,
 ): void {
-  let previous: PullCache;
-  try {
-    previous = parseCache(readFileSync(cachePath, 'utf8'), cachePath);
-  } catch {
-    return;
-  }
-  for (const { model, from, to } of relationRenames(previous, next)) {
-    // Named as pull knows it — the base interface and its table. The entry
-    // model that extends it may be called anything (`User` over
-    // `UsersBase`), so the note cannot name it (B137).
-    const { schema, table } = next.models[`${model}Base`];
-    warn(
-      `cosmo pull: relation ${model}Base.${from} is now ${model}Base.${to} ` +
-        `(table ${schema}.${table}) — rename it on the entry model and ` +
-        `wherever a query names it${
-          keepClause(baseText, `${model}Base`, to, from)
-        }`,
-    );
+  if (previous === undefined) return;
+  for (const line of relationChanges(previous, next, baseText, entryText)) {
+    warn(line);
   }
   for (const line of vanished(previous, next, entryText)) warn(line);
   for (const line of newVectors(previous, next, entryText)) warn(line);

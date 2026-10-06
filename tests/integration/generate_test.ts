@@ -1115,7 +1115,7 @@ export type Models = { user: ModelEntry<User> };
       copyFileSync(base, orphanBase);
       writeFileSync(
         join(orphanDir, 'models.base.meta.json'),
-        '{ "cacheVersion": 3 }\n',
+        '{ "cacheVersion": 4 }\n',
       );
       const result = await runCli([
         'generate',
@@ -1130,6 +1130,34 @@ export type Models = { user: ModelEntry<User> };
         'cosmo: unsupported introspection cache version',
       );
       rmSync(orphanDir, { recursive: true });
+    });
+
+    await t.step('a cache before foreign-key actions (B320)', async () => {
+      const oldDir = makeProjectDir();
+      const oldBase = join(oldDir, 'models.base.ts');
+      copyFileSync(base, oldBase);
+      const cache = JSON.parse(
+        readFileSync(base.replace(/\.ts$/, '.meta.json'), 'utf8'),
+      );
+      writeFileSync(
+        join(oldDir, 'models.base.meta.json'),
+        JSON.stringify({ ...cache, cacheVersion: 2 }),
+      );
+      const result = await runCli([
+        'generate',
+        '--entry',
+        entry,
+        '--base',
+        oldBase,
+        '--metadata',
+        join(oldDir, 'cosmo.metadata.ts'),
+      ]);
+      assert(result.code === 0, `generate: ${result.err}`);
+      assertContains(
+        result.err,
+        'cosmo generate: the introspection cache predates foreign-key actions — re-run `cosmo pull`',
+      );
+      rmSync(oldDir, { recursive: true });
     });
 
     // Output paths (backlog B71): both outputs are overwritten without being

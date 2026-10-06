@@ -301,7 +301,7 @@ What keeps **real** time: every query, connect and transaction, a live query's
 refresh window and `every` interval, `statementTimeout` and `$disconnect`'s
 timeout, the read cache's TTL. What follows the **fake** clock: your own
 `Date.now()` and `new Date()`, and so any `Date` you pass in. The database's
-clock is the server's — `{ now: { plusMs } }` and `now()` in a `$sql` fragment
+clock is the server's — `{ now: { plus } }` and `now()` in a `$sql` fragment
 read it, not the process's, so faking time never moves them: a row written "due
 in an hour" becomes due when the server's hour has passed.
 

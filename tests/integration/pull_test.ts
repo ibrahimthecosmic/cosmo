@@ -11,6 +11,8 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import postgres from 'postgres';
+import { createClient } from '../../src/mod.ts';
+import { assertSame } from './asserts.ts';
 import {
   assert,
   assertContains,
@@ -224,9 +226,9 @@ export type Models = { profiles: ModelEntry<Profiles> };
         `unexpected files: ${files.join()}`,
       );
 
-      // A re-pull names a relation the previous pull called something else
-      // (B117). Stand in for a pre-B117 cache: the hasOne under its old,
-      // plural name.
+      // A re-pull keeps a name the previous pull gave, even when this
+      // cosmo's rule would derive another (B318): stand in for a pre-B117
+      // cache, the hasOne under its old, plural name.
       const cachePath = join(dir, 'models.base.meta.json');
       const cache = JSON.parse(readFileSync(cachePath, 'utf8'));
       const users = cache.models.UsersBase.relations;
@@ -234,20 +236,35 @@ export type Models = { profiles: ModelEntry<Profiles> };
       users.Profiles = users.Profile;
       delete users.Profile;
       writeFileSync(cachePath, JSON.stringify(cache));
-      const again = await runCli([
-        'pull',
-        '--url',
-        url,
-        '--base',
-        base,
-        '--import',
-        importSourceFor(dir),
-      ]);
+      const repull = () =>
+        runCli([
+          'pull',
+          '--url',
+          url,
+          '--base',
+          base,
+          '--import',
+          importSourceFor(dir),
+        ]);
+      const again = await repull();
       assert(again.code === 0, `re-pull failed: ${again.err}`);
       assertContains(
         again.err,
-        'cosmo pull: relation UsersBase.Profiles is now UsersBase.Profile (table public.users) — rename it on the entry model and wherever a query names it',
+        'cosmo pull: relation UsersBase.Profiles (hasOne → ProfilesBase on (id)) keeps its name, as the last pull named it — derived from this schema alone it would be Profile. Names stick to the committed introspection cache (B318)',
       );
+      assertContains(
+        readFileSync(base, 'utf8'),
+        "  Profiles: HasOne<Nullable<ProfilesBase>, 'User'>;",
+      );
+      // Said once: the cache records the schema-only name beside it.
+      const held = JSON.parse(readFileSync(cachePath, 'utf8'));
+      assert(
+        held.models.UsersBase.relations.Profiles.derived === 'Profile',
+        'derived recorded',
+      );
+      const quiet = await repull();
+      assert(quiet.code === 0, `third pull: ${quiet.err}`);
+      assert(!quiet.err.includes('B318'), quiet.err);
       // An unreadable previous cache is no reason to stop.
       writeFileSync(cachePath, '{ not json');
       const third = await runCli([
@@ -260,7 +277,12 @@ export type Models = { profiles: ModelEntry<Profiles> };
         importSourceFor(dir),
       ]);
       assert(third.code === 0, `pull over a broken cache: ${third.err}`);
-      assert(!third.err.includes('is now'), third.err);
+      assert(!third.err.includes('B318'), third.err);
+      // Without a cache, the names are the schema's alone.
+      assertContains(
+        readFileSync(base, 'utf8'),
+        "  Profile: HasOne<Nullable<ProfilesBase>, 'User'>;",
+      );
       rmSync(dir, { recursive: true });
     });
   });
@@ -476,12 +498,22 @@ export type Models = {
       );
     });
 
-    await t.step('a renamed relation says how to keep its name', () => {
-      assertContains(
-        again.err,
-        "cosmo pull: relation UsersBase.Posts is now UsersBase.PostsViaAuthor (table public.users) — rename it on the entry model and wherever a query names it, or keep the old name with one line in the entry model: `Posts: HasMany<PostsBase, 'Author'>;`",
-      );
-    });
+    await t.step(
+      'a held relation name says so, and what is gone says why',
+      () => {
+        // A second key to users: by the schema alone both inverses take the
+        // Via form, and every query naming Posts would stop compiling. The
+        // cache keeps Posts on the key it followed (B318).
+        assertContains(
+          again.err,
+          'cosmo pull: relation UsersBase.Posts (hasMany → PostsBase on (id)) keeps its name, as the last pull named it — derived from this schema alone it would be PostsViaAuthor',
+        );
+        assert(
+          !again.err.includes('UsersBase.PostsViaEditor ('),
+          `the new relation needs no note: ${again.err}`,
+        );
+      },
+    );
 
     await t.step('generate says what the cache shows', async () => {
       const run = () => runCli(['generate', ...flags, '--metadata', metadata]);
@@ -759,4 +791,150 @@ test('pull on a LATIN1 database', async () => {
       rmSync(dir, { recursive: true });
     }
   }, { encoding: 'LATIN1' });
+});
+
+test('pull: names under an additive schema change (B318, B323)', async (t) => {
+  const sql = `
+    CREATE TABLE users (id serial PRIMARY KEY);
+    CREATE TABLE warehouses (id serial PRIMARY KEY, code text NOT NULL UNIQUE);
+    CREATE TABLE shipments (
+      id serial PRIMARY KEY,
+      warehouse_id integer REFERENCES warehouses (id),
+      warehouse_code text
+    );
+    CREATE TABLE posts (id serial PRIMARY KEY, title text NOT NULL);
+    CREATE TABLE tags (id serial PRIMARY KEY, name text NOT NULL);
+    CREATE TABLE post_tags (
+      post_id integer NOT NULL REFERENCES posts (id),
+      tag_id integer NOT NULL REFERENCES tags (id),
+      added_by integer,
+      PRIMARY KEY (post_id, tag_id)
+    );
+    CREATE TABLE workspaces (id serial PRIMARY KEY);
+    CREATE TABLE tasks (
+      id serial PRIMARY KEY,
+      workspace_id integer NOT NULL REFERENCES workspaces (id)
+    );
+    CREATE TABLE labels (
+      id serial PRIMARY KEY,
+      workspace_id integer NOT NULL REFERENCES workspaces (id)
+    );
+    -- What docs/tenancy.md says to do: the tenant column, with its key to
+    -- the root, on every tenant table — a join table too.
+    CREATE TABLE task_labels (
+      workspace_id integer NOT NULL REFERENCES workspaces (id),
+      task_id integer NOT NULL REFERENCES tasks (id),
+      label_id integer NOT NULL REFERENCES labels (id),
+      PRIMARY KEY (task_id, label_id)
+    );
+  `;
+  await withDatabase('pull_names', sql, async (url) => {
+    const dir = makeProjectDir();
+    writeFileSync(
+      join(dir, 'cosmo.json'),
+      JSON.stringify({
+        url,
+        models: { base: 'models.base.ts', entry: 'models.ts' },
+        metadata: 'cosmo.metadata.ts',
+        import: importSourceFor(dir),
+        tenantKey: 'workspace_id',
+      }),
+    );
+    const cli = (args: string[]) => runCli(args, { cwd: dir });
+    const baseText = () => readFileSync(join(dir, 'models.base.ts'), 'utf8');
+    const admin = postgres(url, { prepare: false, onnotice: () => {} });
+    try {
+      const first = await cli(['pull']);
+      assert(first.code === 0, `pull: ${first.err}`);
+      await t.step('a tenant join table is still one (B323)', () => {
+        assertContains(baseText(), '  LabelsViaTaskLabels: HasManyThrough<');
+      });
+
+      await admin.unsafe(`
+        ALTER TABLE shipments ADD FOREIGN KEY (warehouse_code)
+          REFERENCES warehouses (code);
+        ALTER TABLE post_tags ADD FOREIGN KEY (added_by) REFERENCES users (id);
+      `);
+      const again = await cli(['pull']);
+      assert(again.code === 0, `re-pull: ${again.err}`);
+
+      await t.step('a new key does not take a held name (B318)', () => {
+        // warehouse_code sorts first: by the schema alone it takes the
+        // name, and unchanged code would follow it.
+        assertContains(
+          baseText(),
+          "  Warehouse: BelongsTo<\n    Nullable<WarehousesBase>,\n    'id',\n    'Shipments',\n    ShipmentsBase,\n    'warehouseId'\n  >;",
+        );
+        assertContains(
+          again.err,
+          'cosmo pull: relation ShipmentsBase.Warehouse (belongsTo → WarehousesBase on (warehouseId)) keeps its name, as the last pull named it — derived from this schema alone it would be WarehouseRef',
+        );
+        assertContains(
+          again.err,
+          'cosmo pull: relation ShipmentsBase.WarehouseRef (belongsTo → WarehousesBase on (warehouseCode)) is new — derived from this schema alone it would be Warehouse, which ShipmentsBase.Warehouse keeps, as the last pull named it (B318)',
+        );
+      });
+
+      await t.step(
+        'a join table that stops being one says so (B323)',
+        async () => {
+          assertContains(
+            again.err,
+            "cosmo pull: relation PostsBase.TagsViaPostTags (table public.posts) is gone since the last pull (public.post_tags is no longer a join table: 3 foreign keys) — its rows still join; keep it with one line in the entry model: `TagsViaPostTags: HasManyThrough<Tag, 'id', 'PostsViaPostTags', PostTag, 'postId' | 'tagId'>;`",
+          );
+          assertContains(
+            again.err,
+            "cosmo pull: relation TagsBase.PostsViaPostTags (table public.tags) is gone since the last pull (public.post_tags is no longer a join table: 3 foreign keys) — its rows still join; keep it with one line in the entry model: `PostsViaPostTags: HasManyThrough<Post, 'id', 'TagsViaPostTags', PostTag, 'tagId' | 'postId'>;`",
+          );
+          // The lines it offers keep the relation: generate takes them, and
+          // the rows still join.
+          const entry = join(dir, 'models.ts');
+          writeFileSync(
+            entry,
+            readFileSync(entry, 'utf8')
+              .replace(
+                'export interface Post extends PostsBase {}',
+                "export interface Post extends PostsBase {\n  TagsViaPostTags: HasManyThrough<Tag, 'id', 'PostsViaPostTags', PostTag, 'postId' | 'tagId'>;\n}",
+              )
+              .replace(
+                'export interface Tag extends TagsBase {}',
+                "export interface Tag extends TagsBase {\n  PostsViaPostTags: HasManyThrough<Post, 'id', 'TagsViaPostTags', PostTag, 'tagId' | 'postId'>;\n}",
+              )
+              .replace(
+                /import type \{/,
+                'import type { HasManyThrough } from ' +
+                  `'${importSourceFor(dir)}';\nimport type {`,
+              ),
+          );
+          const generated = await cli(['generate']);
+          assert(generated.code === 0, `generate: ${generated.err}`);
+          await admin.unsafe(`
+          INSERT INTO posts (title) VALUES ('p');
+          INSERT INTO tags (name) VALUES ('a'), ('b');
+          INSERT INTO post_tags (post_id, tag_id) VALUES (1, 2);
+        `);
+          const { metadata } = await import(
+            `file://${join(dir, 'cosmo.metadata.ts')}`
+          );
+          // deno-lint-ignore no-explicit-any
+          const db = createClient({ connection: url, metadata }) as any;
+          try {
+            const [post] = await db.post.findMany({
+              include: { TagsViaPostTags: true },
+            });
+            assertSame(
+              post.TagsViaPostTags.map((tag: { name: string }) => tag.name),
+              ['b'],
+              'joined',
+            );
+          } finally {
+            await db.$disconnect();
+          }
+        },
+      );
+    } finally {
+      await admin.end();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

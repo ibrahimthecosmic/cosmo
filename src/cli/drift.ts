@@ -1,6 +1,6 @@
 // What changed under an entry file since it was written: the lines `pull`
 // and `generate` print when the database moved and the entry did not.
-import type { PullCache } from './cache.ts';
+import type { CacheRelation, PullCache } from './cache.ts';
 /** The line `generate` refuses with, and `pull` warns with, when an entry
  * declares Custom a property the table now has a real column for (B214). */
 export function customShadowLine(
@@ -243,4 +243,125 @@ export function keepClause(
   return line === undefined
     ? ''
     : `, or keep the old name with one line in the entry model: \`${line}\``;
+}
+
+/** The relations the previous pull emitted that this one does not, on the
+ * models both have (B323; a model gone whole is `vanished`'s). A relation
+ * now under another name, the same key under another kind — a unique added
+ * or dropped turns a `HasMany` into a `HasOne` — is a rename, with the line
+ * that keeps the old name (B219). Otherwise it is gone, and the line says
+ * why: a join table that is no longer one (a third foreign key, a key that
+ * stopped covering the pair) comes with the declaration that keeps the
+ * relation by hand, since its rows still join. */
+export function relationChanges(
+  previous: PullCache,
+  next: PullCache,
+  baseText: string,
+  entryText: string | undefined,
+): string[] {
+  const lines: string[] = [];
+  const entries = entryText === undefined ? [] : entryInterfaces(entryText);
+  const entryOf = (base: string) =>
+    entries.find((entry) => entry.bases.includes(base))?.name;
+  const key = (relation: CacheRelation) =>
+    JSON.stringify([
+      relation.target,
+      relation.pairs,
+      relation.through ?? null,
+      relation.targetPairs ?? null,
+    ]);
+  for (const [base, after] of Object.entries(next.models)) {
+    const before = previous.models[base];
+    if (before === undefined) continue;
+    const added = Object.entries(after.relations).filter(([prop]) =>
+      before.relations[prop] === undefined
+    );
+    for (const [prop, relation] of Object.entries(before.relations)) {
+      if (after.relations[prop] !== undefined) continue;
+      const table = `table ${after.schema}.${after.table}`;
+      const renamed = added.filter(([, candidate]) =>
+        key(candidate) === key(relation)
+      );
+      if (renamed.length === 1) {
+        lines.push(
+          `cosmo pull: relation ${base}.${prop} is now ${base}.${
+            renamed[0][0]
+          } (${table}) — rename it on the entry model and wherever a query names it${
+            keepClause(baseText, base, renamed[0][0], prop)
+          }`,
+        );
+        continue;
+      }
+      lines.push(
+        `cosmo pull: relation ${base}.${prop} (${table}) is gone since the last pull (${
+          goneWhy(relation, next)
+        })${handClause(prop, relation, previous, base, entryOf)}`,
+      );
+    }
+  }
+  return lines;
+}
+
+/** Why a relation is gone: its target or join table is, its join table is
+ * no longer one, or its foreign key is gone. */
+function goneWhy(relation: CacheRelation, next: PullCache): string {
+  const table = (base: string) => {
+    const model = next.models[base];
+    return model === undefined ? undefined : `${model.schema}.${model.table}`;
+  };
+  if (next.models[relation.target] === undefined) {
+    return `its target ${relation.target} is gone`;
+  }
+  if (relation.through === undefined) return 'its foreign key is gone';
+  const join = table(relation.through);
+  if (join === undefined) return `its join table ${relation.through} is gone`;
+  const keys = Object.values(next.models[relation.through].relations).filter(
+    (other) => other.kind === 'belongsTo',
+  ).length;
+  return keys === 2
+    ? `${join} is no longer a join table: its key does not cover its two foreign keys`
+    : `${join} is no longer a join table: ${keys} foreign keys`;
+}
+
+/** The entry line that keeps a through relation whose join table stopped
+ * being one: its rows still join, and a hand-declared relation names the
+ * entry models, which carry both directions. Empty for any other relation,
+ * and when the entry does not extend the three bases yet. */
+function handClause(
+  prop: string,
+  relation: CacheRelation,
+  previous: PullCache,
+  base: string,
+  entryOf: (base: string) => string | undefined,
+): string {
+  if (relation.through === undefined) return '';
+  const target = entryOf(relation.target);
+  const through = entryOf(relation.through);
+  const reverse = Object.entries(
+    previous.models[relation.target]?.relations ?? {},
+  ).find(([, other]) =>
+    other.through === relation.through && other.target === base &&
+    JSON.stringify(other.pairs) ===
+      JSON.stringify(
+        (relation.targetPairs as [string, string][]).map((
+          [near, far],
+        ) => [far, near]),
+      )
+  )?.[0];
+  if (
+    target === undefined || through === undefined || reverse === undefined
+  ) return '';
+  const quote = (props: string[]) =>
+    [...new Set(props)].map((prop) => `'${prop}'`).join(' | ');
+  const one = relation.kind === 'hasOneThrough';
+  const pairs = relation.targetPairs as [string, string][];
+  const line = `${prop}: ${one ? 'HasOneThrough' : 'HasManyThrough'}<${
+    one ? `Nullable<${target}>` : target
+  }, ${quote(pairs.map(([, far]) => far))}, '${reverse}', ${through}, ${
+    quote([
+      ...relation.pairs.map(([, near]) => near),
+      ...pairs.map(([near]) => near),
+    ])
+  }>;`;
+  return ` — its rows still join; keep it with one line in the entry model: \`${line}\``;
 }

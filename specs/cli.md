@@ -385,13 +385,31 @@ step 8).
    is `Nullable<…>` when the related row may be absent: always for a
    `HasOne`/`HasOneThrough` inverse, and for a `BelongsTo` exactly when one of
    its FK columns is nullable — Postgres's default MATCH SIMPLE satisfies the
-   constraint with no referenced row at all (backlog B47). A relation the
-   previous pull emitted under another property (the same kind, target and key
-   pairs) is named on stderr,
-   `relation User.Profiles is now User.Profile — rename it in the entry file and
-   wherever a query names it`:
-   the entry file and call sites that still say the old name stop compiling, and
-   the line says why (B117).
+   constraint with no referenced row at all (backlog B47).
+
+   **Names stick to the committed cache** (B318, decided 2026-10-06). The rules
+   above derive names from the schema alone, so an additive foreign key could
+   move a name onto another key: `shipments.warehouse_code → warehouses(code)`
+   sorts before `warehouse_id` and took `Warehouse`, and unchanged code read and
+   wrote the other key. So `pull` reads the previous introspection cache first:
+   a relation the previous pull named (the same kind, target and key pairs —
+   through relations also the join table and its far pairs) keeps that name, and
+   a new relation never takes a name a held one has — a `BelongsTo` gets the
+   `Ref` suffix, an inverse the `Via` form. With no cache (a first pull, a
+   deleted file) the names are the schema's alone, as before. Where the two
+   differ, `pull` says so once, at the pull where they first part, and records
+   the schema-only name in the cache (`derived`):
+   `relation ShipmentsBase.Warehouse (belongsTo → WarehousesBase on
+   (warehouseId)) keeps its name, as the last pull named it — derived from this
+   schema alone it would be WarehouseRef`,
+   and for the newcomer
+   `… is new — derived from this schema alone it would be Warehouse, which
+   ShipmentsBase.Warehouse keeps`.
+
+   With `tenantKey` set (B323), a foreign key on the tenant column alone — the
+   key to the tenant root `docs/tenancy.md` tells every tenant table to carry —
+   does not count toward a join table's two, and the key over the pair may
+   include the tenant column.
 4. Emit base file (+ entry-file scaffold stubs), `deno fmt`-clean. Database
    comments (`COMMENT ON TABLE / COLUMN / TYPE`, read as `obj_description` /
    `col_description`) become `/** … */` JSDoc on the interface, the property and
@@ -481,10 +499,21 @@ one file on macOS and Windows).
    and column gone since the last pull, a likely rename beside it (the one table
    gone from a schema and the one new in it; a column gone and the one new of
    the same type on its table), and the entry members left naming them
-   (`src/cli/drift.ts#vanished`). A relation pull renamed is reported with the
-   one entry line that keeps the old name
+   (`src/cli/drift.ts#vanished`). On a model both pulls have, each relation the
+   previous pull emitted and this one does not is reported
+   (`drift.ts#relationChanges`, B323): under another name with the same key — a
+   unique added turns a `HasMany` into a `HasOne` — as a rename, with the one
+   entry line that keeps the old name
    (`Posts: HasMany<PostsBase,
-   'Author'>;`).
+   'Author'>;`); otherwise as gone, with why —
+   its foreign key, its target or its join table is gone, or the join table is
+   no longer one
+   (`public.post_tags is no longer a
+   join table: 3 foreign keys`). The last
+   comes with the entry line that keeps the relation by hand, naming the entry
+   models, since its rows still join:
+   `TagsViaPostTags: HasManyThrough<Tag, 'id', 'PostsViaPostTags', PostTag,
+   'postId' | 'tagId'>;`.
 5. Report on stderr every pulled base no `Models` entry registers (i18n shadow
    tables aside), with the registered relations that point at it — the artifact
    leaves them out, and a relation into an unregistered table compiled and read
@@ -703,12 +732,18 @@ like any durable slot.
 
 - The introspection cache format (`models.base.meta.json`) is CLI-internal —
   committed for reproducible `generate`, but not a public contract; only the
-  metadata artifact (its module and its data) is. It is at `cacheVersion: 2`
-  (backlog B77): a column writes `nullable`, `auto` and `generated` only when
-  they are true — three flags per column, nearly all unset, were most of the
-  file, 804 KB at 200 tables beside a 156 KB base file, and 577 KB without them.
-  `generate` still reads version 1, which wrote all three, and restores the
-  absent ones as `false` on parse, so no reader sees the difference.
+  metadata artifact (its module and its data) is. It is at `cacheVersion: 3`.
+  Version 2 (backlog B77): a column writes `nullable`, `auto` and `generated`
+  only when they are true — three flags per column, nearly all unset, were most
+  of the file, 804 KB at 200 tables beside a 156 KB base file, and 577 KB
+  without them. `generate` still reads version 1, which wrote all three, and
+  restores the absent ones as `false` on parse, so no reader sees the
+  difference. Version 3 (B320) records a `belongsTo`'s foreign-key actions
+  (`onDelete` / `onUpdate`), and a relation's schema-only name where the
+  previous pull's was kept (`derived`, B318). `generate` reads 1 and 2 as well,
+  warning that the actions are missing. One part of the cache is covered by
+  `docs/compatibility.md`: a later cosmo reads the relation names an earlier one
+  recorded, since `pull` keeps them.
 - Emitted files must pass `deno task check` + `deno fmt --check` untouched — the
   JSON ones too, whose layout is the one `deno fmt` keeps (`src/cli/json.ts`),
   so a project that formats its tree never sees generated files move. The M1

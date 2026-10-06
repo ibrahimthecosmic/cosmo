@@ -16,6 +16,7 @@ import {
   executeRows,
   executeSingular,
   mutationEnv,
+  rereadSingular,
   runStatement,
   type SelfWriteImages,
 } from './execute.ts';
@@ -192,16 +193,20 @@ export function runMutationStream(
     // A picked row is locked, but this stream's own earlier rows can still
     // remove it (a cascade, a trigger): one the write finds gone is skipped,
     // not emitted, like a skipDuplicates conflict.
-    const { row, images } = await executeSingular(
+    const on = { model: model.key, verb: `${kind}Many` };
+    const { row, images, image } = await executeSingular(
       core,
-      { model: model.key, verb: `${kind}Many` },
+      on,
       compiled,
       undefined,
       signal,
       kind !== 'create',
     );
     selfWrite?.push(images);
-    return row;
+    // A foreign-key action the row's write set off (B320).
+    return row === null || image === undefined
+      ? row
+      : await rereadSingular(core, on, model, rowQ, sql, image, signal);
   };
 
   /** A create slice's statement: its rows, each with its position in the

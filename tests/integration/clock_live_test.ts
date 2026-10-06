@@ -73,7 +73,7 @@ test('live queries over the clock: subscribe.every (B303)', async (t) => {
               userId,
               articleId,
               content: 'later',
-              createdAt: { now: { plusMs: 1500 } },
+              createdAt: { now: { plus: 1500 } },
             },
           });
           const values: number[] = [];

@@ -41,6 +41,7 @@ import {
   tenantColumn,
 } from '../../src/client/tenancy.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
+import { createClient } from '../../src/client/mod.ts';
 
 const schema = schemaFor(TENANT_METADATA);
 const model = (key: string) => schema.models[key];
@@ -785,4 +786,60 @@ test('tenant: a reference written as a column is guarded per relation (B283)', (
     [],
     '$unscoped',
   );
+});
+
+test('tenant: the derived clients carry the members their types name, with replicas too', () => {
+  // A unit client never connects: the members are wiring, read off the
+  // object. `$unscoped` is a view like a scope (B321) — its lifecycle
+  // members were the root's, and `db.$unscoped.$disconnect()` ended the
+  // app's pool. With replicas, `$primary` was a bare model client: no
+  // `$scope` on the root's, no `$transaction` on a scope's.
+  const url = 'postgres://unit:unit@127.0.0.1:1/unit';
+  for (
+    const connection of [url, { primary: url, replicas: [url] }] as const
+  ) {
+    const db = createClient({
+      connection,
+      metadata: TENANT_METADATA as unknown as CosmoMetadata,
+    }) as unknown as Record<string, Record<string, unknown>>;
+    const label = typeof connection === 'string' ? 'pool' : 'replicas';
+    const lifecycle = [
+      '$disconnect',
+      '$metrics',
+      '$cache',
+      '$ready',
+      '$verify',
+    ];
+    for (const member of lifecycle) {
+      assert(member in db, `${label}: root ${member}`);
+    }
+    const flavors = {
+      unscoped: db.$unscoped,
+      scoped: (db.$scope as unknown as (v: unknown) => Record<string, unknown>)(
+        {
+          workspaceId: 7,
+        },
+      ),
+    };
+    for (const [name, client] of Object.entries(flavors)) {
+      for (const member of [...lifecycle, '$scope', '$unscoped']) {
+        assert(!(member in client), `${label}: ${name}.${member}`);
+      }
+      const primary = client.$primary as Record<string, unknown>;
+      for (const view of [client, primary]) {
+        assert(
+          typeof view.$transaction === 'function',
+          `${label}: ${name} $transaction`,
+        );
+        assert(
+          typeof (view.task as Record<string, unknown>).findMany ===
+            'function',
+          `${label}: ${name} task`,
+        );
+      }
+    }
+    const primary = db.$primary as Record<string, unknown>;
+    assert(typeof primary.$scope === 'function', `${label}: $primary.$scope`);
+    assert(primary.$unscoped !== undefined, `${label}: $primary.$unscoped`);
+  }
 });

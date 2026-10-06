@@ -162,13 +162,13 @@ type CosmoMetadata = {
 
 `version` is the artifact format, and `generatedBy` the cosmo that wrote it
 (B226). Each cosmo writes one format (`ARTIFACT_FORMAT`: 2 in 0.15, 3 since
-tenant scopes, B260) and reads a range, from the oldest it trusts
-(`OLDEST_ARTIFACT_FORMAT`) up to its own. `createClient`, `createValidators` and
-the CLI's artifact loader (`subscription-setup`, `seed`) refuse anything outside
-it, naming both versions:
+tenant scopes, B260, 4 since foreign-key actions, B320) and reads a range, from
+the oldest it trusts (`OLDEST_ARTIFACT_FORMAT`) up to its own. `createClient`,
+`createValidators` and the CLI's artifact loader (`subscription-setup`, `seed`)
+refuse anything outside it, naming both versions:
 
 ```
-cosmo: unsupported metadata version 1: the artifact was written by a cosmo older than 0.15, and cosmo 0.16.0 reads format 2–3 — re-run `cosmo generate` (after `cosmo pull`, if the schema moved)
+cosmo: unsupported metadata version 1: the artifact was written by a cosmo older than 0.15, and cosmo 0.16.0 reads format 2–4 — re-run `cosmo generate` (after `cosmo pull`, if the schema moved)
 ```
 
 The rules for moving the numbers:
@@ -185,7 +185,12 @@ The rules for moving the numbers:
   word (an artifact from before B142 casts through the unqualified `pgType`
   again; one from before B106 gives a nondeterministic column an equality key in
   live queries). Raising `OLDEST_ARTIFACT_FORMAT` turns the release's "re-run
-  `cosmo generate`" upgrading note into the error itself.
+  `cosmo generate`" upgrading note into the error itself. Format 4 (B320) left
+  the floor at 2: its member comes from `pull`, not `generate` alone, so raising
+  the floor would have sent every project through a regenerate that could not
+  supply it. An artifact without it returns the rows the statement saw, as
+  before B320; `generate` says so when the cache it reads predates the actions
+  (`cacheVersion` below 3).
 - **`generatedBy` is not compared by `generate --check`.** It says who wrote the
   artifact, not what it records, so a newer cosmo that writes the same format
   finds the artifact current and a dependency bump alone does not fail a CI
@@ -227,7 +232,14 @@ passed this gate.
   model + both column pairs; for polymorphic `BelongsTo`, the discriminator
   column and the `DiscMap` (discriminator value → model key). A discriminator
   only ever rides an **entry-authored** relation: a relation `pull` found is one
-  the database constrains, and a foreign key points at exactly one table.
+  the database constrains, and a foreign key points at exactly one table. A
+  pulled `BelongsTo` carries its foreign key's actions that change rows (format
+  4, B320): `onDelete` / `onUpdate`, each `cascade | setNull |
+  setDefault`,
+  absent for `NO ACTION` / `RESTRICT` (which refuse instead) and on an
+  entry-authored relation. A singular write whose chain deletes a row an
+  `onDelete` key references, or sets a column an `onUpdate` key follows,
+  re-reads its returned tree (`query-compilation.md` "Writes: CTE chains").
 - **Custom columns**: `custom: 'app' | 'sql'` on the column entry — the only
   fact the runtime needs (app: never in SQL, resolve via `CustomConfig`; sql:
   interpolate the configured fragment). Everything else about them is

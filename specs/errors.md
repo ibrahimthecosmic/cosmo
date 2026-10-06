@@ -259,12 +259,12 @@ were internal, inconsistent, and threw a `TypeError` when a test called one with
 the wrong arity; `MigrationError` (`cosmo/migrate`) takes the same shape.
 
 An error cosmo raises as the base `CosmoError` carries **`reason`**, a closed
-set: `invalid-query`, `invalid-option`, `invalid-metadata`, `invalid-state`,
-`server-setup`, `unexpected-value`, `limit`, `live-stream`, `internal`
-(`CosmoErrorReason`; `docs/errors.md` says what each covers). A subclass is its
-own answer and leaves it undefined. The message text is not part of the contract
-(`docs/compatibility.md`) — `reason`, the class and its fields are. Adding a
-reason is a minor change; renaming one is breaking.
+set: `invalid-query`, `tenant-scope`, `invalid-option`, `invalid-metadata`,
+`invalid-state`, `server-setup`, `unexpected-value`, `limit`, `live-stream`,
+`internal` (`CosmoErrorReason`; `docs/errors.md` says what each covers). A
+subclass is its own answer and leaves it undefined. The message text is not part
+of the contract (`docs/compatibility.md`) — `reason`, the class and its fields
+are. Adding a reason is a minor change; renaming one is breaking.
 
 ### Where mapping happens
 

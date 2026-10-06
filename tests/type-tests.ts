@@ -5831,6 +5831,7 @@ type _reasons = Expect<
   Eq<
     CosmoErrorReason,
     | 'invalid-query'
+    | 'tenant-scope'
     | 'invalid-option'
     | 'invalid-metadata'
     | 'invalid-state'
@@ -7897,10 +7898,12 @@ void client.user.createMany({
 // writable in an update.
 import type {
   ScopedClient,
+  ScopedTransactionClient,
   ScopeValue,
   Tenancy,
   Tenant,
   TenantKey,
+  UnscopedClient,
 } from '../src/mod.ts';
 
 interface TenWorkspace {
@@ -7988,9 +7991,31 @@ void tenDb.$unscoped.task.findMany();
 void tenDb.$unscoped.$transaction(async (tx) => {
   await tx.task.findMany();
 });
+// $unscoped is a view like a scoped client (B321): the lifecycle members are
+// the root's — `db.$unscoped.$disconnect()` ended the app's pool.
+const tenUnscoped: UnscopedClient<TenModels> = tenDb.$unscoped;
+void tenUnscoped.$primary.task.findMany();
+void tenUnscoped.$primary.$transaction(async (tx) => await tx.task.findMany());
+// @ts-expect-error the root owns the pool
+void tenUnscoped.$disconnect();
+// @ts-expect-error the root's counters
+void tenUnscoped.$metrics();
+// @ts-expect-error the root's cache
+void tenUnscoped.$cache;
+// @ts-expect-error the root's readiness
+void tenUnscoped.$ready();
+// @ts-expect-error the root's verification
+void tenUnscoped.$verify();
+// @ts-expect-error no re-scoping from $unscoped
+void tenUnscoped.$scope;
 void tenDb.$transaction(async (tx) => {
   // @ts-expect-error a root transaction refuses tagged models too
   await tx.task.findMany();
+  // A helper names the scoped transaction client (B324).
+  const scopedTx: ScopedTransactionClient<TenModels> = tx.$scope({
+    workspaceId: 1,
+  });
+  await scopedTx.task.findMany();
   await tx.$scope({ workspaceId: 1 }).task.findMany();
   await tx.$unscoped.task.findMany();
 });
@@ -8009,7 +8034,7 @@ void tenPlain.$scope;
 void tenPlain.workspace.findMany();
 
 // ---------------------- the database clock (B286) ----------------------
-// `{ now: true }` / `{ now: { plusMs } }` beside a Date on every date-family
+// `{ now: true }` / `{ now: { plus } }` beside a Date on every date-family
 // column a payload writes — create (required, optional and Auto halves) and
 // update — and nowhere else.
 void client.comment.update({
@@ -8018,25 +8043,30 @@ void client.comment.update({
 });
 void client.comment.updateMany({
   where: {},
-  data: { createdAt: { now: { plusMs: -30_000 } } },
+  data: { createdAt: { now: { plus: -30_000 } } },
 });
 void client.comment.create({
   data: {
     userId: 1,
     articleId: 1,
     content: 'c',
-    createdAt: { now: { plusMs: 5_000 } },
+    createdAt: { now: { plus: 5_000 } },
   },
 });
 void client.comment.update({
   where: { id: 1 },
-  // @ts-expect-error `now` is true or { plusMs }, never false
+  // @ts-expect-error `now` is true or { plus }, never false
   data: { createdAt: { now: false } },
 });
 void client.comment.update({
   where: { id: 1 },
-  // @ts-expect-error the offset is milliseconds: plusMs, a number
-  data: { createdAt: { now: { plusMs: '30 seconds' } } },
+  // @ts-expect-error the offset is milliseconds: plus, a number
+  data: { createdAt: { now: { plus: '30 seconds' } } },
+});
+void client.comment.update({
+  where: { id: 1 },
+  // @ts-expect-error renamed before 1.0 (B326): inputs are bare — `plus`
+  data: { createdAt: { now: { plusMs: 30_000 } } },
 });
 void client.comment.update({
   where: { id: 1 },

@@ -80,24 +80,24 @@ export interface CosmoConfig {
      * instead of exiting (specs/relay-ha.md). */
     ha?: boolean;
     /** How often a standby polls for the slot (default 1000). */
-    acquireIntervalMs?: number;
+    acquireInterval?: number;
     /** Decode-everything window at start (default 2000). */
-    graceMs?: number;
+    grace?: number;
     /** The same window after taking the slot over (default 10000). */
-    takeoverGraceMs?: number;
+    takeoverGrace?: number;
     /** How long a leader with no stream keeps serving before it demotes
      * (default 30000). */
-    stallTimeoutMs?: number;
+    stallTimeout?: number;
     /** How long a process that stepped down leaves the slot alone, so the
      * standby takes it (default 10000). */
-    stepDownHoldMs?: number;
+    stepDownHold?: number;
     /** This process's standing among an `--ha` set: higher wins, equal is
      * no preference (default 0, any integer — specs/relay-ha.md
      * "Preference and failback"). */
     priority?: number;
     /** How long a healthier-placed standby must stand before this process
      * hands the slot to it; 0 disables failback (default 30000). */
-    failbackAfterMs?: number;
+    failbackAfter?: number;
   };
 }
 
@@ -139,17 +139,18 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
     'replayBytes',
     'socketBytes',
     'ha',
-    'acquireIntervalMs',
-    'graceMs',
-    'takeoverGraceMs',
-    'stallTimeoutMs',
-    'stepDownHoldMs',
+    'acquireInterval',
+    'grace',
+    'takeoverGrace',
+    'stallTimeout',
+    'stepDownHold',
     'priority',
-    'failbackAfterMs',
+    'failbackAfter',
   ]],
 ]);
 
-/** A config error is a user error: reported, exit 1, no stack trace. */
+/** An error the CLI words for the user: reported as its message, no stack
+ * trace. Exit 4 (the command ran and failed), or 2 as a `UsageError`. */
 export class CliError extends Error {}
 
 /** The command line or the configuration cannot be used as given — an
@@ -186,6 +187,14 @@ function parseConfig(text: string, path: string): CosmoConfig {
     const prefix = block === '' ? '' : `${block}.`;
     for (const key of Object.keys(record)) {
       if (known.includes(key)) continue;
+      const renamed = RENAMED.get(`${prefix}${key}`);
+      if (renamed !== undefined) {
+        throw new UsageError(
+          `cosmo: ${path}: "${prefix}${key}" is now "${prefix}${renamed}" — duration options are bare, in milliseconds, as migrations.lockTimeout and the --${
+            renamed.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)
+          } flag are`,
+        );
+      }
       const near = nearestName(key, known);
       throw new UsageError(
         `cosmo: ${path}: unknown key "${prefix}${key}"${
@@ -328,11 +337,11 @@ function parseConfig(text: string, path: string): CosmoConfig {
       const key of [
         'replayBytes',
         'socketBytes',
-        'acquireIntervalMs',
-        'graceMs',
-        'takeoverGraceMs',
-        'stallTimeoutMs',
-        'stepDownHoldMs',
+        'acquireInterval',
+        'grace',
+        'takeoverGrace',
+        'stallTimeout',
+        'stepDownHold',
       ] as const
     ) {
       if (
@@ -350,15 +359,29 @@ function parseConfig(text: string, path: string): CosmoConfig {
       bad('relay.priority');
     }
     if (
-      r.failbackAfterMs !== undefined &&
-      (!Number.isInteger(r.failbackAfterMs) ||
-        (r.failbackAfterMs as number) < 0)
+      r.failbackAfter !== undefined &&
+      (!Number.isInteger(r.failbackAfter) ||
+        (r.failbackAfter as number) < 0)
     ) {
-      bad('relay.failbackAfterMs');
+      bad('relay.failbackAfter');
     }
   }
   return config as CosmoConfig;
 }
+
+/** Keys renamed before 1.0 (B326, decided 2026-10-06): inputs are bare,
+ * readings carry `Ms`. The old spelling is refused by name, pointing at
+ * the new one, rather than ignored or silently accepted. */
+const RENAMED: ReadonlyMap<string, string> = new Map(
+  Object.entries({
+    acquireIntervalMs: 'acquireInterval',
+    graceMs: 'grace',
+    takeoverGraceMs: 'takeoverGrace',
+    stallTimeoutMs: 'stallTimeout',
+    stepDownHoldMs: 'stepDownHold',
+    failbackAfterMs: 'failbackAfter',
+  }).map(([old, now]) => [`relay.${old}`, now]),
+);
 
 /** The column `subscription-setup` gives the tenant-key replica identity:
  * `subscription.tenantKey`, or the top-level `tenantKey` that implies it

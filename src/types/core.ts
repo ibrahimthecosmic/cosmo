@@ -707,6 +707,7 @@ export type DeletedAtKey<Model> = {
 
 // The tenant column's key (specs/tenant-scopes.md) — `never` on a model the
 // scope does not reach. `NonNullable` rescue: a view's column is nullable.
+/** @internal */
 export type TenantKey<Model> = {
   [Key in keyof Model]: NonNullable<Model[Key]> extends TenantTag ? Key
     : never;

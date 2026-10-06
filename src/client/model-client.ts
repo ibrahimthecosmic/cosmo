@@ -34,6 +34,7 @@ import {
   type Op,
   RACE_ATTEMPTS,
   raceError,
+  rereadSingular,
   runCursor,
   runStatement,
   type SelfWriteContext,
@@ -47,7 +48,13 @@ import {
 } from './cache.ts';
 import { extractLiveEquality, type Footprint } from './footprint.ts';
 import type { TableReg } from './matcher.ts';
-import { type Ctx, nearestName, showValue, userFragment } from './context.ts';
+import {
+  closedOption,
+  type Ctx,
+  nearestName,
+  showValue,
+  userFragment,
+} from './context.ts';
 import {
   compileCreate,
   compileCreateMany,
@@ -422,6 +429,52 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
   }
 }
 
+/** The verbs whose `lock` is a claim's wait policy, not a read's lock. */
+const CLAIM_VERBS = new Set(['updateMany', 'deleteMany', 'restoreMany']);
+
+/** What an `onConflict` from another ORM meant, for the refusal (B319). */
+const CONFLICT_HINTS: Readonly<Record<string, string>> = {
+  where:
+    ' — a bulk upsert has no condition: filter the rows before the call, or upsert one row at a time (`upsert({ where, create, update })`)',
+  set:
+    " — `onConflict.update` names what to set: 'all', or a list of the columns",
+};
+
+/** The option objects nested in a query, closed like its top level (B319):
+ * an unknown key there was ignored, so `subscribe: { throtle: 100 }` ran
+ * unthrottled and `onConflict: { target, update, where }` updated the rows
+ * the `where` meant to keep. */
+function nestedOptions(where: string, verb: string, rec: Rec): void {
+  const { subscribe, stream, lock, onConflict } = rec;
+  if (isRecord(subscribe)) {
+    closedOption(where, 'subscribe', subscribe as Rec, [
+      'throttle',
+      'every',
+      'count',
+    ]);
+  }
+  if (isRecord(stream)) closedOption(where, 'stream', stream as Rec, ['chunk']);
+  if (isRecord(lock)) {
+    closedOption(
+      where,
+      'lock',
+      lock as Rec,
+      CLAIM_VERBS.has(verb)
+        ? ['skipLocked', 'nowait']
+        : ['mode', 'skipLocked', 'nowait'],
+    );
+  }
+  if (isRecord(onConflict)) {
+    closedOption(
+      where,
+      'onConflict',
+      onConflict as Rec,
+      ['target', 'update'],
+      CONFLICT_HINTS,
+    );
+  }
+}
+
 /** The one intake step, run at the top of every verb. Returns the query as
  * a record so the caller can keep using it. */
 function intake(model: RuntimeModel, name: string, query: unknown): Rec {
@@ -458,6 +511,7 @@ function intake(model: RuntimeModel, name: string, query: unknown): Rec {
       });
     }
   }
+  nestedOptions(`${model.key}.${name}`, name, rec);
   // The offset is a product, and a product of two safe integers need not be
   // one: `page: 1e15` bound an offset the driver had already rounded.
   const page = rec.page;
@@ -778,25 +832,45 @@ export function buildModelClient(
         // (B122); inside one the violation aborted the transaction, so it
         // surfaces as the retryable ConcurrencyError.
         const inside = sql !== undefined || core.transaction === true;
+        /** The write, and — when it set off a foreign-key action — the
+         * returned tree read again on the same connection (B320). */
+        const run = async (on: Sql | undefined) => {
+          const result = await executeSingular(
+            core,
+            op(verb),
+            mutation(verb, query, on, compile, selfWrite),
+            query.ifVersion as number | undefined,
+            signal,
+          );
+          if (result.row === null) {
+            notFound(
+              core.schema,
+              model,
+              verb,
+              typeof core.tenant === 'object',
+            );
+          }
+          if (result.image === undefined) return result;
+          const row = await rereadSingular(
+            core,
+            op(verb),
+            model,
+            query,
+            on,
+            result.image,
+            signal,
+          );
+          return { row, images: result.images };
+        };
         for (let attempt = 1;; attempt++) {
           const compiled = mutation(verb, query, sql, compile, selfWrite);
           let result;
           try {
-            result = await executeSingular(
-              core,
-              op(verb),
-              compiled,
-              query.ifVersion as number | undefined,
-              signal,
-            );
-            if (result.row === null) {
-              notFound(
-                core.schema,
-                model,
-                verb,
-                typeof core.tenant === 'object',
-              );
-            }
+            // Outside a transaction, the write and its re-read take one of
+            // cosmo's own, so nothing commits between them.
+            result = compiled.reread === true && !inside
+              ? await ownTransaction(core, run)
+              : await run(sql);
           } catch (error) {
             const race = lostRace(compiled, error);
             if (race === false) throw error;

@@ -58,6 +58,12 @@ reads every tenant's. `cosmo generate` warns about each such table:
 cosmo generate: comment: belongs to task (tenant-scoped by workspace_id) but has no workspace_id — it is not scoped, and a scoped client reads every tenant's comment rows by their own key; add the column (docs/tenancy.md)
 ```
 
+A join table gets the column too, with its foreign key to the root. With
+`tenantKey` set, that key does not count against the join-table rule (exactly
+two foreign keys, and a key over them), and the key may include the tenant
+column, so `task_labels (workspace_id, task_id, label_id)` still gives
+`Task.LabelsViaTaskLabels` and `Label.TasksViaTaskLabels`.
+
 The examples below use this schema: `workspace` is the tenant root (it has no
 `workspace_id`, so it is not tagged), `task` and `member` belong to one.
 
@@ -288,6 +294,29 @@ and its create branch then hits the unique: `UniqueViolationError`.
 conflict with another tenant's row is neither updated nor inserted, and the
 count leaves it out.
 
+**Telling a cross-tenant attempt from a bug.** Every refusal the scope makes is
+a `CosmoError` with `reason: 'tenant-scope'`: another tenant's value or
+reference, a write that would move a row between tenants, the root client
+reaching a scoped model. Another tenant's id in a request is what an IDOR probe
+looks like, so this is the reason to alert on; a typo in a query stays
+`'invalid-query'`. A row the scope hides is still a `NotFoundError`, as a
+missing one is.
+
+<!-- docs-check: no-run -->
+
+```ts
+import { CosmoError } from 'cosmo';
+
+try {
+  await scoped.task.create({ data: { number: 7, title: 'x', workspaceId: 9 } });
+} catch (error) {
+  if (error instanceof CosmoError && error.reason === 'tenant-scope') {
+    // workspace 9 is not this request's: log it as a security event
+  }
+  throw error;
+}
+```
+
 ## `$unscoped`: every tenant's rows
 
 Cron jobs, admin tools and login lookups (which tenant does this user belong
@@ -308,6 +337,12 @@ selector that is unique only with the tenant column (`{ number }` above) must
 name it too. Both are refused before SQL otherwise. A `cosmo seed` module gets
 the root client and writes tenant rows through `$unscoped` or a `$scope` per
 tenant.
+
+`$unscoped` is a view on the root client, as a scoped client is: models,
+`$execute`, `$transaction` and `$primary` (its type is `UnscopedClient`). The
+pool and the client's lifecycle are the root's — `db.$disconnect()`,
+`db.$metrics()`, `db.$cache`, `db.$ready()`, `db.$verify()` — so a job that is
+done with `$unscoped` simply stops using it.
 
 ## Transactions
 

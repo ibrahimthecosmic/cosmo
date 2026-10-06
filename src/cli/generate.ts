@@ -204,6 +204,21 @@ export function generate(options: GenerateOptions): number {
   refuseBadOutputs(options, entryPath, basePath);
 
   const cache = loadCache(options.basePath);
+  // A cache before version 3 never read the foreign keys' actions (B320):
+  // the artifact would say none, and a write whose key cascades would
+  // return what the statement saw rather than what it left.
+  if (
+    cache.cacheVersion < 3 &&
+    Object.values(cache.models).some((model) =>
+      Object.values(model.relations).some((relation) =>
+        relation.kind === 'belongsTo'
+      )
+    )
+  ) {
+    options.warn(
+      'cosmo generate: the introspection cache predates foreign-key actions — re-run `cosmo pull`, so a write whose key cascades or sets null returns the rows it left (B320)',
+    );
+  }
   if (!existsSync(entryPath)) {
     throw new UsageError(`cosmo: entry file not found: ${entryPath}`);
   }

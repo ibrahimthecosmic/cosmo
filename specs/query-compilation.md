@@ -301,6 +301,26 @@ refusal came only after the whole statement was built — 2 s for a 300,000-entr
   soft-delete rewriting `delete` → `UPDATE … SET deletedAt` unless `force`
   (`soft-delete.md`).
 - Bulk count-returning forms: one statement, `RETURNING` only the count.
+- **The database's own foreign-key actions** (B320, decided 2026-10-06). Every
+  CTE reads one snapshot, and the chain's own writes reach the projection
+  through the table overrides — but `ON DELETE CASCADE` / `SET NULL` /
+  `SET DEFAULT` and `ON UPDATE` actions run at statement end, where the
+  projection cannot see them:
+  `author.update({ data: { Posts: { delete: {} } },
+  include: { Comments: true } })`
+  returned the comment the cascade from its post had removed. The artifact
+  records the actions (`metadata.md`); a singular write whose chain deletes a
+  row an `onDelete` key references, or sets a column an `onUpdate` key follows
+  (`mutate.ts#setsOffActions`), carries its root out as text (`__row`) and the
+  runtime re-reads the returned tree in a second statement
+  (`mutate.ts#compileReread`): the root by primary key — or, when it is gone (a
+  delete, or a cascade reaching it), its image, so a deleted row is returned as
+  it was and its relations as the database now has them. Inside the caller's
+  transaction it is the next statement; outside one the two run in a transaction
+  of cosmo's own. A write that sets nothing off stays one statement. A mutation
+  stream's batched slice sets the same test, and runs such a slice row by row,
+  each row re-read. A trigger is invisible to the compiler, so what one does in
+  the same statement is still not in the returned rows.
 - **Row addressing (B120).** A write that reaches existing rows reads them in a
   `sel` CTE (the full read machinery: visibility, relation filters, i18n), then
   targets them **by primary key**, with the addressing — the unique `where`, the

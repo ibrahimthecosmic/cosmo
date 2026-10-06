@@ -142,14 +142,14 @@ test('config: wrongly-typed keys error by name', async () => {
     [{ relay: { socketBytes: 0 } }, '"relay.socketBytes"'],
     // specs/relay-ha.md keys
     [{ relay: { ha: 'yes' } }, '"relay.ha"'],
-    [{ relay: { acquireIntervalMs: 0 } }, '"relay.acquireIntervalMs"'],
-    [{ relay: { graceMs: 1.5 } }, '"relay.graceMs"'],
-    [{ relay: { takeoverGraceMs: '10s' } }, '"relay.takeoverGraceMs"'],
-    [{ relay: { stallTimeoutMs: null } }, '"relay.stallTimeoutMs"'],
+    [{ relay: { acquireInterval: 0 } }, '"relay.acquireInterval"'],
+    [{ relay: { grace: 1.5 } }, '"relay.grace"'],
+    [{ relay: { takeoverGrace: '10s' } }, '"relay.takeoverGrace"'],
+    [{ relay: { stallTimeout: null } }, '"relay.stallTimeout"'],
     [{ relay: { priority: 1.5 } }, '"relay.priority"'],
     [{ relay: { priority: 'high' } }, '"relay.priority"'],
-    [{ relay: { failbackAfterMs: -1 } }, '"relay.failbackAfterMs"'],
-    [{ relay: { failbackAfterMs: '30s' } }, '"relay.failbackAfterMs"'],
+    [{ relay: { failbackAfter: -1 } }, '"relay.failbackAfter"'],
+    [{ relay: { failbackAfter: '30s' } }, '"relay.failbackAfter"'],
   ];
   for (const [config, needle] of cases) {
     writeConfig(dir, config);
@@ -214,6 +214,15 @@ test('config: an unknown key is named at any depth, with the nearest one (B72)',
     [
       { relay: { slt: 'cosmo_relay' } },
       'unknown key "relay.slt" (did you mean "relay.slot"?)',
+    ],
+    // Renamed before 1.0 (B326): the old spelling points at the new one.
+    [
+      { relay: { stallTimeoutMs: 30000 } },
+      '"relay.stallTimeoutMs" is now "relay.stallTimeout" — duration options are bare, in milliseconds, as migrations.lockTimeout and the --stall-timeout flag are',
+    ],
+    [
+      { relay: { failbackAfterMs: 0 } },
+      '"relay.failbackAfterMs" is now "relay.failbackAfter"',
     ],
   ];
   for (const [config, needle] of cases) {

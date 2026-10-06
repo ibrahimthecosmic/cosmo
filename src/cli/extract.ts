@@ -728,6 +728,8 @@ class Extractor {
         ...(through !== undefined
           ? { through, targetPairs: cached.targetPairs }
           : {}),
+        ...(cached.onDelete === undefined ? {} : { onDelete: cached.onDelete }),
+        ...(cached.onUpdate === undefined ? {} : { onUpdate: cached.onUpdate }),
       };
     }
     return this.extractAuthoredRelation(

@@ -69,6 +69,37 @@ export interface IntrospectedForeignKey {
    * table itself, and lifted onto it by pull (backlog B115): how many of
    * its partitions declare it. */
   lifted?: { declaring: number; partitions: number };
+  /** What the database does to this table's rows when the referenced row
+   * is deleted / its key updated (B320) — only the actions that change
+   * rows; `NO ACTION` and `RESTRICT` refuse instead, and are absent. */
+  onDelete?: FkAction;
+  onUpdate?: FkAction;
+}
+
+/** A foreign-key action that changes the referencing rows (B320). */
+export type FkAction = 'cascade' | 'setNull' | 'setDefault';
+
+/** `pg_constraint.confdeltype` / `confupdtype` → the action, when it
+ * changes rows. */
+const FK_ACTIONS: Readonly<Record<string, FkAction>> = {
+  c: 'cascade',
+  n: 'setNull',
+  d: 'setDefault',
+};
+
+/** The two action codes as the introspection query returns them, made
+ * `FkAction`s (or dropped). */
+function fkActions(
+  fk: IntrospectedForeignKey & { onDelete?: string; onUpdate?: string },
+): IntrospectedForeignKey {
+  const { onDelete, onUpdate, ...rest } = fk;
+  const del = FK_ACTIONS[onDelete as string];
+  const upd = FK_ACTIONS[onUpdate as string];
+  return {
+    ...rest,
+    ...(del === undefined ? {} : { onDelete: del }),
+    ...(upd === undefined ? {} : { onUpdate: upd }),
+  };
 }
 
 export interface IntrospectedType {
@@ -265,7 +296,9 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                            AND foreign_att.attnum = fkc.confkey[s.i]
                            AND foreign_att.attnum > 0
                            AND NOT foreign_att.attisdropped
-                   )
+                   ),
+                   'onDelete', fkc.confdeltype,
+                   'onUpdate', fkc.confupdtype
                  )
                ) AS foreignKeys
         FROM pg_constraint fkc
@@ -284,7 +317,9 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                    'table', lifted.target,
                    'schema', lifted.target_schema,
                    'columns', lifted.columns,
-                   'declaring', lifted.declaring
+                   'declaring', lifted.declaring,
+                   'onDelete', lifted.on_delete,
+                   'onUpdate', lifted.on_update
                  )
                ) AS foreignKeys
         FROM (
@@ -300,6 +335,8 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                        ON foreign_att.attrelid = fkc.confrelid
                          AND foreign_att.attnum = fkc.confkey[s.i]
                  ) AS columns,
+                 fkc.confdeltype AS on_delete,
+                 fkc.confupdtype AS on_update,
                  count(DISTINCT fkc.conrelid) AS declaring
           FROM pg_inherits inh
             JOIN pg_constraint fkc
@@ -309,7 +346,7 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
             JOIN pg_class ft ON ft.oid = fkc.confrelid
             JOIN pg_namespace fn ON fn.oid = ft.relnamespace
           WHERE c.relkind = 'p' AND inh.inhparent = c.oid
-          GROUP BY 1, 2, 3
+          GROUP BY 1, 2, 3, 4, 5
         ) lifted
       ) partition_fk_info ON true
     -- Postgres reserves the pg_ prefix. This read NOT LIKE 'pg_%', whose _ is
@@ -344,7 +381,8 @@ function liftPartitionKeys(
     reads: IntrospectedTable['reads'] | null;
   },
 ): IntrospectedTable {
-  const { partitionForeignKeys, reads, ...rest } = row;
+  const { partitionForeignKeys, reads, ...raw } = row;
+  const rest = { ...raw, foreignKeys: raw.foreignKeys.map(fkActions) };
   // Null on everything but a plain view.
   const table: IntrospectedTable = reads === null ? rest : { ...rest, reads };
   const local = (fk: IntrospectedForeignKey) =>
@@ -357,7 +395,7 @@ function liftPartitionKeys(
   for (const { declaring, ...fk } of partitionForeignKeys) {
     if (own.has(local(fk)) || targets.get(local(fk))! > 1) continue;
     table.foreignKeys.push({
-      ...fk,
+      ...fkActions(fk),
       lifted: { declaring, partitions: table.partitions.length },
     });
   }

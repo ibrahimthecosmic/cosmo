@@ -21,6 +21,15 @@ export type CosmoErrorReason =
    * of these at compile time; this is the runtime's half, for callers the
    * types do not reach. */
   | 'invalid-query'
+  /** A tenant scope refused the call (specs/tenant-scopes.md): a value or a
+   * reference naming another tenant, a write that would move a row between
+   * tenants, the root client reaching a tenant-scoped model, `$scope`'s own
+   * value, `$unscoped` missing the tenant a write or selector needs. Its own
+   * reason so an app can alert on cross-tenant attempts — another tenant's
+   * id in a request is what an IDOR probe looks like (B322). A miss under a
+   * scope stays a `NotFoundError`: another tenant's row is deliberately
+   * indistinguishable from a missing one. */
+  | 'tenant-scope'
   /** `createClient`'s options, and the other configuration values: a cache
    * knob, a relay URL, `customFrom`'s sources, a `scalars` codec. */
   | 'invalid-option'

@@ -693,10 +693,10 @@ test('B22 relay', async (t) => {
               // specs/relay-ha.md, read from the file here and overridden
               // by flags in the run below.
               ha: false,
-              acquireIntervalMs: 1000,
-              graceMs: 500,
-              takeoverGraceMs: 2000,
-              stallTimeoutMs: 30000,
+              acquireInterval: 1000,
+              grace: 500,
+              takeoverGrace: 2000,
+              stallTimeout: 30000,
             },
           }),
         );

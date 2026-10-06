@@ -401,7 +401,7 @@ function checkElements(
 // ---------------------- the database clock (B286) ----------------------
 
 /** Whether `value` is the database clock on a date-family column:
- * `{ now: true }` or `{ now: { plusMs } }` (specs/mutation-payloads.md "The
+ * `{ now: true }` or `{ now: { plus } }` (specs/mutation-payloads.md "The
  * database clock"). Any other object there is still the shape refusal. */
 export function isNowOp(column: ColumnMeta, value: unknown): boolean {
   return column.decode === 'date' && plainObject(value) &&
@@ -426,7 +426,7 @@ export function nowExpr(
   return now;
 }
 
-/** `{ now: true }` / `{ now: { plusMs } }` → the server's clock, offset by a
+/** `{ now: true }` / `{ now: { plus } }` → the server's clock, offset by a
  * bound millisecond count (checked on every execution: a cache hit binds a
  * value no compile saw). `true` is shape — the cache keeps it literal. */
 function nowOp(ctx: Ctx, column: ColumnMeta, value: Rec, at: Path): Fragment {
@@ -436,7 +436,7 @@ function nowOp(ctx: Ctx, column: ColumnMeta, value: Rec, at: Path): Fragment {
       reason: 'invalid-query',
       message: `cosmo: \`${
         showPath(at)
-      }\`: the database clock is { now: true } or { now: { plusMs: <number> } }, got ${
+      }\`: the database clock is { now: true } or { now: { plus: <ms> } }, got ${
         showValue(value)
       } (specs/mutation-payloads.md)`,
     });
@@ -444,13 +444,23 @@ function nowOp(ctx: Ctx, column: ColumnMeta, value: Rec, at: Path): Fragment {
   if (Object.keys(value).some((key) => key !== 'now')) refuse();
   const now = value.now;
   if (now === true) return nowExpr(ctx, column);
+  // `plusMs` was the spelling before 1.0 (B326): inputs are bare, readings
+  // carry `Ms`. Named, so the rename is one edit.
+  if (plainObject(now) && Object.hasOwn(now as Rec, 'plusMs')) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath([...at, 'now', 'plusMs'])
+      }\` is now \`plus\` — { now: { plus: <ms> } }; duration inputs are bare, in milliseconds`,
+    });
+  }
   if (
     !plainObject(now) ||
-    Object.keys(now as Rec).some((key) => key !== 'plusMs')
+    Object.keys(now as Rec).some((key) => key !== 'plus')
   ) {
     return refuse();
   }
-  const plusAt = [...at, 'now', 'plusMs'];
+  const plusAt = [...at, 'now', 'plus'];
   const finite = (ms: unknown) => {
     if (typeof ms !== 'number' || !Number.isFinite(ms)) {
       throw new CosmoError({
@@ -462,12 +472,12 @@ function nowOp(ctx: Ctx, column: ColumnMeta, value: Rec, at: Path): Fragment {
     }
     return ms;
   };
-  finite((now as Rec).plusMs);
+  finite((now as Rec).plus);
   return nowExpr(
     ctx,
     column,
     sql`${
-      param(ctx, plusAt, (now as Rec).plusMs, { transform: finite })
+      param(ctx, plusAt, (now as Rec).plus, { transform: finite })
     }::float8 * interval '1 millisecond'`,
   );
 }

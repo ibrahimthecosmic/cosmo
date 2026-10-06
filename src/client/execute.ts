@@ -21,7 +21,12 @@ import {
   VersionConflictError,
 } from './errors.ts';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
-import type { Check, CompiledMutation, ImageColumn } from './mutate.ts';
+import {
+  type Check,
+  type CompiledMutation,
+  compileReread,
+  type ImageColumn,
+} from './mutate.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
 import { scopeReaches } from './tenancy.ts';
 import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
@@ -706,7 +711,7 @@ function markerError(
     const tenant = TENANT_MARKER.exec(wire.message);
     if (tenant !== null) {
       return new CosmoError({
-        reason: 'invalid-query',
+        reason: 'tenant-scope',
         message: `cosmo: ${op.model}.${op.verb}: ${
           tenant[1]
         } is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written (specs/tenant-scopes.md)`,
@@ -715,7 +720,7 @@ function markerError(
     const reference = REFERENCE_MARKER.exec(wire.message);
     if (reference !== null) {
       return new CosmoError({
-        reason: 'invalid-query',
+        reason: 'tenant-scope',
         message: `cosmo: ${op.model}.${op.verb}: ${
           reference[1]
         } names another tenant's ${
@@ -737,7 +742,7 @@ function markerError(
     const move = MOVE_MARKER.exec(wire.message);
     if (move !== null) {
       return new CosmoError({
-        reason: 'invalid-query',
+        reason: 'tenant-scope',
         message: `cosmo: ${op.model}.${op.verb}: ${
           move[1]
         } links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (specs/tenant-scopes.md)`,
@@ -781,7 +786,9 @@ export async function executeSingular(
   signal?: AbortSignal,
   /** A stream's row (B208): the root gone is a skip, not a NotFoundError. */
   missIsSkip = false,
-): Promise<{ row: Rec | null; images: SelfWriteImages[] }> {
+): Promise<
+  { row: Rec | null; images: SelfWriteImages[]; image?: (string | null)[] }
+> {
   const rows = await runStatement<Rec[]>(
     core,
     { ...op, write: true },
@@ -812,8 +819,34 @@ export async function executeSingular(
   }
   const plan = compiled.plan!;
   const decoded = decodeRow(plan, row);
+  // A foreign-key action ran after the projection read (B320): the caller
+  // re-reads, and the custom columns resolve there.
+  if (compiled.reread === true) {
+    return { row: decoded, images, image: row.__row as (string | null)[] };
+  }
   await runCustoms(plan, [decoded]);
   return { row: decoded, images };
+}
+
+/** The returned tree of a write that set off a foreign-key action, read
+ * again after it (B320, `mutate.ts#compileReread`) on `on` — the write's
+ * transaction. Uncached: it runs only for such writes, and its values are
+ * the row's. */
+export async function rereadSingular(
+  core: ClientCore,
+  op: Op,
+  model: RuntimeModel,
+  query: Rec,
+  on: Sql | undefined,
+  image: readonly (string | null)[],
+  signal?: AbortSignal,
+): Promise<Rec> {
+  const ctx = ctxFor(core, query, on);
+  const read = compileReread(ctx, model, query, image);
+  const rows = await runStatement<Rec[]>(core, op, read.statement, signal);
+  const row = decodeRow(read.plan, rows[0]);
+  await runCustoms(read.plan, [row]);
+  return row;
 }
 
 /** Run a many-row mutation that reads its rows back (a batched create
