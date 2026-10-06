@@ -394,6 +394,73 @@ test('wrong input is refused by name', async (t) => {
           },
         );
 
+        await t.step(
+          'a lone surrogate is refused by its path (B308)',
+          async () => {
+            const lone = 'x\uD800y';
+            const before = await sql`select count(*)::int as n from users`;
+            // A warm shape first: the hit path checks too, not just a compile.
+            await client.user.findMany({
+              where: { name: 'ok' },
+              select: { id: true },
+            });
+            await assertThrows(
+              () =>
+                client.user.findMany({
+                  where: { name: lone },
+                  select: { id: true },
+                }),
+              'cosmo: `where.name`: a string with a lone surrogate at offset 1',
+              'a filter value',
+            );
+            await assertThrows(
+              () =>
+                client.user.findMany({
+                  where: { tags: { contains: ['ok', 'a\uDC00'] } },
+                  select: { id: true },
+                }),
+              '`where.tags.contains[1]`: a string with a lone surrogate at offset 1',
+              'a list operand',
+            );
+            const data = {
+              name: 'n',
+              email: 'surrogate@example.com',
+              tags: ['ok', lone],
+              settings: { theme: 't', notifications: true },
+            };
+            await assertThrows(
+              () => client.user.create({ data, select: { id: true } }),
+              '`data.tags[1]`: a string with a lone surrogate at offset 1',
+              'a list element',
+            );
+            await assertThrows(
+              () =>
+                client.user.create({
+                  data: {
+                    ...data,
+                    tags: [],
+                    settings: {
+                      theme: 't',
+                      notifications: true,
+                      ['k\uDBFF']: 1,
+                    },
+                  },
+                  select: { id: true },
+                }),
+              '`data.settings.k\uDBFF`: a string with a lone surrogate at offset 1',
+              'a JSON key',
+            );
+            // A pair is well-formed: an emoji is no surrogate.
+            const ok = await client.user.findMany({
+              where: { name: '\u{1F600}' },
+              select: { id: true },
+            });
+            assertSame(ok, [], 'a surrogate pair binds');
+            const after = await sql`select count(*)::int as n from users`;
+            assertSame(after, before, 'nothing written');
+          },
+        );
+
         await t.step('a filter nested 10,000 deep (B136)', async () => {
           let where: Loose = { id: 1 };
           for (let level = 0; level < 10_000; level++) where = { AND: [where] };

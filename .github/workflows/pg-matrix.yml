@@ -21,6 +21,8 @@ on:
     paths:
       - .github/workflows/pg-matrix.yml
       - .github/start-postgres.sh
+      - .github/start-standby.sh
+      - src/client/replicas.ts
       - package.json
       - pnpm-lock.yaml
       - src/cli/introspect.ts
@@ -71,6 +73,8 @@ jobs:
 
       - name: Start Postgres ${{ matrix.major }} + PostGIS
         run: .github/start-postgres.sh ${{ matrix.image }}
+      - name: Start a standby
+        run: .github/start-standby.sh ${{ matrix.image }}
 
       # The Deno suite without the coverage gate: coverage is a property of the
       # source, measured once on 18 in ci.yml.
@@ -82,4 +86,7 @@ jobs:
         run: docker logs "$PG_NAME"
       - name: Remove Postgres
         if: always() && env.PG_NAME != ''
-        run: docker rm -f "$PG_NAME"
+        run: |
+          docker rm -f -v "$PG_NAME-standby" >/dev/null 2>&1 || true
+          docker rm -f "$PG_NAME"
+          docker network rm "$PG_NAME-net" >/dev/null 2>&1 || true

@@ -94,6 +94,7 @@ import type {
   Int8Range,
   Json,
   JsonOperators,
+  JsonPure,
   JsonShape,
   ModelCustomConfig,
   ModelEntry,
@@ -8048,3 +8049,67 @@ type _now1 = Expect<
     Date | DbNow | undefined
   >
 >;
+
+// ---------------- B307: JSON patch paths as segment lists ----------------
+// A key holding a dot (a domain, an email, a `com.example.flag` setting)
+// has no dotted spelling — split on every dot it would land at { a: { b } }
+// — so it is reached by a segment list; so is a key that looks like a
+// number, which the dotted spelling takes for an array index. An optional
+// number-like key satisfies JsonPure (it failed TS2344 through the number
+// index signature).
+interface PatchPaths {
+  id: number;
+  flags: Json<{
+    'com.example.flag'?: boolean;
+    plain: { deep: string; 'a.b': number };
+    codes?: { '404'?: string };
+    list: { name: string }[];
+  }>;
+}
+const _pp1: UpdatePayload<PatchPaths> = {
+  flags: {
+    patch: [
+      { path: ['com.example.flag'], value: true },
+      { path: ['plain', 'a.b'], value: 1 },
+      { path: ['codes', '404'], value: 'not found' },
+      { path: ['list', 0, 'name'], value: 'x' },
+      { path: ['list', 0], value: { name: 'y' } },
+      { path: '.plain.deep', value: 'still dotted' },
+      { path: '.list.0.name', value: 'an index' },
+    ],
+  },
+};
+const _pp2: UpdatePayload<PatchPaths> = {
+  // @ts-expect-error a key with a dot has no dotted spelling
+  flags: { patch: [{ path: '.com.example.flag', value: true }] },
+};
+const _pp3: UpdatePayload<PatchPaths> = {
+  // @ts-expect-error nor does a path through one
+  flags: { patch: [{ path: '.plain.a.b', value: 1 }] },
+};
+const _pp4: UpdatePayload<PatchPaths> = {
+  // @ts-expect-error a number-like key is spelled as a segment list
+  flags: { patch: [{ path: '.codes.404', value: 'x' }] },
+};
+const _pp5: UpdatePayload<PatchPaths> = {
+  // @ts-expect-error the value is typed against the list's path too
+  flags: { patch: [{ path: ['plain', 'a.b'], value: 'one' }] },
+};
+const _pp6: UpdatePayload<PatchPaths> = {
+  // @ts-expect-error an array index is a number in the list form
+  flags: { patch: [{ path: ['list', '0', 'name'], value: 'x' }] },
+};
+const _pp7: UpdatePayload<PatchPaths> = {
+  // @ts-expect-error unknown segments don't exist as a type
+  flags: { patch: [{ path: ['nope'], value: 1 }] },
+};
+type _pp8 = Expect<Eq<{ '404'?: string } extends JsonPure ? 1 : 0, 1>>;
+
+// ---------------- B303: subscribe.every ----------------
+// A live query over the clock re-runs on an interval too; the knob is a
+// number of milliseconds on every subscribing surface.
+void client.comment.count({ subscribe: { every: 5_000 } });
+void client.comment.findMany({ subscribe: { every: 1_000, throttle: 50 } });
+void client.comment.findOne({ where: { id: 1 }, subscribe: { every: 1 } });
+// @ts-expect-error the interval is milliseconds, a number
+void client.comment.count({ subscribe: { every: '5s' } });

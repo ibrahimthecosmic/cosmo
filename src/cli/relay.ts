@@ -41,6 +41,13 @@ import type { Parser } from '../client/wire.ts';
 import { STARTUP_PARAMETERS } from '../client/settings.ts';
 import { type Listener, serve } from '../runtime/serve.ts';
 import { onTerminate } from '../runtime/env.ts';
+import {
+  clearInterval,
+  clearTimeout,
+  monotonicNow,
+  setInterval,
+  setTimeout,
+} from '../runtime/timers.ts';
 
 export const RELAY_DEFAULTS = {
   listen: '127.0.0.1:7433',
@@ -323,7 +330,7 @@ class Supervisor {
     this.attemptTimeout = Math.max(2000, this.acquireInterval * 3);
     this.loop = new PollLoop(
       () => this.poll(),
-      () => Math.max(this.acquireInterval, this.holdUntil - Date.now()),
+      () => Math.max(this.acquireInterval, this.holdUntil - monotonicNow()),
     );
     this.priority = relay.priority;
     this.tag = slotTag(options.slot);
@@ -446,7 +453,7 @@ class Supervisor {
           this.self(),
           seen.peers,
           seen.activePid !== null,
-          Date.now(),
+          monotonicNow(),
           this.timing,
           this.clock,
         );
@@ -492,6 +499,7 @@ class Supervisor {
         (error: Error) => this.down(error),
         this.options.temporary ? undefined : { slot: this.options.slot },
       );
+      this.relay.streamQuiet = () => handle.quietMs;
       const watermark = setInterval(() => {
         if (handle.position !== null) this.relay.advance(handle.position);
       }, this.options.positionDelayMs ?? 5000);
@@ -576,7 +584,7 @@ class Supervisor {
         this.self(),
         seen.peers,
         true,
-        Date.now(),
+        monotonicNow(),
         this.timing,
         this.clock,
       );
@@ -663,7 +671,7 @@ class Supervisor {
     // sequencing can time. Refusing it is what a standby's answer is.
     if (this.stream === undefined) return false;
     // deno-coverage-ignore-stop
-    this.holdUntil = Date.now() + this.stepDownHold;
+    this.holdUntil = monotonicNow() + this.stepDownHold;
     this.options.log(
       `cosmo relay: ${reason} — handing the slot over, leaving it alone for ${
         Math.round(this.stepDownHold / 1000)

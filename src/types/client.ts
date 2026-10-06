@@ -1534,6 +1534,10 @@ export type ReplicaMetrics = {
   /** Reads that hit a connection-level failure and were retried on the
    * primary. */
   failovers: number;
+  /** Reads a standby cancelled on a conflict with recovery (replay needed
+   * rows or a lock they held), each retried on the primary; the node stays
+   * in service (B304). */
+  conflicts: number;
   /** Live refreshes that waited for a replica to replay past their cause. */
   lsnWaits: number;
   /** Total ms spent in those waits. */
@@ -1546,7 +1550,11 @@ export type ReplicaMetrics = {
   nodes: readonly {
     reads: number;
     failovers: number;
+    conflicts: number;
     parked: boolean;
+    /** Out of recovery and not the primary — a standby promoted beside it
+     * (B301): no read goes there until it is a standby again. */
+    diverged: boolean;
     pool: PoolMetrics;
   }[];
 };
@@ -1622,7 +1630,7 @@ export type SchemaDifference = {
 };
 
 /** `client.$metrics()`: cumulative counters since `createClient`, plus the
- * instantaneous `subscriptions`, `cache.size` and `lagMs`. */
+ * instantaneous `subscriptions`, `cache.size`, `lagMs` and `quietMs`. */
 export type Metrics = {
   /** `totalMs` sums the statements' `durationMs` (time on the connection),
    * `queuedMs` their waits before it. */
@@ -1725,8 +1733,15 @@ export type Metrics = {
      * first per live query is printed; all are counted. */
     unheardErrors: number;
     /** now − commit time of the last consumed transaction; `null` before
-     * the first. */
+     * the first. It holds its value between transactions, so it cannot tell
+     * a stalled stream from an idle one (that is `quietMs`), and it compares
+     * the host clock with the server's, so clock skew reads as lag. */
     lagMs: number | null;
+    /** Milliseconds since the stream (in relay mode, the relay connection)
+     * last delivered anything, keepalives and heartbeats included; `null`
+     * before one is established (B306). An idle stream's keepalives keep
+     * it low; a stalled stream's grows. */
+    quietMs: number | null;
     /** Relay-mode counters (specs/relay.md "The client in relay mode");
      * `null` when the client streams from its own slot. */
     relay: {

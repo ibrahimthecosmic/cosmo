@@ -183,6 +183,56 @@ export function jsonUnserializable(
   return undefined;
 }
 
+// ---------------------- ill-formed strings (B308) ----------------------
+
+/** The first lone surrogate in `value` — a string, or one inside a list or
+ * a JSON document, keys included — as its path below `at` and its UTF-16
+ * offset. A JS string can hold one (a request body cut mid-character);
+ * Postgres cannot: a text column stored it as U+FFFD, silently, after which
+ * a filter with the same string matched a row holding a different one, and
+ * `jsonb` refused it as a causeless 22P02. */
+export function illFormedAt(
+  value: unknown,
+  at: readonly (string | number)[] = [],
+): { at: (string | number)[]; offset: number } | undefined {
+  if (typeof value === 'string') {
+    return value.isWellFormed()
+      ? undefined
+      : { at: [...at], offset: surrogateOffset(value) };
+  }
+  if (
+    typeof value !== 'object' || value === null || value instanceof Date ||
+    value instanceof Uint8Array
+  ) return undefined;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      const found = illFormedAt(value[index], [...at, index]);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  for (const key in value) {
+    if (!key.isWellFormed()) {
+      return { at: [...at, key], offset: surrogateOffset(key) };
+    }
+    const found = illFormedAt((value as Record<string, unknown>)[key], [
+      ...at,
+      key,
+    ]);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/** The code-unit offset of the first lone surrogate: a high one with no
+ * low after it, or a low one with no high before it. */
+function surrogateOffset(text: string): number {
+  return text.search(LONE_SURROGATE);
+}
+
+const LONE_SURROGATE =
+  /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
 // ---------------------- zone-free dates (B138) ----------------------
 
 const TEXT_OID = 25;

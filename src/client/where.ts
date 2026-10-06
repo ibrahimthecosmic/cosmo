@@ -517,6 +517,25 @@ function textCompare(operator: string): OpBuilder {
   );
 }
 
+/** `op` refused on a column under a nondeterministic collation (B309):
+ * Postgres has no `ILIKE` there ("nondeterministic collations are not
+ * supported for ILIKE", a bare 0A000) on any version. The artifact records
+ * the collation, so the refusal comes first and names what works. `LIKE`
+ * stays the server's to judge: PG 18 runs it, 13–17 refuse it. */
+function caseFolding(op: OpBuilder): OpBuilder {
+  return (env, value, at) => {
+    if (env.column.nondeterministic === true) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${
+          subjectAt(env.ctx, env.model, at)
+        } is a case-insensitive pattern operator, and the column's collation is nondeterministic — Postgres has no ILIKE under one. \`eq\` already compares under the column's collation (case-insensitively, for a case-insensitive one); for another comparison, write it with $sql and an explicit COLLATE (docs/querying.md)`,
+      });
+    }
+    return op(env, value, at);
+  };
+}
+
 const stringOps: Roster = {
   ...identityOps,
   lt: textCompare('<'),
@@ -551,30 +570,30 @@ const stringOps: Roster = {
   // Case-insensitive equality (B217): the same `ilike` over the escaped
   // value with no wildcard around it, so the collation and the case folding
   // are `iContains`'s own — and an input of `%` matches only `%`.
-  iEq: textOp(
+  iEq: caseFolding(textOp(
     (env, operand) => env.ctx.sql`lower(${env.expr}) = lower(${operand})`,
     (env, value, at) =>
       env.ctx.sql`${env.expr} ilike ${
         param(env.ctx, at, value, { transform: likeExact })
       }`,
-  ),
-  iContains: textOp(
+  )),
+  iContains: caseFolding(textOp(
     (env, operand) =>
       env.ctx.sql`strpos(lower(${env.expr}), lower(${operand})) > 0`,
     (env, value, at) =>
       env.ctx.sql`${env.expr} ilike ${
         param(env.ctx, at, value, { transform: likeContains })
       }`,
-  ),
-  iStartsWith: textOp(
+  )),
+  iStartsWith: caseFolding(textOp(
     (env, operand) =>
       env.ctx.sql`starts_with(lower(${env.expr}), lower(${operand}))`,
     (env, value, at) =>
       env.ctx.sql`${env.expr} ilike ${
         param(env.ctx, at, value, { transform: likeStartsWith })
       }`,
-  ),
-  iEndsWith: textOp(
+  )),
+  iEndsWith: caseFolding(textOp(
     (env, operand) =>
       env.ctx
         .sql`right(lower(${env.expr}), char_length(${operand})) = lower(${operand})`,
@@ -582,17 +601,17 @@ const stringOps: Roster = {
       env.ctx.sql`${env.expr} ilike ${
         param(env.ctx, at, value, { transform: likeEndsWith })
       }`,
-  ),
+  )),
   like: textOp(
     (env, operand) => env.ctx.sql`${env.expr} like ${operand}`,
     (env, value, at) =>
       env.ctx.sql`${env.expr} like ${param(env.ctx, at, value)}`,
   ),
-  iLike: textOp(
+  iLike: caseFolding(textOp(
     (env, operand) => env.ctx.sql`${env.expr} ilike ${operand}`,
     (env, value, at) =>
       env.ctx.sql`${env.expr} ilike ${param(env.ctx, at, value)}`,
-  ),
+  )),
   similarTo: textOp(
     (env, operand) => env.ctx.sql`${env.expr} similar to ${operand}`,
     (env, value, at) =>

@@ -80,7 +80,13 @@ Four things end an entry's life:
   to wait out, because nothing is going to re-read it.
 - **Your own write, at commit.** A mutation through this client marks its own
   rows before replication delivers the copy, so read-your-writes holds.
-- **The TTL.** The ceiling.
+- **The TTL.** The ceiling. It is also the only thing that ends an entry over a
+  query whose answer moves with the clock rather than with writes — a view
+  defined over `now()`, a `CustomSql` column such as `run_at <= now()` — so such
+  an entry is served stale for up to `ttl`. Leave those models out of `models`,
+  or give them a TTL you can live with. (A `$sql` fragment never caches, so a
+  `now()` there is safe.) The TTL runs on the monotonic clock, and on the wall
+  clock too, whichever ends first: a host clock stepped back cannot stretch it.
 - **Doubt.** If the replication stream drops, resets, or loses history, the
   whole store is emptied and nothing is admitted until the stream is healthy
   again. Reads keep working; they just run.

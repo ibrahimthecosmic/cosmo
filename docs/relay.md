@@ -428,7 +428,9 @@ Every endpoint takes the token as `Authorization: Bearer <token>`.
   slot to a higher priority), `deferrals` (polls on which it left a free slot to
   a better-placed peer), `promotions`, `demotions`, `stalls`, `transactions`,
   `frames`, `bytesOut`, `connections`, `disconnects` by reason (`closed`,
-  `protocol`, `backlog`, `shutdown`, `failover`), `outages`, `lagMs`, `replay`
+  `protocol`, `backlog`, `shutdown`, `failover`), `outages`, `lagMs`, `quietMs`
+  (since its replication stream last delivered anything, keepalives included —
+  the stall signal, where `lagMs` holds between transactions), `replay`
   (`bytes`, `frames`, `baseLsn`, `floorLsn`, `headLsn`), `watched` (the tables
   being decoded, with how many connections watch each) and `clients` (per
   connection: `watched`, `backlogBytes`, `sinceLsn`, `sentLsn`, `connectedAt`).

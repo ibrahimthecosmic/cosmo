@@ -229,6 +229,7 @@ const named = createClient({
   onWarning(warning) {
     // code: 'read-cache-disabled' | 'replica-identity-drift' | 'membership-cap'
     //     | 'unheard-live-error' | 'open-transactions' | 'relay-matching-declined'
+    //     | 'replica-diverged'
     // message: the line the default prints; client: 'orders'; error, when one caused it
     console.warn(
       JSON.stringify({ code: warning.code, client: warning.client }),
@@ -293,6 +294,7 @@ m.live.outages; // replication stream losses
 m.live.setupFailures; // streams refused for a setting or grant (wal_level, REPLICATION, no publication)
 m.live.unheardErrors; // `error` events no listener heard (the first per live query is printed)
 m.live.lagMs; // now − commit time of the last consumed transaction; null before the first
+m.live.quietMs; // ms since the stream last delivered anything, keepalives included
 m.live.relay; // relay mode only, else null: { reconnects, resumed, resets, url, failovers, stalls, framesIn, positionLsn }
 ```
 
@@ -310,8 +312,16 @@ commit, and in `transactions.commitErrors`.
 Two ratios are worth watching on a live-query deployment: `rides / refreshes`
 (how much the share groups save) and `suppressed / refreshes` (how often an
 invalidation cost a query but not a render — high values point at predicates the
-index cannot see, see [live queries](live-queries.md)). `lagMs` growing while
-`transactions` stands still means the stream is stalled.
+index cannot see, see [live queries](live-queries.md)).
+
+For a stalled stream, watch `quietMs`, not `lagMs`. `lagMs` is set only when a
+transaction is consumed, so it holds its last value on a stalled stream exactly
+as on an idle one — and it is the host's clock minus the server's, so clock skew
+reads as lag. `quietMs` counts from the last thing the stream delivered,
+keepalives included: an idle healthy stream's keepalives keep it under about 10
+s (the driver asks for one every 10 s by default), while a stalled one's climbs
+until the driver replaces the stream at 30 s, which `outages` then counts. In
+relay mode it times the relay connection, heartbeats included.
 
 Exporting is the application's few lines:
 
@@ -327,6 +337,7 @@ setInterval(() => {
         : statements.totalMs / statements.count,
       live_subs: live.subscriptions,
       live_lag_ms: live.lagMs,
+      live_quiet_ms: live.quietMs,
     }),
   );
 }, 10_000).unref();

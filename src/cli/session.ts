@@ -10,6 +10,7 @@ import {
   watchSignals,
 } from '../runtime/env.ts';
 import { CliError } from './config.ts';
+import { clearTimeout, setTimeout } from '../runtime/timers.ts';
 
 /** cosmo's first key in the two-key advisory-lock form (`'cosm'`): a lock of
  * cosmo's never meets an application's one-key locks, and the second key
@@ -186,6 +187,6 @@ export async function sessionLock(
   );
   waiting(pids as string);
   while (!await attempt()) {
-    await new Promise((resolve) => setTimeout(resolve, pollMs));
+    await new Promise<void>((resolve) => setTimeout(resolve, pollMs));
   }
 }

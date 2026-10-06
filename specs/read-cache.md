@@ -25,7 +25,13 @@ throws the entry away when it is.
 `ttl` is the ceiling, not the contract. In normal operation an entry's staleness
 is one replication lag, not one TTL; the TTL bounds only what invalidation could
 not prove — the window before the transport is live, a read the admission rule
-refused to vouch for, an entry nobody ever read again.
+refused to vouch for, an entry nobody ever read again — and what invalidation
+cannot see at all: an answer that moves with the clock (a view over `now()`, a
+`CustomSql` reading it), which no write marks (B303; a `$sql` read never
+caches). The TTL is measured on both clocks and ends on whichever says so first
+(B305): the monotonic one, so a host clock stepped back cannot stretch it, and
+the wall one, so an entry still ages while the host is suspended (when Linux's
+monotonic clock stops).
 
 It is **opt-in per model**, per client:
 

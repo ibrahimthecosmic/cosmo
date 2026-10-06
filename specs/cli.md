@@ -671,6 +671,12 @@ like any durable slot.
 - **Views/matviews**: emitted with `View`/`MaterializedView` brands;
   updatable-view detection is not attempted (all views read-only, per
   `views.md`).
+- **A database encoding other than UTF-8** (B310): the server converts a
+  statement's whole text to the database encoding, comments included, so one em
+  dash in the introspection query's comments failed every `pull` on a LATIN1
+  database (22P05). Every statement cosmo writes — the CLI's and the client's,
+  and the file `migrate new` scaffolds — is ASCII, held by
+  `tests/unit/ascii_sql_test.ts`; `pull` on a LATIN1 database is an e2e step.
 
 ## Interactions
 

@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       postgres:
-        specifier: github:ibrahimthecosmic/postgres#v3.8.13
-        version: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/184078a868bbb76da06381bedd57f85ddf5afa5b
+        specifier: github:ibrahimthecosmic/postgres#v3.8.14
+        version: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/38ff0b711ec9c80c7181ce36dff683485b8192f1
       tseep:
         specifier: ^1.3.1
         version: 1.3.1
@@ -24,28 +24,47 @@ importers:
         specifier: ^8.21.3
         version: 8.21.3
     devDependencies:
+      '@sinonjs/fake-timers':
+        specifier: ^15.4.0
+        version: 15.4.0
       '@types/node':
         specifier: ^26.1.1
         version: 26.1.1
+      '@types/sinonjs__fake-timers':
+        specifier: ^15.0.1
+        version: 15.0.1
       '@types/ws':
         specifier: ^8.18.1
         version: 8.18.1
 
 packages:
 
+  '@sinonjs/commons@3.0.1':
+    resolution: {integrity: sha512-K3mCHKQ9sVh8o1C9cxkwxaOmXoAMlDxC1mYyHrjqOWEcBjYr76t96zL2zlj5dUGZ3HSw240X1qgH3Mjf1yJWpQ==}
+
+  '@sinonjs/fake-timers@15.4.0':
+    resolution: {integrity: sha512-DsG+8/LscQIQg68J6Ef3dv10u6nVyetYn923s3/sus5eaGfTo1of5WMZSLf0UJc9KDuKPilPH0UDJCjvNbDNCA==}
+
   '@types/node@26.1.1':
     resolution: {integrity: sha512-nxAkRSVkN1Y0JC1W8ky/fTfkGsMmcrRsbx+3XoZE+rMOX71kLYTV7fLXpqud1GpbpP5TuffXFqfX7fH2GgZREw==}
+
+  '@types/sinonjs__fake-timers@15.0.1':
+    resolution: {integrity: sha512-Ko2tjWJq8oozHzHV+reuvS5KYIRAokHnGbDwGh/J64LntgpbuylF74ipEL24HCyRjf9FOlBiBHWBR1RlVKsI1w==}
 
   '@types/ws@8.18.1':
     resolution: {integrity: sha512-ThVF6DCVhA8kUGy+aazFQ4kXQ7E1Ty7A3ypFOe0IcJV8O/M511G99AW24irKrW56Wt44yG9+ij8FaqoBGkuBXg==}
 
-  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/184078a868bbb76da06381bedd57f85ddf5afa5b:
-    resolution: {gitHosted: true, integrity: sha512-eCQxYGUNbS9tpwKP9u/SJ77KGBr8M0l7jzOGyWsGegnIeJEEdxz+o9kWrmApoqstyDXYWBFmE0KWCK1v5ULk8A==, tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/184078a868bbb76da06381bedd57f85ddf5afa5b}
-    version: 3.8.13
+  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/38ff0b711ec9c80c7181ce36dff683485b8192f1:
+    resolution: {gitHosted: true, integrity: sha512-EegW/Euzzn4qiQIHAtlJCx4kdV5dc7GB/gjlM/4q9g9ymDOaPWoLl7J0uQvn991yZOYtIBEjTB7i+2k8eyOEPg==, tarball: https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/38ff0b711ec9c80c7181ce36dff683485b8192f1}
+    version: 3.8.14
     engines: {node: '>=12'}
 
   tseep@1.3.1:
     resolution: {integrity: sha512-ZPtfk1tQnZVyr7BPtbJ93qaAh2lZuIOpTMjhrYa4XctT8xe7t4SAW9LIxrySDuYMsfNNayE51E/WNGrNVgVicQ==}
+
+  type-detect@4.0.8:
+    resolution: {integrity: sha512-0fr/mIH1dlO+x7TlcMy+bIDqKPsw/70tVyeHW787goQjhmqaZe10uwLujubK9q9Lg6Fiho1KUKDYz0Z7k7g5/g==}
+    engines: {node: '>=4'}
 
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
@@ -73,17 +92,29 @@ packages:
 
 snapshots:
 
+  '@sinonjs/commons@3.0.1':
+    dependencies:
+      type-detect: 4.0.8
+
+  '@sinonjs/fake-timers@15.4.0':
+    dependencies:
+      '@sinonjs/commons': 3.0.1
+
   '@types/node@26.1.1':
     dependencies:
       undici-types: 8.3.0
+
+  '@types/sinonjs__fake-timers@15.0.1': {}
 
   '@types/ws@8.18.1':
     dependencies:
       '@types/node': 26.1.1
 
-  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/184078a868bbb76da06381bedd57f85ddf5afa5b: {}
+  postgres@https://codeload.github.com/ibrahimthecosmic/postgres/tar.gz/38ff0b711ec9c80c7181ce36dff683485b8192f1: {}
 
   tseep@1.3.1: {}
+
+  type-detect@4.0.8: {}
 
   typescript@5.9.3: {}
 

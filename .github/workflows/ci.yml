@@ -84,6 +84,10 @@ jobs:
       # (backlog B82); 13-17 run in pg-matrix.yml (B83).
       - name: Start Postgres 18 + PostGIS
         run: .github/start-postgres.sh 18-3.6
+      # A streaming standby of it, for the read-replica e2e
+      # (tests/integration/standby_test.ts; backlog B299).
+      - name: Start a standby
+        run: .github/start-standby.sh 18-3.6
 
       - name: Test with coverage gate
         run: deno task test:coverage
@@ -109,7 +113,10 @@ jobs:
         run: docker logs "$PG_NAME"
       - name: Remove Postgres
         if: always() && env.PG_NAME != ''
-        run: docker rm -f "$PG_NAME"
+        run: |
+          docker rm -f -v "$PG_NAME-standby" >/dev/null 2>&1 || true
+          docker rm -f "$PG_NAME"
+          docker network rm "$PG_NAME-net" >/dev/null 2>&1 || true
 
   e2e-node:
     name: e2e on Node
@@ -135,6 +142,10 @@ jobs:
       # (backlog B82). 13-17 run in pg-matrix.yml (B83).
       - name: Start Postgres 18 + PostGIS
         run: .github/start-postgres.sh 18-3.6
+      # A streaming standby of it, for the read-replica e2e
+      # (tests/integration/standby_test.ts; backlog B299).
+      - name: Start a standby
+        run: .github/start-standby.sh 18-3.6
 
       # `node --test` over the same files, type-stripping the source directly
       # (src/ is erasable-syntax-only; tsc pins that with erasableSyntaxOnly).
@@ -155,7 +166,10 @@ jobs:
         run: docker logs "$PG_NAME"
       - name: Remove Postgres
         if: always() && env.PG_NAME != ''
-        run: docker rm -f "$PG_NAME"
+        run: |
+          docker rm -f -v "$PG_NAME-standby" >/dev/null 2>&1 || true
+          docker rm -f "$PG_NAME"
+          docker network rm "$PG_NAME-net" >/dev/null 2>&1 || true
 
   bun:
     name: unit suite on Bun

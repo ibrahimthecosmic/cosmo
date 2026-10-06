@@ -110,9 +110,14 @@ test('read replicas: routing, failover, $primary and the LSN barrier', async (t)
           [2, 1],
           'per node',
         );
+        // One connection for the reads, and — beside the first — one for
+        // the node's identity check (B301), which runs concurrently.
         assertSame(
-          metrics.replicas.nodes.map((n: Loose) => [n.pool.max, n.pool.open]),
-          [[10, 1], [10, 1]],
+          metrics.replicas.nodes.map((n: Loose) => [
+            n.pool.max,
+            n.pool.open >= 1 && n.pool.open <= 2,
+          ]),
+          [[10, true], [10, true]],
           'each node reports its own pool',
         );
       });

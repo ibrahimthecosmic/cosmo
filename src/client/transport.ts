@@ -71,6 +71,10 @@ export interface Transport {
   register?(sub: number, tables: WireRegistration): Promise<void> | null;
   /** The subscription is gone. */
   deregister?(sub: number): void;
+  /** Milliseconds since the stream last delivered anything, keepalives and
+   * heartbeats included (B306), on the monotonic clock; null before it is
+   * first established. */
+  quietMs(): number | null;
   stop(): void;
 }
 
@@ -185,6 +189,13 @@ export class DirectTransport implements Transport {
    * next change on — nothing to send, nothing to wait for. */
   watch(): null {
     return null;
+  }
+
+  /** The fork's clock (v3.8.14's `quietMs`): data and keepalives reset it,
+   * and the fork's watchdog asks for a keepalive every third of
+   * `subscribe_timeout`, so a healthy idle stream stays under ~10 s. */
+  quietMs(): number | null {
+    return this.handle?.quietMs ?? null;
   }
 
   stop(): void {

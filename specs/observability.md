@@ -193,6 +193,7 @@ const m = client.$metrics();
     setupFailures: number;   // stream setups refused for a setting or grant (B153)
     unheardErrors: number;   // `error` emits no listener heard; the first per query is printed
     lagMs: number | null;    // now − commit time of the last consumed transaction
+    quietMs: number | null;  // since the stream last delivered anything (B306)
     relay: {                 // relay mode only (relay.md); null on a direct stream
       reconnects: number;    // relay connections re-established after the first
       resumed: number;       // reconnects the relay resumed from its replay buffer
@@ -235,13 +236,24 @@ busy connection is not waiting: it has its connection, and its wait shows in
 `queuedMs`. A caller-supplied `Sql` reports its own pool. Each
 `replicas.nodes[i]` carries the same `pool` for its replica.
 
-Counters are cumulative since `createClient`; `subscriptions`, `cache.size` and
-`lagMs` are instantaneous. `cache` is `null` when the statement cache is off.
-`lagMs` is computed from the fork's `TransactionInfo.date` (the commit
-timestamp) at the moment the transaction's marks were placed; it is `null` until
-the first transaction is consumed and stays at its last value between
-transactions (an idle stream has no lag to report). The snapshot is a fresh
-object; mutating it changes nothing.
+Counters are cumulative since `createClient`; `subscriptions`, `cache.size`,
+`lagMs` and `quietMs` are instantaneous. `cache` is `null` when the statement
+cache is off. `lagMs` is computed from the fork's `TransactionInfo.date` (the
+commit timestamp) at the moment the transaction's marks were placed; it is
+`null` until the first transaction is consumed and stays at its last value
+between transactions (an idle stream has no lag to report). So it cannot tell a
+stalled stream from an idle one — both consume nothing — and, as host clock
+minus the server's, it carries clock skew (negative when the host runs behind).
+`quietMs` is the stall signal (B306): milliseconds since the stream last
+delivered anything, keepalives included, on the monotonic clock — the fork's
+`SubscriptionHandle.quietMs` (v3.8.14) on a direct stream, the relay
+connection's last frame (its heartbeats included) in relay mode; `null` before a
+stream is established and after `$disconnect`. The fork's watchdog asks the
+walsender for a keepalive every third of `subscribe_timeout` (30 s by default),
+so a healthy idle stream stays under ~10 s; one growing past that is stalled,
+and the watchdog replaces it at `subscribe_timeout`. A `cosmo relay`'s own
+`metrics()` carries the same `quietMs` for its replication stream (`null` while
+standing by). The snapshot is a fresh object; mutating it changes nothing.
 
 ### Server notices
 
@@ -265,10 +277,10 @@ a hook that wants them takes the option.
 The client's own warnings (B269) go through one function (`client/warnings.ts`):
 each has a stable `code` (`CosmoWarningCode`: `read-cache-disabled`,
 `replica-identity-drift`, `membership-cap`, `unheard-live-error`,
-`open-transactions`, `relay-matching-declined`), a `message` — the line the
-default prints, headed `cosmo:` or, on a client created with `name`,
-`cosmo [<name>]:` — the client's `name`, and the `error` behind it when there is
-one. `onWarning` receives them; without it each is one line on stderr
+`open-transactions`, `relay-matching-declined`, `replica-diverged`), a `message`
+— the line the default prints, headed `cosmo:` or, on a client created with
+`name`, `cosmo [<name>]:` — the client's `name`, and the `error` behind it when
+there is one. `onWarning` receives them; without it each is one line on stderr
 (`console.error` for the two that report a failure — `unheard-live-error`,
 `open-transactions` — `console.warn` for the rest). The default `onNotice` line
 carries the same head, and every `QueryEvent` carries the name as `client`

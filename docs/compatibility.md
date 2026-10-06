@@ -311,6 +311,7 @@ HiddenTag
 I18nLang
 IfStrictNullChecks
 IntervalTag
+JsonPathSegment
 JsonShape
 JsonTag
 JsonUpdate

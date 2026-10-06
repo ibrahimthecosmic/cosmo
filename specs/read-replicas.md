@@ -15,8 +15,9 @@ replayed the change that triggered the refresh would emit the **old** rows and
 then sit quiet — the silent staleness `subscription-index.md` treats as the
 worst failure available to this codebase. So a live refresh reads a standby only
 when cosmo can prove that standby has replayed past the commit that marked it:
-the fork reports each transaction's commit LSN (`TransactionInfo.lsn`), and
-`pg_last_wal_replay_lsn()` on the standby says what it has replayed.
+the fork reports where each transaction's commit record ends
+(`TransactionInfo.end`), and `pg_last_wal_replay_lsn()` on the standby says what
+it has replayed.
 
 ## Goals
 
@@ -71,9 +72,11 @@ the fork reports each transaction's commit LSN (`TransactionInfo.lsn`), and
   to the primary would need a session-wide LSN watermark and would make the
   replicas useless for exactly the workload that has writes in it. `$primary` is
   explicit.
-- **No standby-only failover, no promotion detection.** A promoted standby is
-  still a perfectly good read target; cosmo keeps reading it and simply stops
-  treating it as LSN-provable (see "A replica that is not in recovery").
+- **No standby-only failover.** cosmo never promotes anything or redirects
+  writes. It does notice a promoted standby (B301, reopening the earlier "no
+  promotion detection" non-goal): one that turns out to be the primary under
+  another name keeps serving reads, one promoted _beside_ the live primary is
+  parked (see "A replica that is not in recovery").
 
 ## Type surface
 
@@ -182,9 +185,22 @@ ms.
   so without this shape a replica going down mid-read would stop failing over.
 - Every other server answer is excluded: a `PostgresError` (and the cosmo class
   `errors.md` maps it to) carries a five-character SQLSTATE and no `syscall`.
-- **A server error never fails over.** A syntax error, a permission error, a
-  statement timeout is the same on every node; retrying it on the primary buys a
-  second failure and hides which node answered.
+- **A server error never fails over** — with one exception, below. A syntax
+  error, a permission error, a statement timeout is the same on every node;
+  retrying it on the primary buys a second failure and hides which node
+  answered.
+- **A recovery conflict fails over (B304).** A standby cancels a read when
+  replay needs what the read holds — rows a `VACUUM` on the primary removed
+  under its snapshot, a lock an `ALTER` needs — after
+  `max_standby_streaming_delay`: 40001 or 40P01 "canceling statement due to
+  conflict with recovery", or 57P04 when its database was dropped. That answer
+  belongs to the node, not the statement (the primary would have answered), so
+  the statement is retried once on the primary and counted as `conflicts`
+  (top-level and per node). The node is **not** parked: the conflict was the
+  statement's, not the node's health. Where no retry is possible (a stream past
+  its first row) the error is still a `ConcurrencyError` (retryable), worded as
+  the conflict it is — "a standby cancelled the read on a conflict with
+  recovery" — not as a transaction's serialization failure.
 - A parked replica is skipped by selection until its cooldown elapses, then
   becomes eligible again with no probe — the next read is the probe, and a
   failure parks it afresh.
@@ -197,10 +213,21 @@ ms.
 
 ## Live refreshes
 
-Each stale mark that came from the replication stream carries its transaction's
-commit LSN beside the xid it already carries (`subscriptions.md` "Redundant
-marks"). The `Marks` set tracks the maximum, and that maximum is the refresh's
-**read barrier**.
+Each stale mark that came from the replication stream carries the **end** of its
+transaction's commit record beside the xid it already carries
+(`subscriptions.md` "Redundant marks"). The `Marks` set tracks the maximum, and
+that maximum is the refresh's **read barrier**.
+
+- **The end, not the start (B299).** A standby reports
+  `pg_last_wal_replay_lsn()` as the end of the last record it replayed. Keyed on
+  the commit's start (`TransactionInfo.lsn`), a standby that had replayed every
+  record up to the commit but not the commit itself reported exactly the barrier
+  and read as caught up, while the rows were still invisible there — reproduced
+  by freezing a real standby with `recovery_target_lsn` at the commit
+  (`tests/integration/standby_test.ts`). In streaming the window opens whenever
+  the commit's own bytes are still in flight when cosmo polls. Relay frames
+  carry the end already, and `markMissed`'s `pg_current_wal_lsn()` is an end
+  position.
 
 - A set that contains any **anonymous** mark — a self-write, a reconnect reset,
   a matview refresh — or an explicit **ask** (initial run, `reload()`,
@@ -228,19 +255,44 @@ marks"). The `Marks` set tracks the maximum, and that maximum is the refresh's
 
 `pg_last_wal_replay_lsn()` returns `NULL` on a node that is not replaying WAL —
 a primary listed as a replica by mistake, a pooler that routes to the primary,
-or a standby that has since been promoted. Such a node is **not parked and not
-an error**: it still answers reads correctly, so ordinary reads keep using it.
-It just cannot satisfy a barrier, so every LSN-gated refresh that lands on it
-falls back to the primary, counted in `lsnFallbacks`. The answer is remembered
-for one `cooldown` — long enough that a misconfigured node is not re-probed per
-refresh, short enough that a standby rebuilt under the same URL starts serving
-refreshes again without a client restart.
+or a standby that has since been promoted. It cannot satisfy a barrier, so every
+LSN-gated refresh that lands on it falls back to the primary, counted in
+`lsnFallbacks`. The answer is remembered for one `cooldown` — long enough that a
+misconfigured node is not re-probed per refresh, short enough that a standby
+rebuilt under the same URL starts serving refreshes again without a client
+restart.
+
+Whether it may still serve **ordinary** reads depends on what it is (B301). Two
+cases look identical from `pg_is_in_recovery()`:
+
+- **The primary under another name** — listed as a replica by mistake, a DNS
+  switch after a failover: the same cluster (`pg_control_system()`'s
+  `system_identifier`) on the same timeline (read off
+  `pg_walfile_name(pg_current_wal_lsn())`; `pg_control_checkpoint()` lags a fast
+  promotion until its first checkpoint). It answers reads exactly as the primary
+  would, so it keeps serving them; only barriers skip it.
+- **Promoted beside the live primary** — a failover drill, a split brain, an
+  orchestrator promoting during a partition: a different timeline, or another
+  cluster entirely. Its history forked at the promotion, and every read there
+  sees writes the primary never had and misses the primary's since. It is
+  **parked as diverged**: no read goes there, `onWarning` hears it once
+  (`replica-diverged`, naming both identities), and
+  `$metrics().replicas.nodes[i].diverged` is true, until an identity check finds
+  it in recovery again (a rebuilt standby rejoins on its own).
+
+The identity check runs off selection, at most once per `cooldown` per node —
+parked and diverged nodes included — and never delays the read in hand: a node
+promoted beside the primary can serve reads for up to one `cooldown` plus a
+round trip before it is parked. A poll that finds no replay LSN asks for the
+identity at once. A check that cannot be made (a node or the primary
+unreachable, a function refused) changes nothing; unreachable nodes are found by
+their own reads.
 
 A permanently misconfigured list is therefore visible in `$metrics()` — reads
 climbing on the node while `lsnFallbacks` climbs in lockstep — rather than
 either silently stale (unacceptable) or a hard failure on a deployment that is
 otherwise serving traffic (too loud for a promotion that a failover just did on
-purpose).
+purpose). A diverged node is the one case loud enough to act on alone.
 
 ## Lifecycle
 
@@ -270,9 +322,12 @@ purpose).
   Absent (`null`) whenever no replicas are configured.
 - **Counters are shared**, like every other counter on the client: a
   `$metrics()` snapshot reads them, it does not own them.
-- A replica list containing the primary's own URL is not detected and not an
-  error; it is a deployment's choice, and cosmo cannot tell two URLs that reach
-  one host apart anyway.
+- A replica list containing the primary's own URL is not an error; it is a
+  deployment's choice. The identity check tells it apart from a promoted standby
+  and leaves it serving reads.
+- **Durations are monotonic** (B305): `cooldown`, `lsnTimeout` and the
+  not-a-standby memory read `performance.now()`, so a host clock stepped back
+  can neither stretch a refresh's wait nor keep a parked node parked.
 
 ## Test plan
 
@@ -288,6 +343,15 @@ Unit (no Postgres):
 - `Marks` barrier: max over wire marks, poisoned by an anonymous mark and by an
   ask, carried by `absorb`.
 - The shared poll: N waiters on one replica produce one poll per interval.
+
+E2E against a real streaming standby (`tests/integration/standby_test.ts`,
+`.github/start-standby.sh`; CI starts one beside the primary, on 18 and across
+the `pg-matrix`, and the file skips without one): plain reads served there; a
+read cancelled by a lock conflict retried on the primary (B304); a standby
+frozen by `recovery_target_lsn` exactly before a commit reports the commit's
+start and does not hold its rows, so only the end is a sound barrier (B299);
+`pg_promote()` beside the primary parks the node as diverged and warns once
+(B301) — then the file rebuilds the standby.
 
 E2E (the scratch database, which is a primary):
 

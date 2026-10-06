@@ -54,6 +54,11 @@ import {
   type ShareScope,
   type SurfaceKind,
 } from './share.ts';
+import {
+  clearInterval,
+  queueMicrotask,
+  setInterval,
+} from '../runtime/timers.ts';
 
 /** The model-client read verb a live surface's statement reports under
  * (specs/observability.md "The query hook"). */
@@ -145,6 +150,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   query: Rec;
   tables: ReadonlyMap<string, TableReg> = new Map();
   readonly throttle: number;
+  /** `subscribe: { every }` (B303): a re-run on an interval as well as on
+   * change, for a query whose answer moves with the clock (`now()` in a
+   * `$sql`, a view or a CustomSql), which no write marks. */
+  private readonly every: number | undefined;
+  private ticker: ReturnType<typeof setInterval> | undefined;
   /** Assigned by ShareRegistry.join before anything can refresh. */
   scope: ShareScope = { mode: 'exact' };
   protected group!: ShareGroup;
@@ -222,10 +232,27 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.live = live;
     this.model = model;
     this.query = query;
-    const knob = query.subscribe as true | { throttle?: number };
+    const knob = query.subscribe as true | {
+      throttle?: number;
+      every?: number;
+    };
     this.throttle = typeof knob === 'object' && knob.throttle !== undefined
       ? knob.throttle
       : live.throttle;
+    const every = typeof knob === 'object' ? knob.every : undefined;
+    if (
+      every !== undefined &&
+      (typeof every !== 'number' || !Number.isFinite(every) || every <= 0)
+    ) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}: \`subscribe.every\` is an interval in milliseconds, a positive number — got ${
+            showValue(every)
+          } (specs/subscriptions.md)`,
+      });
+    }
+    this.every = every;
   }
 
   /** Compile `query`: with a footprint at (re)registration (`reg`, own
@@ -285,6 +312,15 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       if (!this.destroyed) this.send('loading');
     });
     this.live.engine.runNow(this);
+    if (this.every !== undefined) {
+      // A mark like a write's: it opens the throttle window, coalesces with
+      // marks already pending, and an unchanged result stays quiet (emit
+      // suppression). Unref'd: the interval alone never holds the process.
+      this.ticker = setInterval(() => {
+        if (!this.destroyed) this.live.engine.markStale(this.id, null, false);
+      }, this.every);
+      (this.ticker as { unref?: () => void }).unref?.();
+    }
     // A `signal` on a subscribing query is the subscription's lifetime
     // (specs/cancellation.md): an abort destroys it — an already-aborted one
     // now, before the initial refresh can emit. The subscribe-time signal is
@@ -1085,6 +1121,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    clearInterval(this.ticker);
     // A no-op when the abort itself is what destroys.
     this.lifetime?.signal.removeEventListener('abort', this.lifetime.onAbort);
     this.live.subscriptions.delete(this);

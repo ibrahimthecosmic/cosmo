@@ -774,12 +774,12 @@ test('payload: an update op object is checked once per family — B68', () => {
     [
       'a patch entry with no path',
       { profile: { patch: [{ value: 1 }] } },
-      "cosmo: `data.profile.patch[0].path` must be a dotted Shape path starting with '.', got undefined",
+      "cosmo: `data.profile.patch[0].path` must be a dotted Shape path starting with '.', or a list of segments, got undefined",
     ],
     [
       'a path without the leading dot replaced the whole document',
       { profile: { patch: [{ path: 'a', value: 1 }] } },
-      'cosmo: `data.profile.patch[0].path` must be a dotted Shape path starting with \'.\', got "a" — without the leading dot the patch replaces the whole document',
+      'cosmo: `data.profile.patch[0].path` must be a dotted Shape path starting with \'.\', or a list of segments, got "a" — without the leading dot the patch replaces the whole document',
     ],
     [
       'a patch entry with a path and no value',

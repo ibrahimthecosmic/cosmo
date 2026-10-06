@@ -1073,6 +1073,7 @@ test('relay: the exposition renders every family and skips the empty', () => {
     disconnects: { closed: 2, backlog: 1 },
     outages: 3,
     lagMs: 12,
+    quietMs: 3,
     replay: {
       bytes: 81920,
       frames: 41,
@@ -1133,6 +1134,7 @@ test('relay: the exposition renders every family and skips the empty', () => {
   has('cosmo_relay_disconnects_total{reason="closed"} 2');
   has('cosmo_relay_disconnects_total{reason="backlog"} 1');
   has('cosmo_relay_lag_ms 12');
+  has('cosmo_relay_quiet_ms 3');
   has('cosmo_relay_replay_frames 41');
   // 0x900 − 0x100: the WAL a reconnecting app can still be replayed.
   has('cosmo_relay_replay_span_bytes 2048');
@@ -1156,6 +1158,7 @@ test('relay: the exposition renders every family and skips the empty', () => {
     streaming: false,
     leaderPid: null,
     lagMs: null,
+    quietMs: null,
     disconnects: {},
     watched: [],
     clients: [],
@@ -1168,6 +1171,7 @@ test('relay: the exposition renders every family and skips the empty', () => {
     const absent of [
       'cosmo_relay_leader_pid',
       'cosmo_relay_lag_ms',
+      'cosmo_relay_quiet_ms',
       'cosmo_relay_disconnects_total',
       'cosmo_relay_watchers{',
     ]

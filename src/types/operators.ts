@@ -480,20 +480,37 @@ export type ScalarListUpdate<
     set?: Type[] | R['set']; // explicit replacement, for symmetry/readability
   };
 
-// One typed patch: a dotted path into Shape plus the value at that path.
-// `path` acts as the discriminant (the JsonObjectFilter.filter maneuver), so
-// a mismatched pair is rejected and unknown paths don't exist as a type at
-// all. Arrays contribute a numeric segment and recurse on the element type.
-export type JsonPatch<T, P extends string = ''> = T extends readonly (infer E)[]
-  ?
-    | { path: `${P}.${number}`; value: E }
-    | JsonPatch<E, `${P}.${number}`>
+// One typed patch: a path into Shape plus the value at that path. `path`
+// acts as the discriminant (the JsonObjectFilter.filter maneuver), so a
+// mismatched pair is rejected and unknown paths don't exist as a type at all.
+// Two spellings (B307): a segment list (`['a', 0, 'b']`: a key is a string,
+// an array index a number), which names any key; and the dotted string
+// (`'.a.0.b'`), offered only while every key on the way holds no dot and
+// does not look like a number — split at run time on every dot, `'a.b'`
+// would land at `{ a: { b } }`, and a digit segment is taken as an index.
+// `P` is the dotted prefix (`never` once a key cannot be spelled dotted),
+// `S` the segment prefix.
+export type JsonPatch<
+  T,
+  P extends string = '',
+  S extends JsonPathSegment[] = [],
+> = T extends readonly (infer E)[] ?
+    | { path: `${P}.${number}` | readonly [...S, number]; value: E }
+    | JsonPatch<E, `${P}.${number}`, [...S, number]>
   : T extends JsonObject ? {
       [K in keyof T & string]:
-        | { path: `${P}.${K}`; value: T[K] }
-        | JsonPatch<T[K], `${P}.${K}`>;
+        | { path: DottedKey<P, K> | readonly [...S, K]; value: T[K] }
+        | JsonPatch<T[K], DottedKey<P, K>, [...S, K]>;
     }[keyof T & string]
   : never;
+
+/** @internal */
+export type JsonPathSegment = string | number;
+
+/** `P.K`, or never when `K` cannot be spelled in a dotted path. */
+type DottedKey<P extends string, K extends string> = K extends
+  `${string}.${string}` | `${number}` ? never
+  : `${P}.${K}`;
 
 // Json columns update by whole-Shape replacement (the existing spelling), or
 // partially via `patch`: an ordered list compiled to chained jsonb_set calls

@@ -414,6 +414,17 @@ child table. Prisma cannot do it; Drizzle needs a subquery. |
   / `having` reach it as a `by` column. A live `groupBy` over it reads every
   column of the table (`custom-columns.md`).
 
+- **Grouping by a column read through a cast** (B302): a date-family column and
+  every `opaque` one (`citext`, `ltree`, `hstore`, `inet`, `money`, …) project
+  their text (`compile.ts#valueExpr`) but `GROUP BY` the column itself, which
+  `orderBy` and `having` then name. Grouped by its text, an opaque column split
+  values its type deems equal — `citext`'s `Alice` / `alice` / `ALICE` were
+  three groups where `distinct` made one row — and an `orderBy` on it named an
+  ungrouped column (42803). A group shows one member's spelling, as `distinct`
+  does. Geometry, geography and vector keep grouping by their projection (the
+  distance-order exception in `agg.ts#rawGroupKeys`). The live `groupBy` always
+  grouped on the column.
+
 - **Empty table, `aggregate()`**: `_avg`/`_sum`/`_min`/`_max` all `null`;
   `_count` is `0`. The types force the null check exactly once, at the global
   aggregate — never per group.

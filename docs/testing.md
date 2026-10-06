@@ -269,6 +269,46 @@ test('a published post reaches the live count', async () => {
 });
 ```
 
+## Fake timers
+
+A test that fakes the clock — "the job becomes due in an hour" — can keep using
+the database. cosmo and its driver take their timers and clocks once, when they
+load, so `vi.useFakeTimers()`, Jest's modern timers, `@sinonjs/fake-timers` and
+Deno's `FakeTime` installed afterwards reach your code and not theirs:
+
+<!-- docs-check: no-run -->
+
+```ts
+declare const vi: {
+  useFakeTimers(): void;
+  advanceTimersByTime(ms: number): void;
+  useRealTimers(): void;
+};
+
+test('a retry is due after its backoff', async () => {
+  vi.useFakeTimers();
+  try {
+    const post = await client.post.findOne({ where: { slug: 'hello' } });
+    vi.advanceTimersByTime(60 * 60_000); // your code's clock moves an hour
+    assert.ok(post);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+```
+
+What keeps **real** time: every query, connect and transaction, a live query's
+refresh window and `every` interval, `statementTimeout` and `$disconnect`'s
+timeout, the read cache's TTL. What follows the **fake** clock: your own
+`Date.now()` and `new Date()`, and so any `Date` you pass in. The database's
+clock is the server's — `{ now: { plusMs } }` and `now()` in a `$sql` fragment
+read it, not the process's, so faking time never moves them: a row written "due
+in an hour" becomes due when the server's hour has passed.
+
+One thing to leave real: `process.nextTick`. Node's sockets run on it, so Jest's
+default of faking it too stalls every connection — pass
+`doNotFake: ['nextTick']` (Vitest leaves it alone by default).
+
 ## Asserting SQL without a database
 
 Every lazy query exposes the statement it would send

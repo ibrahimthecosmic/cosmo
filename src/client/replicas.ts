@@ -9,6 +9,8 @@ import type { Sql } from 'postgres';
 import type { ReplicaMetrics } from '../types/client.ts';
 import { ConnectionError } from './errors.ts';
 import { poolMetrics } from './metrics.ts';
+import { monotonicNow, setTimeout } from '../runtime/timers.ts';
+import type { Warn } from './warnings.ts';
 
 /** Defaults for the three knobs on `connection` (specs/read-replicas.md
  * "Type surface"). */
@@ -35,12 +37,23 @@ export interface ReplicaNode {
   readonly owned: boolean;
   reads: number;
   failovers: number;
-  /** Epoch ms until which selection skips this node; 0 when healthy. */
+  /** Reads a recovery conflict cancelled here, each retried on the primary
+   * (B304). */
+  conflicts: number;
+  /** Monotonic ms until which selection skips this node; 0 when healthy. */
   parkedUntil: number;
+  /** Not in recovery, and not the primary either (B301): a standby promoted
+   * beside the live primary, with a history of its own. Skipped until an
+   * identity check finds it a standby again. */
+  diverged: boolean;
+  /** Monotonic ms of the last identity check (at most one per cooldown). */
+  checkedAt: number;
+  /** The identity check in flight. */
+  checking: Promise<void> | undefined;
   /** Last `pg_last_wal_replay_lsn()` seen here, or null before the first
    * poll. Moves forward only. */
   replayed: bigint | null;
-  /** Epoch ms until which this node is known not to be replaying WAL — a
+  /** Monotonic ms until which this node is known not to be replaying WAL — a
    * primary listed by mistake, or a standby that was promoted. Re-probed
    * after one cooldown so a rebuilt standby recovers on its own. */
   notStandbyUntil: number;
@@ -52,13 +65,21 @@ export interface ReplicaNode {
 export interface ReplicaCounters {
   reads: number;
   failovers: number;
+  conflicts: number;
   lsnWaits: number;
   lsnWaitMs: number;
   lsnFallbacks: number;
 }
 
 export function newReplicaCounters(): ReplicaCounters {
-  return { reads: 0, failovers: 0, lsnWaits: 0, lsnWaitMs: 0, lsnFallbacks: 0 };
+  return {
+    reads: 0,
+    failovers: 0,
+    conflicts: 0,
+    lsnWaits: 0,
+    lsnWaitMs: 0,
+    lsnFallbacks: 0,
+  };
 }
 
 /** A `pg_lsn` in its text form `X/XXXXXXXX` — two unpadded hex halves — as
@@ -128,6 +149,43 @@ export function isConnectionError(error: unknown): boolean {
       SOCKET_CODES.has(code) || NODE_GONE.test(code));
 }
 
+/** Whether a rejection is a standby cancelling the statement because replay
+ * needed what it held (B304): 40001 / 40P01 "canceling statement due to
+ * conflict with recovery" — rows a VACUUM removed under its snapshot, a lock
+ * an ALTER needed — or 57P04, its database dropped. The answer belongs to the
+ * node, not the statement: the primary would have answered it, so it is the
+ * one server error that fails over. The node stays in service — the conflict
+ * was this statement's, not the node's health. Checked on the message as
+ * `mapError` hands it on, the server's text kept in `cause`. */
+export function isRecoveryConflict(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === '57P04') return true;
+  if (code !== '40001' && code !== '40P01') return false;
+  const cause = (error as { cause?: { message?: unknown } }).cause;
+  const text = `${(error as { message?: unknown }).message} ${cause?.message}`;
+  return text.includes('conflict with recovery');
+}
+
+/** What a node says about itself (B301): in recovery or not, which cluster
+ * (`system_identifier`), and — off recovery — its current timeline, read off
+ * its WAL file name (`pg_control_checkpoint()` lags a fast promotion until its
+ * first checkpoint). Every function here is executable by any role. */
+interface Identity {
+  recovery: boolean;
+  system: string;
+  timeline: string | null;
+}
+
+const identityOf = async (sql: Sql): Promise<Identity> =>
+  (await sql<Identity[]>`
+    select pg_is_in_recovery() as recovery,
+           (select system_identifier::text from pg_control_system()) as system,
+           case when pg_is_in_recovery() then null
+                else substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)
+           end as timeline
+  `)[0];
+
 const delay = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -139,10 +197,15 @@ export class ReplicaRouter {
   private readonly lsnInterval: number;
   /** Round-robin position, shared by every read of the client. */
   private cursor = 0;
+  /** The primary, for the identity check (B301); without one (the unit
+   * suite's routers) no node is ever checked. */
+  private readonly primary: Sql | undefined;
+  private readonly warn: Warn | undefined;
 
   constructor(
     nodes: readonly { sql: Sql; owned: boolean }[],
     options: ReplicaOptions = {},
+    watch: { primary?: Sql; warn?: Warn } = {},
   ) {
     this.nodes = nodes.map(({ sql, owned }, index) => ({
       index,
@@ -150,11 +213,17 @@ export class ReplicaRouter {
       owned,
       reads: 0,
       failovers: 0,
+      conflicts: 0,
       parkedUntil: 0,
+      diverged: false,
+      checkedAt: -Infinity,
+      checking: undefined,
       replayed: null,
       notStandbyUntil: 0,
       polling: undefined,
     }));
+    this.primary = watch.primary;
+    this.warn = watch.warn;
     this.cooldown = options.cooldown ?? REPLICA_DEFAULTS.cooldown;
     this.lsnTimeout = options.lsnTimeout ?? REPLICA_DEFAULTS.lsnTimeout;
     this.lsnInterval = options.lsnInterval ?? REPLICA_DEFAULTS.lsnInterval;
@@ -176,10 +245,10 @@ export class ReplicaRouter {
     if (barrier === null) return null;
     const node = this.select();
     if (node === null) return null;
-    const started = performance.now();
+    const started = monotonicNow();
     this.counters.lsnWaits++;
     const caught = await this.caughtUp(node, barrier);
-    this.counters.lsnWaitMs += performance.now() - started;
+    this.counters.lsnWaitMs += monotonicNow() - started;
     if (!caught) {
       // The wait was spent and the node is still behind (or is not a
       // standby at all): read the primary rather than emit rows older than
@@ -191,14 +260,66 @@ export class ReplicaRouter {
     return node;
   }
 
-  /** The next unparked node in round-robin order, without claiming it. */
+  /** The next unparked, undiverged node in round-robin order, without
+   * claiming it. Selection also starts each node's identity check once a
+   * cooldown has passed since its last (B301) — parked and diverged nodes
+   * included, so a rebuilt standby comes back. The read in hand does not
+   * wait for it. */
   private select(): ReplicaNode | null {
-    const now = Date.now();
+    const now = monotonicNow();
+    if (this.primary !== undefined) {
+      for (const node of this.nodes) this.watch(node, now);
+    }
     for (let step = 0; step < this.nodes.length; step++) {
       const node = this.nodes[this.cursor++ % this.nodes.length];
-      if (node.parkedUntil <= now) return node;
+      if (node.parkedUntil <= now && !node.diverged) return node;
     }
     return null;
+  }
+
+  /** Start `node`'s identity check if one is due (or `now`, forced). */
+  private watch(node: ReplicaNode, now: number, force = false): void {
+    if (node.checking !== undefined) return;
+    if (!force && node.checkedAt + this.cooldown > now) return;
+    node.checkedAt = now;
+    node.checking = this.identify(node).finally(() => {
+      node.checking = undefined;
+    });
+  }
+
+  /** A node not in recovery is the primary under another name (a primary
+   * listed as a replica, a DNS switch) when it is the same cluster on the
+   * same timeline — still a fine read target. Otherwise it was promoted
+   * beside the primary, or is another cluster: every read there would see
+   * a history the primary never had, so it is parked until it is a standby
+   * again (specs/read-replicas.md "A promoted standby"). A check that
+   * cannot be made (a node or the primary unreachable, a function refused)
+   * changes nothing. */
+  private async identify(node: ReplicaNode): Promise<void> {
+    try {
+      const self = await identityOf(node.sql);
+      if (self.recovery) {
+        node.diverged = false;
+        return;
+      }
+      const primary = await identityOf(this.primary!);
+      const same = self.system === primary.system &&
+        self.timeline === primary.timeline;
+      if (same) {
+        node.diverged = false;
+        return;
+      }
+      if (!node.diverged) {
+        this.warn?.(
+          'replica-diverged',
+          `replica ${node.index} is not in recovery and is not the primary (system ${self.system}, timeline ${self.timeline}; the primary: ${primary.system}, ${primary.timeline}) — a standby promoted beside the live primary has a history of its own, so no read goes there until it is a standby again (specs/read-replicas.md)`,
+        );
+      }
+      node.diverged = true;
+    } catch {
+      // Unknown: the node keeps whatever standing it had. An unreachable
+      // node is found by its own reads, and parked there.
+    }
   }
 
   /** A node is about to run a statement. */
@@ -212,8 +333,15 @@ export class ReplicaRouter {
    * a cooldown and this read fails over (specs/read-replicas.md
    * "Failover"). */
   failed(node: ReplicaNode, error: unknown): boolean {
+    if (isRecoveryConflict(error)) {
+      // The statement's, not the node's: retried on the primary, the node
+      // kept in service (B304).
+      node.conflicts++;
+      this.counters.conflicts++;
+      return true;
+    }
     if (!isConnectionError(error)) return false;
-    node.parkedUntil = Date.now() + this.cooldown;
+    node.parkedUntil = monotonicNow() + this.cooldown;
     node.failovers++;
     this.counters.failovers++;
     return true;
@@ -221,13 +349,15 @@ export class ReplicaRouter {
 
   /** The public snapshot (`$metrics().replicas`). */
   metrics(): ReplicaMetrics {
-    const now = Date.now();
+    const now = monotonicNow();
     return {
       ...this.counters,
       nodes: this.nodes.map((node) => ({
         reads: node.reads,
         failovers: node.failovers,
+        conflicts: node.conflicts,
         parked: node.parkedUntil > now,
+        diverged: node.diverged,
         pool: poolMetrics(node.sql),
       })),
     };
@@ -239,12 +369,12 @@ export class ReplicaRouter {
     node: ReplicaNode,
     barrier: bigint,
   ): Promise<boolean> {
-    const deadline = Date.now() + this.lsnTimeout;
+    const deadline = monotonicNow() + this.lsnTimeout;
     for (;;) {
       if (node.replayed !== null && node.replayed >= barrier) return true;
       // Not replaying WAL at all — no barrier is ever satisfiable here.
-      if (node.notStandbyUntil > Date.now()) return false;
-      if (Date.now() >= deadline) return false;
+      if (node.notStandbyUntil > monotonicNow()) return false;
+      if (monotonicNow() >= deadline) return false;
       await this.poll(node);
       if (node.replayed === null || node.replayed < barrier) {
         await delay(this.lsnInterval);
@@ -264,7 +394,12 @@ export class ReplicaRouter {
         `;
         const lsn = rows[0].lsn;
         if (lsn === null) {
-          node.notStandbyUntil = Date.now() + this.cooldown;
+          node.notStandbyUntil = monotonicNow() + this.cooldown;
+          // Not a standby (any more): is it the primary, or promoted beside
+          // it? Asked now, not a cooldown later (B301).
+          if (this.primary !== undefined) {
+            this.watch(node, monotonicNow(), true);
+          }
           return;
         }
         node.notStandbyUntil = 0;
@@ -276,7 +411,7 @@ export class ReplicaRouter {
         // Unreachable is unreachable, whichever statement found out; a
         // server-side failure here just ends this wait.
         this.failed(node, error);
-        node.notStandbyUntil = Date.now() + this.cooldown;
+        node.notStandbyUntil = monotonicNow() + this.cooldown;
       } finally {
         node.polling = undefined;
       }

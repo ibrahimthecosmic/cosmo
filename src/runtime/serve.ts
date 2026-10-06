@@ -13,6 +13,7 @@ import type {
   Route,
   SocketHandlers,
 } from '../relay/mod.ts';
+import { clearInterval, setInterval } from './timers.ts';
 
 export interface ServeOptions {
   hostname: string;

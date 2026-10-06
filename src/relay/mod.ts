@@ -49,6 +49,12 @@ import {
   renderPrometheus,
   wantsPrometheus,
 } from './prometheus.ts';
+import {
+  clearTimeout,
+  monotonicNow,
+  setTimeout,
+  wallNow,
+} from '../runtime/timers.ts';
 
 /** What the core needs from a WebSocket, on either runtime. */
 export interface RelaySocket {
@@ -271,8 +277,12 @@ export interface RelayMetrics {
   disconnects: Record<string, number>;
   outages: number;
   /** now − commit time of the last consumed transaction; null before the
-   * first. */
+   * first. Holds between transactions, and includes host/server clock
+   * skew. */
   lagMs: number | null;
+  /** Milliseconds since this relay's own replication stream last delivered
+   * anything, keepalives included; null while standing by (B306). */
+  quietMs: number | null;
   replay: {
     bytes: number;
     frames: number;
@@ -362,7 +372,7 @@ export class Relay {
    * Without `--ha` the CLI takes the slot at start and never demotes, so
    * the standby answers below are unreachable there. */
   private role: 'leader' | 'standby' = 'standby';
-  private roleSince = Date.now();
+  private roleSince = wallNow();
   /** The pid the acquisition poll last saw on the slot, for `/healthz` and
    * `/metrics`; null when the slot is free or unknown. */
   private leaderPid: number | null = null;
@@ -426,7 +436,7 @@ export class Relay {
     // through here, but it did not demote and says nothing.
     const led = this.role === 'leader';
     this.role = 'standby';
-    this.roleSince = Date.now();
+    this.roleSince = wallNow();
     this.streaming = false;
     this.connected = false;
     for (const conn of [...this.connections.values()]) {
@@ -610,6 +620,10 @@ export class Relay {
    * transaction on a quiet stream, and a connection whose `since` stayed
    * behind it would reset after a relay restart. Every ready connection
    * behind the new head learns it (through the watermark). */
+  /** The replication stream's silence (the fork's `quietMs`), handed over
+   * by whoever subscribed (src/cli/relay.ts). */
+  streamQuiet: (() => number | null) | undefined;
+
   advance(position: string): void {
     const lsn = parseLsn(position);
     if (lsn <= this.head) return;
@@ -627,7 +641,7 @@ export class Relay {
       // The subscribe resolved: this process holds the slot now, and only
       // now does it serve apps (specs/relay-ha.md "Roles").
       this.role = 'leader';
-      this.roleSince = Date.now();
+      this.roleSince = wallNow();
       this.counters.promotions++;
     }
     if (!this.connected) {
@@ -849,7 +863,8 @@ export class Relay {
       connections: this.connections.size,
       disconnects: { ...this.counters.disconnects },
       outages: this.counters.outages,
-      lagMs: this.headDate === null ? null : Date.now() - this.headDate,
+      lagMs: this.headDate === null ? null : wallNow() - this.headDate,
+      quietMs: this.role === 'leader' ? this.streamQuiet?.() ?? null : null,
       replay: {
         bytes: buffer?.bytes ?? 0,
         frames: buffer?.frames ?? 0,
@@ -901,11 +916,11 @@ export class Relay {
       deltas: false,
       since: null,
       sent: null,
-      lastSent: Date.now(),
+      lastSent: monotonicNow(),
       behind: false,
       timer: undefined,
       beat: undefined,
-      connectedAt: Date.now(),
+      connectedAt: wallNow(),
     };
     this.connections.set(conn.id, conn);
     this.options.log(`cosmo relay: connection ${conn.id} opened`);
@@ -1198,7 +1213,7 @@ export class Relay {
     conn.socket.send(text);
     this.counters.frames++;
     this.counters.bytesOut += text.length;
-    conn.lastSent = Date.now();
+    conn.lastSent = monotonicNow();
     conn.behind = false;
     if (lsn !== null) conn.sent = lsn;
     if (conn.socket.bufferedAmount > this.options.socketBytes) {
@@ -1213,7 +1228,10 @@ export class Relay {
     if (!conn.ready) return;
     conn.behind = true;
     if (conn.timer !== undefined) return;
-    const wait = Math.max(0, this.positionDelay - (Date.now() - conn.lastSent));
+    const wait = Math.max(
+      0,
+      this.positionDelay - (monotonicNow() - conn.lastSent),
+    );
     conn.timer = setTimeout(() => {
       conn.timer = undefined;
       if (!conn.behind || !this.connections.has(conn.id)) return;
@@ -1229,7 +1247,7 @@ export class Relay {
    * cleared by `forget`. */
   private beat(conn: Connection, wait = this.heartbeat): void {
     conn.beat = setTimeout(() => {
-      const idle = Date.now() - conn.lastSent;
+      const idle = monotonicNow() - conn.lastSent;
       if (idle < this.heartbeat) return this.beat(conn, this.heartbeat - idle);
       // Rearmed before the write, so a write that drops the connection
       // (backlog) clears the new timer with the rest of it.

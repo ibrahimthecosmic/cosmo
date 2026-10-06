@@ -11,6 +11,7 @@
 import type { TableReg } from './matcher.ts';
 import { CosmoError } from './errors.ts';
 import type { Warn } from './warnings.ts';
+import { monotonicNow, wallNow } from '../runtime/timers.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -106,9 +107,13 @@ interface Entry {
   /** `estimateBytes(rows)`, taken once at admission: the rows are never
    * mutated afterwards (a hit copies), so the figure cannot go stale. */
   bytes: number;
-  /** Epoch ms; `performance.now()`-independent so a long-lived client's
-   * entries expire against wall time the same way a TTL is written. */
+  /** The TTL's end on both clocks (B305), and the entry expires when
+   * either says so: the monotonic one is immune to a step of the host clock
+   * (an NTP step back kept an entry alive past its TTL), the wall one keeps
+   * ageing an entry while the host is suspended, when Linux's monotonic
+   * clock stops. */
   expires: number;
+  expiresWall: number;
 }
 
 /** One model's share of the store under its own `maxBytes`: the ceiling,
@@ -355,7 +360,7 @@ export class ReadCache {
   private take(key: string): Rec[] | undefined {
     const entry = this.entries.get(key);
     if (entry === undefined) return undefined;
-    if (entry.expires <= Date.now()) {
+    if (entry.expires <= monotonicNow() || entry.expiresWall <= wallNow()) {
       this.drop(key, entry);
       this.stats.expired++;
       return undefined;
@@ -516,7 +521,8 @@ export class ReadCache {
         bucket,
         rows: result,
         bytes,
-        expires: Date.now() + ttl,
+        expires: monotonicNow() + ttl,
+        expiresWall: wallNow() + ttl,
       });
       this.stats.admitted++;
     }

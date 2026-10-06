@@ -54,6 +54,12 @@ import {
   splitStatements,
   type Statement,
 } from './split.ts';
+import {
+  clearInterval,
+  monotonicNow,
+  setInterval,
+  setTimeout,
+} from '../../runtime/timers.ts';
 
 export interface MigrationFile {
   /** The file name — the migration's identity in the ledger. */
@@ -932,7 +938,7 @@ async function applyFile(
   lockTimeout: number,
 ): Promise<number> {
   const { sql, guard, ledger } = session;
-  const started = Date.now();
+  const started = monotonicNow();
   // Which step failed: a statement index, or -1 for the ledger insert.
   let current = -1;
   let before: InvalidIndex[] = [];
@@ -984,7 +990,7 @@ async function applyFile(
     await guard.run(insertLedgerRow(tx, ledger, {
       name: file.name,
       checksum: file.checksum,
-      durationMs: Date.now() - started,
+      durationMs: Math.round(monotonicNow() - started),
     }, session.project));
   };
   const unwatch = watchLocks(session, file, () => current, lockTimeout);
@@ -1067,7 +1073,7 @@ async function applyFile(
   } finally {
     unwatch();
   }
-  return Date.now() - started;
+  return Math.round(monotonicNow() - started);
 }
 
 /** `SET [LOCAL] lock_timeout = `, by `noTransaction`: a transactional
@@ -1122,7 +1128,7 @@ async function applyWithRetry(
           attempt + 1
         } of ${LOCK_ATTEMPTS})`,
       );
-      await new Promise((resolve) => setTimeout(resolve, wait));
+      await new Promise<void>((resolve) => setTimeout(resolve, wait));
       return await applyWithRetry(
         session,
         file,
@@ -1333,7 +1339,7 @@ export function migrateNew(options: NewOptions): number {
     path,
     `-- ${name}
 -- Applied by \`cosmo migrate\` inside one transaction. For statements that
--- cannot run in a transaction block (CREATE INDEX CONCURRENTLY, …), put
+-- cannot run in a transaction block (CREATE INDEX CONCURRENTLY, ...), put
 -- \`-- cosmo: no-transaction\` on a line above the first statement, and
 -- write them idempotently: a failure mid-file leaves the earlier ones applied.
 

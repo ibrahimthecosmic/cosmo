@@ -180,6 +180,14 @@ export function renderPrometheus(metrics: RelayMetrics): string {
       metrics.lagMs,
     );
   }
+  if (metrics.quietMs !== null) {
+    one(
+      'quiet_ms',
+      'gauge',
+      'Milliseconds since the replication stream last delivered anything, keepalives included.',
+      metrics.quietMs,
+    );
+  }
   one(
     'replay_bytes',
     'gauge',

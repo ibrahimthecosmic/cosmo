@@ -298,12 +298,17 @@ export async function withDatabase(
   name: string,
   fixtureSql: string | undefined,
   fn: (url: string) => Promise<void>,
+  options: { encoding?: string } = {},
 ): Promise<void> {
   const dbName = `cosmo_e2e_${name}`;
   const admin = postgres(ADMIN_URL, { prepare: false });
   try {
     await dropDatabase(admin, dbName);
-    await admin.unsafe(`CREATE DATABASE ${dbName}`);
+    await admin.unsafe(
+      options.encoding === undefined
+        ? `CREATE DATABASE ${dbName}`
+        : `CREATE DATABASE ${dbName} ENCODING '${options.encoding}' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0`,
+    );
     const url = ADMIN_URL.replace(/\/[^/]*$/, `/${dbName}`);
     if (fixtureSql !== undefined) {
       const db = postgres(url, { prepare: false });

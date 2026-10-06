@@ -1179,6 +1179,21 @@ test('validators: update ops', async (t) => {
       { patch: [{ path: '.a.b', value: 1 }] },
       'patch',
     );
+    // B307: a segment list beside the dotted string.
+    assertEq(
+      good(V.user.update, {
+        profile: { patch: [{ path: ['a.b', 0], value: 1 }] },
+      }).profile,
+      { patch: [{ path: ['a.b', 0], value: 1 }] },
+      'segments',
+    );
+    for (const path of [[], ['a', 1.5], [{}]]) {
+      assertEq(
+        bad(V.user.update, { profile: { patch: [{ path, value: 1 }] } }),
+        ['format profile.patch.0.path'],
+        `segments ${JSON.stringify(path)}`,
+      );
+    }
     assertEq(bad(V.user.update, { profile: { patch: [] } }), [
       'empty profile.patch',
     ], 'empty');

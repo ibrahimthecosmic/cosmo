@@ -5,7 +5,7 @@
 // `error` path instead of escaping as an unhandled rejection.
 import { warner } from '../../src/client/warnings.ts';
 import { test } from '../runtime.ts';
-import type { Sql } from 'postgres';
+import type { Sql, TransactionChange, TransactionInfo } from 'postgres';
 import { assert, assertEq, SCHEMA } from './util.ts';
 import {
   LiveEngine,
@@ -28,6 +28,7 @@ const TRANSPORT: Transport = {
   check() {},
   start: () => Promise.resolve(),
   watch: () => null,
+  quietMs: () => null,
   stop() {},
 };
 
@@ -335,4 +336,59 @@ test('live engine: a coverage read that lands after stop() decides nothing (B263
   answer([]);
   await check;
   assertEq(query.errors, [], 'no outage after stop()');
+});
+
+test("live engine: a mark carries the commit record's end LSN as its barrier (B299)", async () => {
+  // A standby reports the end of the last record it replayed. Keyed on the
+  // commit's start, a standby that had replayed everything up to the commit
+  // record but not the commit itself read as caught up.
+  let sink: TransportSink | undefined;
+  const live = new LiveEngine(SQL, SCHEMA, {
+    concurrency: 8,
+    publication: 'cosmo',
+    transport: {
+      ...TRANSPORT,
+      start: (given) => {
+        sink = given;
+        return Promise.resolve();
+      },
+    },
+    counters: newCounters(),
+    warn: warner(undefined),
+    publicationCheck: 0,
+  });
+  const barriers: (bigint | null)[] = [];
+  const query: LiveQuery = {
+    id: nextId++,
+    tables: new Map([['public.labels', REG]]),
+    throttle: 0,
+    refresh() {
+      barriers.push(live.barrier(query.id));
+      return Promise.resolve(true);
+    },
+    transportError() {},
+  };
+  live.register(query);
+  live.runNow(query);
+  await tick();
+  async function* changes(): AsyncIterable<TransactionChange> {
+    yield {
+      command: 'truncate',
+      relations: [{ schema: 'public', table: 'labels', columns: [], keys: [] }],
+      cascade: false,
+      restartIdentity: false,
+      xid: 7,
+    } as TransactionChange;
+  }
+  await sink!.consume(changes(), {
+    xid: 7,
+    streaming: false,
+    lsn: '0/9000358',
+    end: '0/9000388',
+    date: new Date(),
+  } as TransactionInfo);
+  for (let i = 0; i < 50 && barriers.length < 2; i++) await tick();
+  assertEq(barriers.at(-1), 0x9000388n, "the commit record's end");
+  live.unregister(query);
+  live.stop();
 });

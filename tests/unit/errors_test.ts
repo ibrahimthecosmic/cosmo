@@ -762,3 +762,23 @@ test('errors: a base-class refusal carries its reason', () => {
   assertEq([error.reason, error.cause], ['internal', 1], 'fields');
   assert(!('cause' in new CosmoError({ message: 'y' })), 'no cause key');
 });
+
+test('errors: a standby recovery conflict says so, not "retry the transaction" (B304)', () => {
+  const message = 'canceling statement due to conflict with recovery';
+  const lock = map({
+    code: '40001',
+    message,
+    detail: 'User was holding a relation lock for too long.',
+  });
+  assert(lock instanceof ConcurrencyError, 'still a ConcurrencyError');
+  assertEq(
+    lock.message,
+    'cosmo: a standby cancelled the read on a conflict with recovery — User was holding a relation lock for too long. — read it again, or on the primary (SQLSTATE 40001)',
+    'the detail',
+  );
+  assertEq(
+    (map({ code: '40P01', message }) as ConcurrencyError).message,
+    `cosmo: a standby cancelled the read on a conflict with recovery — ${message} — read it again, or on the primary (SQLSTATE 40P01)`,
+    'no detail: the message',
+  );
+});
