@@ -10,6 +10,7 @@ import type {
   Nullable,
   Numeric,
   PKey,
+  Tenant,
   Unique,
 } from 'cosmo';
 
@@ -19,25 +20,36 @@ export interface CommentsBase {
   /** The table this interface mirrors; relation targets resolve by it. */
   (table: never): 'public.comments';
 
-  id: PKey<Auto<Numeric<number>>>;
+  id: PKey<Unique<Auto<Numeric<number>>, 'commentsCosmoRi'>>;
   taskId: FKey<Numeric<number>>;
   authorId: FKey<Numeric<number>>;
   body: string;
   createdAt: Auto<Date>;
   deletedAt: Nullable<Date>;
+  workspaceId: Tenant<Unique<FKey<Numeric<number>>, 'commentsCosmoRi'>>;
 
   Author: BelongsTo<UsersBase, 'id', 'Comments', CommentsBase, 'authorId'>;
-  Task: BelongsTo<TasksBase, 'id', 'Comments', CommentsBase, 'taskId'>;
+  Task: BelongsTo<
+    TasksBase,
+    'id' | 'workspaceId',
+    'Comments',
+    CommentsBase,
+    'taskId' | 'workspaceId'
+  >;
 }
 
 export interface LabelsBase {
   /** The table this interface mirrors; relation targets resolve by it. */
   (table: never): 'public.labels';
 
-  id: PKey<Unique<Auto<Numeric<number>>, 'labelsCosmoRi'>>;
-  workspaceId: Unique<
-    FKey<Numeric<number>>,
-    'labelsCosmoRi' | 'labelsWorkspaceIdNameKey'
+  id: PKey<
+    Unique<Auto<Numeric<number>>, 'labelsCosmoRi' | 'labelsWorkspaceIdIdKey'>
+  >;
+  workspaceId: Tenant<
+    Unique<
+      FKey<Numeric<number>>,
+      'labelsCosmoRi' | 'labelsWorkspaceIdIdKey' | 'labelsWorkspaceIdNameKey'
+    >
   >;
   name: Unique<string, 'labelsWorkspaceIdNameKey'>;
   color: Auto<string>;
@@ -52,10 +64,10 @@ export interface LabelsBase {
   TaskLabels: HasMany<TaskLabelsBase, 'Label'>;
   TasksViaTaskLabels: HasManyThrough<
     TasksBase,
-    'id',
+    'id' | 'workspaceId',
     'LabelsViaTaskLabels',
     TaskLabelsBase,
-    'labelId' | 'taskId'
+    'labelId' | 'workspaceId' | 'taskId'
   >;
 }
 
@@ -63,7 +75,7 @@ export interface MembershipsBase {
   /** The table this interface mirrors; relation targets resolve by it. */
   (table: never): 'public.memberships';
 
-  workspaceId: PKey<FKey<Numeric<number>>>;
+  workspaceId: Tenant<PKey<FKey<Numeric<number>>>>;
   userId: PKey<FKey<Numeric<number>>>;
   role: Auto<string>;
   createdAt: Auto<Date>;
@@ -82,11 +94,24 @@ export interface TaskLabelsBase {
   /** The table this interface mirrors; relation targets resolve by it. */
   (table: never): 'public.task_labels';
 
-  taskId: PKey<FKey<Numeric<number>>>;
-  labelId: PKey<FKey<Numeric<number>>>;
+  taskId: PKey<Unique<FKey<Numeric<number>>, 'taskLabelsCosmoRi'>>;
+  labelId: PKey<Unique<FKey<Numeric<number>>, 'taskLabelsCosmoRi'>>;
+  workspaceId: Tenant<Unique<FKey<Numeric<number>>, 'taskLabelsCosmoRi'>>;
 
-  Label: BelongsTo<LabelsBase, 'id', 'TaskLabels', TaskLabelsBase, 'labelId'>;
-  Task: BelongsTo<TasksBase, 'id', 'TaskLabels', TaskLabelsBase, 'taskId'>;
+  Label: BelongsTo<
+    LabelsBase,
+    'id' | 'workspaceId',
+    'TaskLabels',
+    TaskLabelsBase,
+    'labelId' | 'workspaceId'
+  >;
+  Task: BelongsTo<
+    TasksBase,
+    'id' | 'workspaceId',
+    'TaskLabels',
+    TaskLabelsBase,
+    'taskId' | 'workspaceId'
+  >;
 }
 
 /** One unit of work inside a workspace. */
@@ -94,10 +119,14 @@ export interface TasksBase {
   /** The table this interface mirrors; relation targets resolve by it. */
   (table: never): 'public.tasks';
 
-  id: PKey<Unique<Auto<Numeric<number>>, 'tasksCosmoRi'>>;
-  workspaceId: Unique<
-    FKey<Numeric<number>>,
-    'tasksCosmoRi' | 'tasksWorkspaceIdNumberKey'
+  id: PKey<
+    Unique<Auto<Numeric<number>>, 'tasksCosmoRi' | 'tasksWorkspaceIdIdKey'>
+  >;
+  workspaceId: Tenant<
+    Unique<
+      FKey<Numeric<number>>,
+      'tasksCosmoRi' | 'tasksWorkspaceIdIdKey' | 'tasksWorkspaceIdNumberKey'
+    >
   >;
   /** Per-workspace sequential number shown in the UI (WS-12). */
   number: Unique<Numeric<number>, 'tasksWorkspaceIdNumberKey'>;
@@ -125,10 +154,10 @@ export interface TasksBase {
   TaskLabels: HasMany<TaskLabelsBase, 'Task'>;
   LabelsViaTaskLabels: HasManyThrough<
     LabelsBase,
-    'id',
+    'id' | 'workspaceId',
     'TasksViaTaskLabels',
     TaskLabelsBase,
-    'taskId' | 'labelId'
+    'taskId' | 'workspaceId' | 'labelId'
   >;
 }
 

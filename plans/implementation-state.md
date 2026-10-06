@@ -45,11 +45,11 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing in flight. B280, `examples/tasks` on `$scope`, lands in the re-pin
-commit after v0.16.0, with the blog's pin. After it the backlog is empty; the
-user decided on 2026-10-06 to ship before running another assessment round, so
-the next round waits for the user to ask (`plans/history/backlog-landed.md`
-headings list the lenses already run).
+Nothing in flight. v0.16.0 is tagged (2e08bac), and both examples are re-pinned
+to it, `examples/tasks` on `$scope` (B280). The backlog holds B316 and B317, two
+small findings from the re-pin. The user decided on 2026-10-06 to ship before
+running another assessment round, so the next round waits for the user to ask
+(`plans/history/backlog-landed.md` headings list the lenses already run).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major).
