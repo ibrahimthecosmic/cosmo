@@ -190,7 +190,8 @@ cosmo relay --temporary --insecure-no-auth   # development, loopback only
     "slot": "cosmo_relay_cosmo", // default: cosmo_relay_<publication>
     "token": "env:COSMO_RELAY_TOKEN", // env: reference only; required unless --insecure-no-auth
     "replayBytes": 67108864, // 64 MiB replay buffer, default
-    "socketBytes": 8388608 // 8 MiB per-connection backlog cap, default
+    "socketBytes": 8388608, // 8 MiB per-connection backlog cap, default
+    "txBytes": 4194304 // 4 MiB a transaction may buffer before it goes whole-table, default
   }
 }
 ```
@@ -199,11 +200,12 @@ The relay process, on start:
 
 1. Resolves config; flags override file keys (`--listen`, `--slot`,
    `--token env:NAME`, `--temporary`, `--replay-bytes`, `--socket-bytes`,
-   `--insecure-no-auth`). The token is `env:`-indirected like `url`; a literal
-   token in `cosmo.json` or on the command line is rejected (credentials never
-   live in the file — `cli.md`). Without a token the process refuses to start
-   unless `--insecure-no-auth` is passed, and then it refuses any `listen`
-   address that is not loopback (`127.0.0.0/8`, `::1`, `localhost`).
+   `--tx-bytes`, `--insecure-no-auth`). The token is `env:`-indirected like
+   `url`; a literal token in `cosmo.json` or on the command line is rejected
+   (credentials never live in the file — `cli.md`). Without a token the process
+   refuses to start unless `--insecure-no-auth` is passed, and then it refuses
+   any `listen` address that is not loopback (`127.0.0.0/8`, `::1`,
+   `localhost`).
 2. Connects with `max: 1`, verifies the publication exists (the error names the
    `subscription-setup` command), verifies the slot is not held
    (`pg_replication_slots.active_pid` — "another relay is running on it"), reads
@@ -349,6 +351,20 @@ appends `{ "c": "m", "schema", "table", "xid" }` — "changes to this table may 
 missing" — to that transaction's frame at commit. The app turns it into a
 truncate-shaped change and marks every query on the table. Never emitted during
 the grace, when everything is being decoded whole.
+
+**Transactions past `txBytes`** (B330). The relay holds a transaction's changes
+until its COMMIT, then writes it as one frame. A transaction big enough (600k
+rows of 1 KB) passed V8's string limit at encode: the frame threw, no app heard
+anything, the slot stayed pinned at it while WAL grew, and every restart
+replayed the same transaction. Each transaction may now buffer `txBytes`
+(default 4 MiB, below `socketBytes`' default so one transaction alone never
+trips the backlog cap) of change text. Past it the relay keeps none of its rows,
+and every table it touched goes out as a `{ "c": "m" }` doubt marker — the
+whole-table mark a lost decode already takes — in both modes: a matching
+connection gets table-level marks, a transaction-mode one a frame with no rows
+for them. Memory per transaction is the budget, the frame stays small and the
+slot advances. A transaction that large refreshes most queries on its tables
+anyway. `/metrics#oversized` counts them.
 
 **Slow connections.** Each connection's unsent backlog is capped at
 `socketBytes`; exceeding it closes the socket (code 1013, reason `backlog`). The
@@ -551,6 +567,7 @@ const client = createClient<Models>({
   "slot": "cosmo_relay_cosmo",
   "streaming": true,
   "transactions": 1204, // consumed (filtered-empty ones included)
+  "oversized": 0, // transactions past txBytes, sent as whole-table marks (B330)
   "frames": 3880, // frames written to sockets, of every kind
   "bytesOut": 5120334,
   "connections": 3,

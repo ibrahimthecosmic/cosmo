@@ -56,7 +56,10 @@ Every class's constructor is covered, with the options object it takes (see
 
 Public types of `cosmo`: what the guides, the generated files and application
 code name. A type's name, its type parameters and what it accepts or produces
-are covered; how the compiler prints it in a hover or an error is not.
+are covered; how the compiler prints it in a hover or an error is not. What a
+row type produces includes its nullability: a to-one relation in a `Result` is
+`| null` exactly where the runtime can return `null` — an optional foreign key,
+a `HasOne`, and a soft-deletable target read without `withDeleted: true` (B332).
 
 <!-- surface: cosmo types -->
 

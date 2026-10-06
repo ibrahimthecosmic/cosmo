@@ -855,6 +855,11 @@ rows, iterate it with `for await`, or listen to its events; await or iterate it
 before its first event (in the same tick you create it) — nothing is held until
 you do, so a stream read through its events alone keeps no rows.
 
+Inside a `$transaction` a stream runs on the transaction's connection, in a
+savepoint: a failure undoes the stream and the transaction goes on, and its rows
+commit when the transaction does — so `finish` reports `committed: false` there.
+Await or drain it before the transaction's next statement.
+
 A stream writes 1,000 rows per statement and reads them back through your
 projection, in order: the input's for `createMany` (10,000 rows: about 0.5 s),
 the pick's for `updateMany`, `deleteMany` and `restore` — one statement to pick

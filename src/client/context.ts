@@ -40,6 +40,10 @@ export interface Ctx {
    * extraction path instead of embedding the value. Unset ⇒ values embed
    * directly (cache off, or unit compiles). */
   rec?: Recording;
+  /** Report a required translated column that decoded null — its row has
+   * no translation row (B339): once per model, through the client's
+   * `onWarning`. Unset in unit compiles. */
+  missingTranslation?: (model: string, prop: string) => void;
   /** Monotonic alias source; deterministic per query shape, so SQL text is
    * stable and prepared statements cache. The same per-statement object
    * carries the compile's running budgets (B159): query values bound so

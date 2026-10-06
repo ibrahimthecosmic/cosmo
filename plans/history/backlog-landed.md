@@ -9,6 +9,469 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## The WAL's odd shapes, a real-world schema, types against runtime at random, isolation under real anomalies (assessment 2026-10-07, nineteenth round; landed 2026-10-07)
+
+Four lenses no round had run, inline, judged against the 1.0 bar. Probes are in
+`probe/round19/` (git-excluded). The scratch databases are `cosmo_probe_r19_*`,
+on `cosmo-postgis` (PG 18, port 5433) and on two throwaway containers:
+`cosmo-r19-wal` (PG 18, port 5440, `max_prepared_transactions=20`, which holds
+the GitLab schema) and `cosmo-r19-pg13` (PG 13, port 5441).
+
+- **The WAL's odd shapes.** Live queries fed what the decoder rarely sees, with
+  a fresh read as the oracle after each shape. The shapes were transactions
+  spilled past `logical_decoding_work_mem = 64kB` and streamed before commit,
+  their aborts, rolled-back savepoints, nested savepoints, 60 subtransactions
+  half rolled back, 2PC (`COMMIT PREPARED` / `ROLLBACK PREPARED`, big and
+  small), `TRUNCATE … CASCADE` inside a streamed transaction, and a streamed
+  transaction interleaved with small commits (`wal1.ts`). They ran on all four
+  transports (direct, durable slot, relay, relay matching) and on PG 13's
+  protocol v1. Then replica identity flipped under a running client
+  (DEFAULT→FULL→USING INDEX→NOTHING, and FULL→DEFAULT against the artifact),
+  unchanged TOAST in update images (plain and FULL), and DDL while live
+  (`wal2.ts`). Then one 1M-row transaction (`wal3.ts`), changes applied by a
+  Postgres subscription, which carry an Origin message (`wal4.ts`), and two
+  relays on one cluster (`slotclash*.ts`).
+  - **Held:** every shape on every transport, PG 13 included. An abort or a
+    rolled-back savepoint costs no refresh. Identity drift warns and degrades
+    (the relay logs it in matching mode). TOAST `undefined` keeps candidates.
+    The direct transport takes a 600k × 1 KB transaction at 301 MB peak.
+  - **The yield:** the relay loses a big enough transaction (B330), and relays
+    on two databases form a phantom set (B333).
+- **A real-world schema.** GitLab's `db/structure.sql` (1,464 tables, 391
+  triggers, 337 functions, 105 partitioned tables): pull, generate, type-check,
+  writes through its triggers and partitions, then `subscription-setup` and live
+  queries (`gl1.ts`–`gl4.ts`, project in `gl/`).
+  - **Held:** pull 3.2 s, generate 5.7 s, 585 MB peak; 1,105 models; a user file
+    cold-checks in 11.8 s; `createClient` 77 ms; `$verify` 338 ms;
+    `subscription-setup` 1.5 s, with the TRUNCATE mark trigger on 374
+    partitions. Trigger-assigned ids round-trip, nested creates included. Live
+    queries on a partitioned table hold through a partition attached while live.
+  - **The yield:** duplicate foreign keys break every pull after the first
+    (B331); compound foreign keys get `Ref` names that hide which is which
+    (B334); NOT NULL spelled as a CHECK is read as nullable (B336).
+- **Types against runtime at random.** A seeded generator driven by the
+  artifact's own column and relation tables, over the e2e fixture (custom
+  columns, i18n, polymorphic, soft delete, every decode family). It runs random
+  reads (select/include/omit to depth 3, `_count`, relation aggregates,
+  `aggregate`, `groupBy`) and writes in a rolled-back transaction (update,
+  delete, upsert, restore with random projections), plus targeted shapes
+  (`lang`, `withDeleted`, cursor, `distinct`). Each result is emitted as a
+  literal (`Date`, `bigint`, `Uint8Array` spelled as such) and assigned to the
+  call's inferred type. Each call cosmo refused becomes a `@ts-expect-error`
+  (`types/gen.ts`, `types/triage.py`; seeds 1–8, about 2,200 calls).
+  - **Held:** value kinds, nullability and keys for every decode family at every
+    depth; `uuid`/`boolean` in `_min`/`_max` refused by both sides; a
+    polymorphic `select` without its discriminator types as the members' common
+    keys, which is sound and documented.
+  - **The yield:** soft-deleted to-one targets (B332), streams inside a
+    transaction (B329, found by the write half), tsvector projection at runtime
+    (B335), the discriminator column (B337), two refusal mismatches (B338), rows
+    with no translation (B339).
+- **Isolation under real anomalies.** A barrier on the first attempt forces the
+  overlap (`iso1.ts`, `iso2.ts`): write skew at three settings, 200 concurrent
+  transfers under `serializable` + retry with a live sum watching, 50
+  lost-update increments under `repeatable read`, a deadlock pair, a 40001
+  caught by user code, and a statement failure swallowed before COMMIT.
+  - **Held:** write skew happens at read committed (20/20 shifts emptied, so the
+    harness overlaps) and never under `serializable`. Retry turns 20 failures
+    into 0. Transfers keep their sum across 1,110 attempts, with commit-time
+    40001s retried. RR increments come out exact. A deadlock retries to two
+    successes. A 40001 the body caught is still retried. The callback form
+    rethrows a swallowed failure instead of committing.
+  - **The yield:** the manual form's `$commit` reports success for a transaction
+    Postgres rolled back (B328).
+
+### B328 — `$commit` resolves on a transaction Postgres rolled back (landed 2026-10-07)
+
+- **Where from:** the isolation lens (`probe/round19/iso2.ts`, case b2).
+- **What a user hits:** on the manual form, a statement fails, the caller
+  catches it (a helper that logs and swallows, an "optional" insert), and calls
+  `$commit()`. Postgres answers a COMMIT in an aborted transaction with
+  `ROLLBACK`, not an error. `client.$commit` (`transaction.ts`, `finish`) sends
+  `commit` and never reads the reply, so it resolves, records `committed` and
+  flushes the self-write marks. Nothing was written. Repro: insert a ledger row,
+  swallow a unique violation, `$commit()`. It resolves, and the ledger goes 0
+  → 0. The callback form gets this right: it rethrows the swallowed error.
+- **Candidate fix:** check the command tag `commit` returns. On `ROLLBACK`,
+  reject with `TransactionAbortedError`, with the first failure the transaction
+  saw as `cause` (it is tracked for the callback form), count it in
+  `commitErrors`, and drop the marks. Pin it e2e.
+- **Decision (2026-10-07, delegated by the user):** Fix as proposed; no contract
+  choice. Read COMMIT's command tag; on `ROLLBACK` reject with
+  `TransactionAbortedError` (cause: the first failure), count a commit error,
+  drop the buffered marks.
+- **Landed:** `transaction.ts#finish` returns COMMIT's command tag, and
+  `$commit` rejects with `TransactionAbortedError` when it is `ROLLBACK` ("the
+  transaction was aborted by `model.verb (Name)` and Postgres rolled it back"),
+  counting a commit error and dropping the marks. The cause is the transaction's
+  last recorded failure, the one right after savepoint recovery; a raw
+  `$execute` failure the body swallowed leaves no cause, and the message then
+  names no statement. Pinned e2e in `transaction_test.ts`.
+
+### B329 — every bulk mutation stream inside a transaction never settles (landed 2026-10-07)
+
+- **Where from:** the types lens's write half
+  (`probe/round19/types/
+  stream_probe.ts`, `stream_manual.ts`).
+- **What a user hits:** `tx.topic.createMany({ data, stream: true, select })`
+  inside a `$transaction` callback or a manual transaction never resolves,
+  whether awaited or iterated. The same goes for `updateMany` and `deleteMany`
+  streams. The identical call on the root client returns at once. The types
+  accept it, and `mutations.md` describes a stream's `finish` reporting whether
+  "the enclosing transaction committed", so it is meant to work. No session
+  shows as waiting on the server, so the hang is in the client. The stream opens
+  its own transaction with `core.sql.begin` (`stream.ts`, the IIFE after
+  `runSlice`), while the non-stream chunked `createMany` (`ownTransaction`)
+  works inside a transaction (2,500 rows, rolled back cleanly). No test runs a
+  mutation stream on a transaction client.
+- **Candidate fix:** on a transaction client, run the stream's slices on the
+  transaction's connection in a savepoint (all-or-nothing: one savepoint;
+  `continueOnError`: per-row savepoints as today), and report `committed` only
+  after the enclosing COMMIT. If that is not wanted, refuse it at the type and
+  at runtime with a message. A hang is the one wrong answer. Pin it for all
+  three verbs on both transaction forms.
+- **Decision (2026-10-07, delegated by the user):** Make streams work inside a
+  transaction, not refuse them. On a transaction client the stream runs on the
+  transaction's own connection inside a savepoint (all-or-nothing: one savepoint
+  released at the end; `continueOnError`: a savepoint per row, as today).
+  `finish` reports `committed: false` there, because its rows commit with the
+  enclosing transaction; the spec and guide say so. Why: the types already allow
+  it, `mutations.md` already describes a stream inside an enclosing transaction,
+  and a bulk import or claim that is part of a larger unit of work is exactly
+  where a stream is wanted. Refusing would remove a feature to avoid a bug.
+- **Landed:** `stream.ts` runs the stream's work in a savepoint when the client
+  is a transaction client (`inSavepoint`): the driver's `tx.savepoint` on the
+  callback form, because the driver's `begin` scope records any failed statement
+  outside one as fatal, and plain `SAVEPOINT` / `ROLLBACK TO` / `RELEASE`
+  statements on the manual form's reserved connection, which has no `savepoint`.
+  `continueOnError` keeps its per-row savepoints inside the stream's own.
+  `finish` reports `committed: false` inside a transaction, and an awaited
+  stream resolves on success rather than on commit. Pinned e2e for all three
+  verbs on both forms (`mutation_test.ts`).
+
+### B330 — the relay loses a transaction too big to frame, and pins its slot (landed 2026-10-07)
+
+- **Where from:** the WAL lens (`probe/round19/wal3.ts`,
+  `MODE=relay-match
+  N=600000 PAY=1000`).
+- **What a user hits:** `Relay.consume` (`src/relay/mod.ts`) buffers every
+  change of a transaction until COMMIT, then `JSON.stringify`s it into one
+  frame. Past V8's string limit (~512 MiB of JSON: 600k rows × 1 KB here) that
+  throws `RangeError: Invalid string length`. The fork logs "Transaction handler
+  failed — replication slot … cannot advance". Then:
+  - no app hears anything: a live `count` stays at 0 against a real 120,000,
+    with no error event and no reset;
+  - the slot stays pinned at that LSN while later transactions keep flowing, so
+    WAL grows without bound;
+  - every relay restart replays the same poison transaction.
+
+  Below the limit the cost is still the transaction's size. One 1M-row
+  transaction (100 B rows) peaked at 1.37 GB RSS with the relay and the app in
+  one process, against 258 MB direct, and 0.94 GB in matching mode, which needs
+  no row images at all. Without matching, the 152 MB of frames passed the 8 MiB
+  `socketBytes` cap, so every app was disconnected and reset.
+- **Candidate fix:** bound what a transaction may buffer (`relay.txBytes`,
+  default a few MiB). Past it, stop keeping that table's rows and put the table
+  in the frame's `doubtful` set, the whole-table mark the `m` path already
+  carries. Matching connections then get table-level marks and the rest a frame
+  with no rows for it. Memory becomes O(budget), the frame stays small, and the
+  slot advances. Pin it with a transaction past the budget: live correct, RSS
+  bounded, slot confirmed past it.
+- **Decision (2026-10-07, delegated by the user):** Add `relay.txBytes` (flag
+  `--tx-bytes`), default 4 MiB of encoded change per transaction. Past it, the
+  relay stops keeping that transaction's rows and sends its tables as
+  whole-table doubt (the existing `doubtful` path) in both modes. Why 4 MiB:
+  below the 8 MiB `socketBytes` default, so one transaction alone can never trip
+  the backlog disconnect, and far below V8's string limit. A transaction that
+  large refreshes most queries on its tables anyway, so the precision lost is
+  small, while memory becomes bounded and the slot always advances.
+- **Landed:** `RelayOptions.txBytes` (`relay.txBytes`, `--tx-bytes`, default 4
+  MiB). `consume` sums each change's encoded size; past the budget it drops the
+  rows it kept, keeps none after, and adds every table the transaction touched
+  to `doubtful`, so both modes get whole-table marks. `/metrics` gains
+  `oversized` and the Prometheus text `oversized_transactions_total`. The
+  original repro (600k × 1 KB in matching mode) now holds: `oversized` 1, the
+  live count reaches 600,000, the relay's RSS peaked at 392 MB, and the slot is
+  confirmed at the head; the 152 s catch-up is the walsender decoding the
+  transaction. `relay_match_test.ts` runs its relay at 64 KiB and pins a
+  2,000-row transaction past it in both modes.
+
+### B331 — two foreign keys on the same columns break every pull after the first (landed 2026-10-07)
+
+- **Where from:** the real-schema lens (GitLab `project_saved_replies`:
+  `fk_0ace76afbb … NOT VALID ON DELETE CASCADE` beside `fk_rails_0ace76afbb`,
+  the state a Rails FK swap leaves; `probe/round19/dupfk.ts`).
+- **What a user hits:** with two FKs over `(proj_id) → proj(id)`, the first pull
+  names them `Proj`/`ProjRef` (and `RepliesViaProj`/`RepliesViaProjRef`). The
+  second pull, on an unchanged database, reports `Proj` and `RepliesViaProj`
+  "gone since the last pull (its foreign key is gone)" and emits `ProjRef` twice
+  on the model and `RepliesViaProjRef` twice on the target. `generate` then
+  fails on `TS2300: Duplicate identifier`, and every pull after that repeats it.
+  The cache appears to key relations by column shape, so both FKs claim the same
+  cache entry. GitLab has this on several tables (`p_ci_builds` has three FKs to
+  `p_ci_pipelines`).
+- **Candidate fix:** treat FKs with identical `(columns → target columns)` as
+  one relation: emit it once and have the cache record the set. A second
+  constraint on the same columns describes the same relationship. If both must
+  stay, key the cache by constraint name with the shape as a fallback. Either
+  way, pin "pull twice, no diff" for the shape.
+- **Decision (2026-10-07, delegated by the user):** Merge FKs with identical
+  `(columns → target columns)` into one relation, and record the strongest of
+  their actions (any cascade or set-null counts, for B320's same-statement
+  marks). Why: two constraints on the same columns describe one relationship;
+  Postgres enforces both, but there is only one related row. Two names
+  (`Proj`/`ProjRef`) for one relation would be noise users must learn to ignore,
+  and the duplicate is usually transient (a Rails FK swap), so a name tied to it
+  would vanish on the next migration.
+- **Landed:** `introspect.ts#mergeDuplicates` merges foreign keys with the same
+  `(schema, table, column pairs)` into one, keeping the strongest
+  `onDelete`/`onUpdate` (cascade, then set null, then set default). It runs on a
+  table's own keys and on the keys lifted to a partitioned parent. Pinned in
+  `fk_actions_test.ts` (one `Project` relation, `onDelete: 'cascade'`, and a
+  second pull that changes nothing), and every merge arm is pinned in
+  `relations_test.ts` (the order Postgres returns the keys in decides which arm
+  the e2e takes); the round's repro pulls clean three times over.
+
+### B332 — a soft-deleted to-one target comes back `null` under a non-null type (landed 2026-10-07)
+
+- **Where from:** the types lens (seeds 2–8: `friendShip.Friend`,
+  `video.Author`; `soft-delete.md` "Edge cases").
+- **What a user hits:** a belongsTo over a NOT NULL FK, or a hasOne, whose
+  target model has `DeletedAt` types as the target row. When the target is
+  soft-deleted the runtime returns `null`, which the spec states for includes,
+  filters and order keys. `comment.Author.name` compiles and throws on the first
+  comment whose author was deleted. `select`, `include` and every depth agree;
+  `withDeleted: true` on the relation gives the row.
+- **Candidate fix:** in `Result`, a to-one relation whose target has a
+  `DeletedAt` key is `| null` unless the relation's argument carries
+  `withDeleted: true`. Most callers of a soft-deletable target will need a
+  narrowing they lack today, which is the point. The 1.0 surface must carry it,
+  and `compatibility.md`'s notes should say so. Pin both directions in
+  `type-tests.ts`.
+- **Decision (2026-10-07, delegated by the user):** Type a to-one relation
+  (belongsTo or hasOne) whose target model has a `DeletedAt` key as `| null`,
+  unless that relation's argument says `withDeleted: true`. Why: `null` is the
+  specified, normal runtime result whenever a target is soft-deleted; it is not
+  corrupt data. The type must say so, or user code crashes in production on the
+  first deleted author. It is a breaking type change, which is why it belongs
+  before 1.0, and the compiler points to every place that needs a narrowing.
+  Pins in `type-tests.ts`; the guide and `compatibility.md` note it.
+- **Landed:** `results.ts#ResolveRelation` adds `null` to a to-one relation
+  whose target has a `DeletedAtKey`, unless the relation's argument is
+  `{ withDeleted: true }`. Pins in `type-tests.ts` (`_b332*`, both directions,
+  nested); the existing pins that read through a soft-deletable target narrow
+  first now. `soft-delete.md` (guide and spec) and `compatibility.md` say so.
+
+### B333 — relays on two databases with one slot name form a phantom HA set (landed 2026-10-07)
+
+- **Where from:** the WAL lens (`probe/round19/slotclash.ts`, `slotclash2.ts`).
+- **What a user hits:** slot names are cluster-wide, and the default is
+  `cosmo_relay_<publication>`. Two apps on two databases of one cluster that
+  both keep the default publication `cosmo` therefore share `cosmo_relay_cosmo`.
+  The second relay gets "already streaming to pid … — another relay is running
+  on it; … or pass --ha to stand by and take over". With `--ha`, the two treat
+  each other as one set: `observe()` matches the slot by name without its
+  database, and peers come from a cluster-wide `pg_stat_activity` scan. Relay A
+  listed B as its standby. Given B a higher priority, A **demoted itself**
+  ("relay … outranks this process — handing the slot over"), and B could never
+  take a slot that "was not created in this database". So A's apps went dark,
+  with nothing in the database wrong. `relay-ha.md` pins "a slot belonging to
+  another database as a loud start failure" only for a free slot.
+- **Candidate fix:** select `s.database` in `observe()`. A slot in another
+  database is a start failure on every path (free, held, `--ha`) naming both
+  databases and `relay.slot`. Filter peers by `datname = current_database()`.
+  Consider a default slot name that includes the database. That changes the name
+  an existing deployment resumes from, so it would be an upgrading note or a 1.0
+  decision.
+- **Decision (2026-10-07, delegated by the user):** Keep the default slot name;
+  add the loud checks. `observe()` reads the slot's database, and a slot
+  belonging to another database fails start on every path (free, held, `--ha`),
+  naming both databases and `relay.slot`. HA peers are filtered to the same
+  database. Why not rename the default: an existing relay upgraded to a new
+  default name would create a new slot and leave the old one behind, and an
+  abandoned slot pins WAL until the disk fills. That trade is worse than the
+  collision, which the checks turn into a clear start-up error with the fix in
+  it.
+- **Landed:** `cli/relay.ts#observe` reads the slot's database and
+  `current_database()`, and a slot in another database fails start on every
+  path, naming both databases and suggesting `cosmo_relay_<pub>_<db>` as
+  `relay.slot`. Peers are filtered to `datname = current_database()`. Pinned in
+  `relay_ha_test.ts` (a second database's relay on the same slot name is no peer
+  and is refused). The foreign-slot step used to be the only one that reached
+  the acquisition's rethrow of a `START_REPLICATION` failure, which the new
+  check now stops earlier; the gate caught it, and a step with a `test_decoding`
+  slot under the name reaches it now.
+
+### B334 — compound foreign keys are named after the target, with `Ref` to tell them apart (landed 2026-10-07)
+
+- **Where from:** the real-schema lens (GitLab `p_ci_builds`).
+- **What a user hits:** `belongsToName` (`relations.ts`) derives a name from the
+  column only for a single-column FK. A compound FK takes the target's name, and
+  a collision appends `Ref` in FK order. On `p_ci_builds`, `PCiPipeline` is the
+  auto-canceled-by pipeline
+  (`(auto_canceled_by_partition_id, auto_canceled_by_id)`), `PCiPipelineRef` the
+  build's own (`(partition_id, commit_id)`), and `PCiPipelineRefRef` the
+  upstream one. `include: { PCiPipeline: true }` reads the wrong pipeline, and
+  nothing in the name says so. The same rule names cosmo's own tenancy shape,
+  `(tenant_id, assignee_id)` and
+  `(tenant_id, reporter_id) → users(tenant_id,
+  id)`, as `User`/`UserRef`.
+- **Candidate fix:** for a compound FK, drop the pairs whose local and foreign
+  names are equal (the shared partition or tenant column) and apply the
+  single-column rule to what is left: `auto_canceled_by_id → id` gives
+  `AutoCanceledBy` and `commit_id` gives `Commit`. Fall back to the target name
+  only when that does not narrow to one column. Names already in a cache stay
+  (B318's hold), so only new relations and fresh projects move.
+- **Decision (2026-10-07, delegated by the user):** Adopt the new rule for new
+  names only. For a compound FK, drop the pairs whose local and foreign column
+  names are equal (the shared tenant or partition column) and name from what is
+  left with the single-column rule; fall back to the target's name when that
+  does not leave exactly one column. Names a cache already holds stay (B318), so
+  no existing project's code moves. Why: the current names are actively
+  misleading (`PCiPipeline` reads as "the build's pipeline"), and cosmo's own
+  recommended tenancy shape produces exactly these compound FKs.
+- **Landed:** `relations.ts#belongsToName` drops the pairs whose names are
+  equal, applies the single-column rule when one is left, and otherwise names
+  the relation from a prefix every remaining local column shares as
+  `<prefix>_<foreign column>`. That last rule goes beyond the decision: without
+  it, the decision's own example
+  (`(auto_canceled_by_partition_id,
+  auto_canceled_by_id) → (partition_id, id)`)
+  leaves two pairs and would keep the target's name; with it, it is
+  `AutoCanceledBy`. Pinned in `relations_test.ts`
+  (`AutoCanceledBy`/`Commit`/`Pipeline`, `Assignee`/`Reporter`).
+
+### B335 — the runtime projects a tsvector column the types refuse (landed 2026-10-07)
+
+- **Where from:** the types lens (`probe/round19/types/tsv_probe.ts`).
+- **What a user hits:** `full-text-search.md` makes a search column
+  filter/order-only: "never selectable … or `omit`-able". The types enforce that
+  at top level and nested. The runtime accepts `select: { search: true }` at any
+  depth and returns the lexeme text (`'content':4B 'hello':1A,2B`), and accepts
+  `omit: { search: true }`. A JS caller, an `as any`, or a query built from
+  request input gets output the contract says never exists.
+- **Candidate fix:** refuse it in projection intake, the way a custom column
+  without its args is refused, with a message naming the spec. Pin select,
+  nested select and omit.
+- **Decision (2026-10-07, delegated by the user):** Refuse at runtime, in
+  projection intake, for `select` at any depth and for `omit`, naming
+  `full-text-search.md`. Why: the types already refuse it, and the house rule is
+  that the runtime refuses what the types refuse, so JS callers and
+  request-built queries get the same contract.
+- **Landed:** `compile.ts#refuseSearchColumn` refuses a tsvector column in
+  `select` (any depth) and `omit`, naming `full-text-search.md`. Pinned in
+  `input_refusals_test.ts`. `relay_match_test.ts`'s generated-column step
+  selected the search column; it now watches it through a `search` filter.
+
+### B336 — a NOT NULL spelled as a validated CHECK pulls as nullable (landed 2026-10-07)
+
+- **Where from:** the real-schema lens (GitLab:
+  `CHECK ((project_id IS NOT
+  NULL))` on `p_ci_pipelines`,
+  `project_namespace_id` on `projects`, `work_item_type_id` on `issues`).
+- **What a user hits:** adding NOT NULL to a big table online means a
+  `CHECK
+  (col IS NOT NULL) NOT VALID`, then `VALIDATE`. Many teams stop there,
+  and Postgres itself honors such a check when it later sets NOT NULL. `pull`
+  types the column `Nullable` and optional in `create`, so a missing value
+  type-checks and fails at runtime with a check violation.
+- **Candidate fix:** in introspection, a **validated** single-column check whose
+  expression is exactly `col IS NOT NULL` makes the column non-null. A
+  `NOT VALID` one stays nullable. Pin both.
+- **Decision (2026-10-07, delegated by the user):** Read a validated
+  single-column `CHECK (col IS NOT NULL)` as NOT NULL; a `NOT VALID` one stays
+  nullable. Why: once validated, Postgres guarantees no row breaks it (it uses
+  the same proof to skip the scan in `SET NOT NULL`), so the type is simply more
+  accurate. An unvalidated one may still have NULL rows, so treating it as NOT
+  NULL would make the types lie.
+- **Landed:** the column query reads `nullable` as `NOT attnotnull` and no
+  validated single-column check whose `pg_get_expr` is exactly
+  `(col IS NOT NULL)` (the format checked on PG 13 and 18). Pinned in
+  `pull_test.ts` with a validated and a `NOT VALID` check.
+
+### B337 — a polymorphic discriminator reads as the map's keys but writes as any string (landed 2026-10-07)
+
+- **Where from:** the types lens (seed 7, q288/q305).
+- **What a user hits:** `Tagging.taggableType` reads as `'Article' | 'Video'`
+  (the discriminator map, for narrowing), but `update`/`create` accept any
+  string. Writing `'w91'` succeeds, and the row then reads typed as a map key,
+  with `Taggable` non-null and `null` at runtime. The spec's non-goal
+  ("write-side correlation") is about pairing `entity` with `Record`'s target,
+  not about the column accepting values outside the map.
+- **Candidate fix:** narrow the discriminator column's write type to the map's
+  keys (a column whose Postgres enum already says so is unaffected). The read
+  type would stay narrow, which is right once writes are. Rows written outside
+  cosmo are the B339 question.
+- **Decision (2026-10-07, delegated by the user):** Narrow the discriminator
+  column's write type to the map's keys, and refuse an unmapped value at runtime
+  too. Why: the read type already promises the column is one of those keys, and
+  that promise only holds if writes keep it. Accepting any string on write makes
+  cosmo's own writes break its own read types. Breaking only for code that
+  writes values no read could ever narrow on.
+- **Landed:** `inputs.ts#DiscWrite` narrows the discriminator in `CreatePayload`
+  and `UpdatePayload` to the map's keys (null where the column allows it, a
+  column reference on update). At runtime `payload.ts` refuses an unmapped value
+  at bind time, so a statement-cache hit is checked too, and on the `createMany`
+  batch path, naming the path (`data[0].taggableType`) and the keys; that check
+  replaces the column's family check, which it is stricter than. Pins in
+  `type-tests.ts`, e2e in `mutation_test.ts`.
+
+### B338 — two calls the types accept that the runtime always refuses (landed 2026-10-07)
+
+- **Where from:** the types lens (`f52`/`f13`/`f117`; `f235`/`f248`,
+  `empty2.ts`).
+- **What a user hits:**
+  - `client.apiKey.aggregate({})` type-checks; the runtime refuses ("needs at
+    least one aggregate block").
+  - `upsert({ where, update: {}, create: {} })` on a model whose columns are all
+    optional type-checks; the runtime refuses "create needs at least one column
+    in this position". Yet `create({ data: {} })` and
+    `createMany({ data: [{}] })` on the same model insert defaults.
+- **Candidate fix:** require at least one block in `AggregateQuery`'s type, and
+  let upsert's insert branch use `DEFAULT VALUES` as `create` does.
+- **Decision (2026-10-07, delegated by the user):** Both as proposed.
+  `AggregateQuery` requires at least one aggregate block in its type. upsert's
+  insert branch accepts an empty `create` and inserts `DEFAULT VALUES`, as
+  `create` already does. Why: `create({ data: {} })` already works, so the
+  upsert refusal is an inconsistency, not a rule; and an aggregate with no
+  blocks has no result to return, so the type should refuse what the runtime
+  always will.
+- **Landed:** `aggregate`'s parameter carries `AggregateBlockCheck<Q>`, so a
+  query with no block fails to type-check. `AggregateQuery` itself is unchanged,
+  because making it a union broke the strict-key check; the zero-argument
+  overload is gone too. An empty create with a guard (upsert's insert branch)
+  compiles to `insert into t select where <guard>`, a zero-column SELECT that
+  fills every default on PG 13 and 18. Pinned in `type-tests.ts` and
+  `mutation_test.ts`.
+
+### B339 — required translated columns read `null` on a row with no translation (landed 2026-10-07)
+
+- **Where from:** the types lens (`probe/round19/types/i18n_probe.ts`).
+- **What a user hits:** `i18n.md` types a required translated column as `string`
+  because "`create` always writes one translation row". A row inserted another
+  way (a SQL seed, a migration, another app) reads `title:
+  null`, `meta: null`
+  under a `string`/object type, at every `lang`.
+- **Candidate fix:** keep the type and make the invariant hold. Either `$verify`
+  / `cosmo verify` report parents with no translation row, or the compiler
+  coalesces to a typed error. Or type the column `| null`. This is the user's
+  call; the first keeps today's ergonomics.
+- **Decision (2026-10-07, delegated by the user):** Keep `string`. When the
+  runtime decodes `null` for a required translated column, emit a `CosmoWarning`
+  (once per model, through `onWarning`) naming the model and the missing
+  translation row, and document in `i18n.md` that rows written outside cosmo
+  (SQL seeds, migrations, other apps) must carry a translation row. Why not
+  `| null`: it would add a null check to every read of every translated column,
+  for a state cosmo's own writes never produce. Why not throw: one bad row would
+  fail a whole list read, which is worse than one null. The warning makes the
+  broken invariant visible without breaking reads.
+- **Landed:** a value plan gains an `onNull` hook (`decode.ts`), which
+  `compile.ts#requiredTranslation` sets for required translated columns; the
+  first null per model per client emits `missing-translation` through
+  `onWarning` (`execute.ts`, keyed on the client's warn function). A hook rather
+  than a wrapping decoder keeps the plan's shared-value semantics. Pinned in
+  `read_test.ts`; `i18n.md` and `observability.md` (guide and spec) say so.
+
 ## The 1.0 surface again, the differentials widened, names under schema change (assessment 2026-10-06, eighteenth round; landed 2026-10-06)
 
 The first round judged against the 1.0 bar: a finding counts most when its fix

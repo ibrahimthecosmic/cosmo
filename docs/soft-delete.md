@@ -84,6 +84,20 @@ ada?.Posts.length; // deleted posts only
 ada?._count.Posts; // live + deleted
 ```
 
+A to-one relation to a soft-deletable model reads `null` when its row is
+deleted, whatever the foreign key says, so its type is `| null` — the compiler
+asks for the check before you read through it. `withDeleted: true` on the
+relation reads the row whatever its state, and drops the `null`:
+
+```ts
+const comments = await client.comment.findMany({ include: { Post: true } });
+comments[0]?.Post?.title; // null when the post is soft-deleted
+const withPosts = await client.comment.findMany({
+  include: { Post: { withDeleted: true } },
+});
+withPosts[0]?.Post.title; // the post, deleted or not
+```
+
 `deletedAt` stays an ordinary column for `select`, `where` and `orderBy`. An
 explicit `where: { deletedAt: … }` composes with the implicit filter rather than
 replacing it, so a query about deletion time needs `onlyDeleted: true` next to

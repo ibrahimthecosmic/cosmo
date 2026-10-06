@@ -82,7 +82,8 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
     "slot": "cosmo_relay_cosmo",
     "token": "env:COSMO_RELAY_TOKEN", // env: reference only
     "replayBytes": 67108864,
-    "socketBytes": 8388608
+    "socketBytes": 8388608,
+    "txBytes": 4194304
   }
 }
 ```
@@ -364,7 +365,12 @@ step 8).
    (`CREATE TYPE json AS ENUM …` in `public`, which an unqualified column
    resolves to) maps as the user's type, not the built-in. A column with
    `attgenerated <> ''` is `Generated<…>` rather than `Auto<…>`
-   (`generated-columns.md`).
+   (`generated-columns.md`). A column is `Nullable` unless it is `NOT NULL` or
+   carries a **validated** single-column `CHECK (col IS NOT NULL)` (B336) — the
+   online way to add NOT NULL to a big table (`NOT VALID`, then `VALIDATE`),
+   where many teams stop. Postgres guarantees no row breaks a validated check
+   (it uses the same proof to skip the scan in `SET NOT NULL`); a `NOT VALID`
+   one may still have NULL rows and stays nullable, as does a wider check.
 3. Derive relations from FKs: `BelongsTo` on the FK side, `HasMany`/`HasOne`
    (unique FK ⇒ `HasOne`) inverses, join-table detection for `HasManyThrough`
    pairs (emitted alongside, not instead of, the direct relations). A join table
@@ -386,6 +392,27 @@ step 8).
    `HasOne`/`HasOneThrough` inverse, and for a `BelongsTo` exactly when one of
    its FK columns is nullable — Postgres's default MATCH SIMPLE satisfies the
    constraint with no referenced row at all (backlog B47).
+
+   A compound key is named by the columns that tell it apart (B334): pairs whose
+   local and referenced columns share a name — the tenant or partition column a
+   key repeats, `(tenant_id, assignee_id) → users(tenant_id, id)` — are set
+   aside, and a single pair left is named by the rule above (`Assignee`). When
+   more are left and every local column is `<prefix>_<referenced column>` with
+   one prefix, the prefix names it
+   (`(auto_canceled_by_partition_id, auto_canceled_by_id) → (partition_id, id)`
+   is `AutoCanceledBy`). Otherwise it is the target's name. Before, every
+   compound key took the target's name, `Ref` telling them apart in key order,
+   so GitLab's `p_ci_builds.PCiPipeline` was the pipeline that cancelled the
+   build. Names a cache holds stay (below), so this moves only new relations and
+   first pulls.
+
+   Two foreign keys over the same `(columns → referenced columns)` are one
+   relation (B331): the state a Rails FK swap leaves (a `NOT VALID` copy beside
+   the original) describes one related row. The merged relation keeps the
+   stronger of each action (cascade, then set null, then set default — any
+   action over none), so the rows a delete changes are still marked (B320). Kept
+   twice, they were named `Proj` and `ProjRef`, claimed one cache entry, and
+   every pull after the first emitted `ProjRef` twice and failed `generate`.
 
    **Names stick to the committed cache** (B318, decided 2026-10-06). The rules
    above derive names from the schema alone, so an additive foreign key could
@@ -657,8 +684,9 @@ each overriding the matching `cosmo.json#relay` key: `--listen host:port`
 (default `127.0.0.1:7433`; port 0 binds a free one), `--slot name` (default
 `cosmo_relay_<publication>`), `--token env:NAME` (the shared secret's
 environment variable — a literal is refused), `--temporary` (the fork's
-temporary slot, for development), `--replay-bytes n` / `--socket-bytes n`
-(positive integers; the replay buffer and per-connection backlog caps), and
+temporary slot, for development), `--replay-bytes n` / `--socket-bytes n` /
+`--tx-bytes n` (positive integers; the replay buffer, the per-connection backlog
+and what one transaction may buffer before it goes whole-table), and
 `--insecure-no-auth` (run without a token; only on a loopback `listen`).
 `--publication` / `cosmo.json#publication` name the publication as for
 `subscription-setup`. The command runs until `SIGINT` or `SIGTERM` and then

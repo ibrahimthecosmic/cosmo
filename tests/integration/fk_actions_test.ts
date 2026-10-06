@@ -51,6 +51,14 @@ create table marks (
   note_id int not null references notes (id),
   label text not null
 );
+-- Two keys over one column pair (B331), as a Rails FK swap leaves them:
+-- one relation, with the stronger action.
+create table projects (id int primary key);
+create table replies (id int primary key, project_id int not null);
+alter table replies add constraint fk_b foreign key (project_id)
+  references projects (id) on delete cascade not valid;
+alter table replies add constraint fk_a foreign key (project_id)
+  references projects (id);
 `;
 
 const SEED = `
@@ -112,6 +120,24 @@ test('foreign-key actions: returned rows read the state the write left (B320)', 
           'on update cascade',
         );
         assertSame(rel('mark', 'Note').onDelete, undefined, 'no action');
+        assertSame(
+          Object.keys(artifact.models.reply.relations),
+          ['Project'],
+          'two keys over one column are one relation (B331)',
+        );
+        assertSame(rel('reply', 'Project').onDelete, 'cascade', 'stronger');
+      });
+
+      await t.step('a second pull changes nothing (B331)', async () => {
+        const base = readFileSync(join(dir, 'models.base.ts'), 'utf8');
+        const again = await runCli(['pull'], { cwd: dir });
+        assert(again.code === 0, `re-pull: ${again.err}`);
+        assert(!again.err.includes('gone since'), again.err);
+        assertSame(
+          readFileSync(join(dir, 'models.base.ts'), 'utf8'),
+          base,
+          'the same base file',
+        );
       });
 
       const { metadata } = await import(

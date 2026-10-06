@@ -938,3 +938,50 @@ test('pull: names under an additive schema change (B318, B323)', async (t) => {
     }
   });
 });
+
+test('pull: a validated CHECK (col IS NOT NULL) is NOT NULL (B336)', async () => {
+  // The online way to add NOT NULL to a big table: a CHECK NOT VALID, then
+  // VALIDATE. Many stop there, and Postgres itself honors the validated
+  // check; pull typed the column nullable.
+  const sql = `
+    CREATE TABLE pipelines (
+      id serial PRIMARY KEY,
+      project_id integer,
+      "Odd Name" integer,
+      pending integer,
+      wider integer,
+      CONSTRAINT project_nn CHECK ((project_id IS NOT NULL)),
+      CONSTRAINT odd_nn CHECK (("Odd Name" IS NOT NULL)),
+      CONSTRAINT wider_ck CHECK ((wider IS NOT NULL AND wider > 0))
+    );
+    ALTER TABLE pipelines ADD CONSTRAINT pending_nn
+      CHECK ((pending IS NOT NULL)) NOT VALID;
+  `;
+  await withDatabase('pull_check_nn', sql, async (url) => {
+    const dir = makeProjectDir();
+    try {
+      const done = await runCli([
+        'pull',
+        '--url',
+        url,
+        '--base',
+        join(dir, 'models.base.ts'),
+        '--entry',
+        join(dir, 'models.ts'),
+        '--import',
+        importSourceFor(dir),
+      ], { cwd: dir });
+      assert(done.code === 0, `pull: ${done.err}`);
+      const base = readFileSync(join(dir, 'models.base.ts'), 'utf8');
+      const line = (prop: string) =>
+        base.split('\n').find((l) => l.trimStart().startsWith(`${prop}:`));
+      assert(!line('projectId')!.includes('Nullable'), line('projectId')!);
+      assert(!line('oddName')!.includes('Nullable'), line('oddName')!);
+      // NOT VALID may still have NULL rows; a wider check is not the shape.
+      assert(line('pending')!.includes('Nullable'), line('pending')!);
+      assert(line('wider')!.includes('Nullable'), line('wider')!);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

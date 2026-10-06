@@ -9,7 +9,12 @@ import { insideCallback, refuseOuterScope } from './callback-scope.ts';
 import { adoptQueryPromise } from './query-promise.ts';
 import type { Ended, SelfWriteContext, SelfWriteImages } from './execute.ts';
 import { nearestName, showValue } from './context.ts';
-import { ConcurrencyError, CosmoError, mapError } from './errors.ts';
+import {
+  ConcurrencyError,
+  CosmoError,
+  mapError,
+  TransactionAbortedError,
+} from './errors.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { Counters } from './metrics.ts';
 import { clearTimeout, setTimeout } from '../runtime/timers.ts';
@@ -655,6 +660,23 @@ export function makeTransaction(
   return transaction;
 }
 
+/** What `$commit` rejects with when COMMIT rolled back (B328): the
+ * statement failure that aborted the transaction is its cause. */
+function rolledBack(ended: Ended): TransactionAbortedError {
+  const failure = ended.failure;
+  const by = failure === undefined
+    ? ''
+    : ` by ${failure.op.model}.${failure.op.verb} (${
+      (failure.error as Error).name
+    })`;
+  return new TransactionAbortedError({
+    message:
+      `cosmo: $commit: the transaction was aborted${by} and Postgres rolled it back — nothing in it was written; a failure caught inside a manual transaction still aborts it unless it ran inside a \`$savepoint\` (specs/transactions.md)`,
+    code: '25P02',
+    cause: failure?.error as Error | undefined,
+  });
+}
+
 /** `error` with the frames of the code that called `$transaction`
  * appended to its stack (B298), once: an error object the body throws
  * again keeps the one copy. Anything not an `Error` has no stack to add
@@ -722,9 +744,12 @@ async function manualTransaction(
   }
   let savepoints = 0;
   open.add(opened);
-  const finish = async (command: string): Promise<void> => {
+  /** `command`'s command tag: COMMIT in a transaction an earlier statement
+   * aborted answers `ROLLBACK`, not an error (B328). */
+  const finish = async (command: string): Promise<string> => {
     try {
-      await reserved.unsafe(command);
+      return (await reserved.unsafe(command) as unknown as { command: string })
+        .command;
     } catch (error) {
       throw mapError(schema, error);
     } finally {
@@ -757,7 +782,12 @@ async function manualTransaction(
     ended.closing = true;
     ending = (async () => {
       try {
-        await finish('commit');
+        if (await finish('commit') === 'ROLLBACK') {
+          // A failure the caller caught and swallowed aborted the
+          // transaction: Postgres rolled it back instead, and said so only
+          // in the tag (B328). The marks go with it.
+          throw rolledBack(ended);
+        }
       } catch (error) {
         ended.reason = 'rolled back';
         counters.transactions.failed++;
@@ -782,7 +812,7 @@ async function manualTransaction(
     ended.reason = 'rolled back';
     ended.closing = true;
     counters.transactions.failed++;
-    ending = finish('rollback');
+    ending = finish('rollback').then(() => {});
     return await ending;
   };
   // A supplied name lands in the SQL verbatim (quoted); omitted names are

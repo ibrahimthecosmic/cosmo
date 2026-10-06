@@ -690,6 +690,7 @@ test('B22 relay', async (t) => {
               token: 'env:COSMO_RELAY_TOKEN',
               replayBytes: 1024,
               socketBytes: 1024,
+              txBytes: 1024,
               // specs/relay-ha.md, read from the file here and overridden
               // by flags in the run below.
               ha: false,
@@ -767,6 +768,8 @@ test('B22 relay', async (t) => {
           '4096',
           '--socket-bytes',
           '2048',
+          '--tx-bytes',
+          '1024',
           '--ha',
           '--acquire-interval',
           '200',

@@ -135,6 +135,9 @@ and generate options its hand-off uses):
                          default 64 MiB).
   --socket-bytes <n>     relay: per-connection backlog cap (config:
                          relay.socketBytes; default 8 MiB).
+  --tx-bytes <n>         relay: what one transaction may buffer before its
+                         tables are sent as whole-table marks (config:
+                         relay.txBytes; default 4 MiB).
   --ha                   relay: stand by when the slot is held and take it
                          over when it clears, instead of exiting (config:
                          relay.ha; specs/relay-ha.md).
@@ -403,6 +406,8 @@ export async function main(args: string[]): Promise<number> {
             config.relay?.replayBytes ?? RELAY_DEFAULTS.replayBytes,
           socketBytes: byteFlag(values['socket-bytes'], '--socket-bytes') ??
             config.relay?.socketBytes ?? RELAY_DEFAULTS.socketBytes,
+          txBytes: byteFlag(values['tx-bytes'], '--tx-bytes') ??
+            config.relay?.txBytes ?? RELAY_DEFAULTS.txBytes,
           ha: values.ha === true || config.relay?.ha === true,
           acquireIntervalMs:
             byteFlag(values['acquire-interval'], '--acquire-interval') ??
@@ -631,6 +636,7 @@ const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
       'temporary',
       'replay-bytes',
       'socket-bytes',
+      'tx-bytes',
       'ha',
       'acquire-interval',
       'grace',
@@ -981,6 +987,7 @@ const OPTIONS = {
   temporary: { type: 'boolean' },
   'replay-bytes': { type: 'string' },
   'socket-bytes': { type: 'string' },
+  'tx-bytes': { type: 'string' },
   ha: { type: 'boolean' },
   'acquire-interval': { type: 'string' },
   grace: { type: 'string' },

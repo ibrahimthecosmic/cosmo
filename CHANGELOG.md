@@ -4,7 +4,9 @@
 
 The eighteenth assessment's findings (B318–B327), the first round judged against
 the 1.0 bar: what 1.0 would freeze that a later release could only change by
-breaking it.
+breaking it; then the nineteenth's (B328–B339): the WAL's odd shapes, a
+real-world schema (GitLab's), types against runtime at random, and isolation
+under real anomalies.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -18,8 +20,40 @@ refused by name, pointing at the new one. `db.$unscoped` no longer has
 (B322). Unknown keys inside `onConflict`, `subscribe`, `stream`, `lock`,
 `$disconnect()` and a `_count.select` entry are refused (B319).
 
+A to-one relation (belongsTo or hasOne) whose target model is soft-deletable is
+typed `| null` unless its argument says `withDeleted: true` (B332): `null` is
+what the runtime returns for a soft-deleted target, and the compiler now points
+at each read that needs a narrowing. A polymorphic discriminator column accepts
+only its map's keys on write, in the types and at runtime (B337).
+`aggregate({})` and `aggregate()` no longer type-check (B338); the runtime
+always refused them. On the next `pull`, a compound foreign key that no cached
+name holds is named from its own columns (`AutoCanceledBy`, `Assignee`) instead
+of its target's (B334); names a cache already holds stay. Two foreign keys on
+the same columns become one relation (B331), and a column with a validated
+`CHECK (col IS NOT NULL)` pulls as non-null (B336). A relay whose slot belongs
+to another database of the cluster now fails to start (B333): give each
+database's relay its own `relay.slot`.
+
+### Added
+
+- **`relay.txBytes` (`--tx-bytes`, default 4 MiB)** (B330): the encoded change
+  one transaction may buffer in the relay. Past it the relay keeps none of its
+  rows and sends its tables as whole-table marks, in both modes; `/metrics`
+  counts it as `oversized`, Prometheus as `oversized_transactions_total`.
+- **The `missing-translation` warning** (B339): a required translated column
+  that reads `null` because its row has no translation row (one written by a SQL
+  seed, a migration or another app) warns once per model through `onWarning`.
+  The type stays `string`.
+
 ### Changed
 
+- **A soft-deletable to-one target is `| null` in the result type** (B332),
+  unless the relation's argument carries `withDeleted: true`.
+- **A polymorphic discriminator writes only its map's keys** (B337); an unmapped
+  value is refused by the types and, for JS callers, at bind time.
+- **Compound foreign keys are named from their columns** (B334): the pairs a key
+  shares with its target (a tenant or partition column) are dropped, and what is
+  left names it, so `(tenant_id, assignee_id)` is `Assignee`, not `User`.
 - **Relation names stick to the committed cache** (B318). `pull` keeps the name
   the previous pull gave a relation, and a new one never takes a held name: a
   second key from `shipments` to `warehouses` is `WarehouseRef`, and `Warehouse`
@@ -40,6 +74,30 @@ refused by name, pointing at the new one. `db.$unscoped` no longer has
 
 ### Fixed
 
+- **`$commit` resolved on a transaction Postgres had rolled back** (B328). A
+  failure caught inside a manual transaction aborts it, and Postgres answers the
+  COMMIT with `ROLLBACK`; `$commit` now rejects with `TransactionAbortedError`,
+  the failure as its `cause`.
+- **A mutation stream inside a transaction never settled** (B329). It now runs
+  on the transaction's connection in a savepoint, and its `finish` reports
+  `committed: false`: its rows commit with the enclosing transaction.
+- **The relay lost a transaction too big to frame and pinned its slot** (B330).
+  A 600k-row transaction threw building its frame, no app heard of it, and every
+  restart replayed it; see `relay.txBytes` above.
+- **Two foreign keys on the same columns broke every pull after the first**
+  (B331), with a duplicate identifier in the generated code. They are one
+  relation now, with the stronger of their actions.
+- **Relays on two databases with one slot name formed a phantom HA set** (B333),
+  in which one could demote the other for good. HA peers are filtered to the
+  same database, and a slot of another database is a start failure that names
+  both.
+- **A tsvector column could be selected or omitted at runtime** (B335), which
+  the types and `full-text-search.md` refuse; the runtime refuses it too.
+- **A NOT NULL spelled as a validated CHECK pulled as nullable** (B336), so a
+  missing value type-checked and failed on the check. A `NOT VALID` check still
+  pulls as nullable.
+- **`upsert` refused an empty `create`** (B338) that `create({ data: {} })`
+  accepts; it inserts the defaults.
 - **A write's returned rows ignored its own foreign-key actions** (B320). A
   cascade, `set null` or `on update cascade` runs at statement end, after the
   projection read:

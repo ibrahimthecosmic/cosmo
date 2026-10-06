@@ -3121,6 +3121,56 @@ test('M2 read path', async (t) => {
             }
           },
         );
+
+        await t.step(
+          'a row with no translation warns once per model (B339)',
+          async () => {
+            // `create` always writes a translation row, so a required
+            // translated column types `string`; a row inserted another way
+            // read null under it with nothing said.
+            const warnings: Loose[] = [];
+            const watched = createClient({
+              cache: CACHE_OPTIONS,
+              connection: sql,
+              metadata,
+              custom: custom as never,
+              defaultLang: 'en',
+              onWarning: (warning: Loose) => void warnings.push(warning),
+            }) as Loose;
+            // Translated rows say nothing.
+            await watched.article.findMany({ select: { title: true } });
+            assertSame(warnings.length, 0, 'every seeded row has one');
+            await sql`insert into articles (id, user_id, slug, tags)
+                      values (900, 1, 'b339-no-translation', '{}')`;
+            try {
+              const row = await watched.article.findOne({
+                where: { id: 900 },
+                select: { id: true, title: true, meta: true },
+              });
+              assertSame(row, { id: 900, title: null, meta: null }, 'null');
+              assertSame(warnings.length, 1, 'one warning');
+              assertSame(warnings[0].code, 'missing-translation', 'its code');
+              assert(
+                warnings[0].message.startsWith(
+                  'cosmo: article.title read null, but it is a required translated column and its row has no translation row',
+                ),
+                warnings[0].message,
+              );
+              // Once per model: again, nested, and at another lang.
+              await watched.user.findOne({
+                where: { id: 1 },
+                include: { Articles: { select: { title: true } } },
+              });
+              await watched.article.findMany({
+                lang: 'bn',
+                where: { id: 900 },
+              });
+              assertSame(warnings.length, 1, 'still one');
+            } finally {
+              await sql`delete from articles where id = 900`;
+            }
+          },
+        );
       } finally {
         await sql.end();
         rmSync(dir, { recursive: true });

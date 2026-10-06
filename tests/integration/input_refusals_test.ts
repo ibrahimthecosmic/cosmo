@@ -329,6 +329,38 @@ test('wrong input is refused by name', async (t) => {
           });
         });
 
+        await t.step('a search column is never projected (B335)', async () => {
+          // The types refuse both; the runtime returned the lexeme text.
+          for (
+            const [run, fragment] of [
+              [
+                () => client.video.findMany({ select: { search: true } }),
+                'cosmo: video: `select.search` is a search column — it filters (`where`) and orders (`orderBy: { rank }`) and is never selected or omitted (specs/full-text-search.md)',
+              ],
+              [
+                () =>
+                  client.user.findMany({
+                    select: { Videos: { select: { search: true } } },
+                  }),
+                '`select.Videos.select.search` is a search column',
+              ],
+              [
+                () =>
+                  client.video.update({
+                    where: { id: 1 },
+                    data: {},
+                    select: { search: true },
+                  }),
+                '`select.search` is a search column',
+              ],
+              [
+                () => client.video.findMany({ omit: { search: true } }),
+                '`omit.search` is a search column',
+              ],
+            ] as [() => Promise<unknown>, string][]
+          ) await assertThrows(run, fragment, fragment);
+        });
+
         await t.step(
           'the protocol parameter limit names `in` (B136)',
           async () => {

@@ -45,16 +45,17 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing. The eighteenth round (B318–B327, judged against the 1.0 bar) is merged
-on `main`, with B316/B317 before it, all under `CHANGELOG.md`'s `Unreleased`;
-the backlog is empty. The release waits: the user's call (2026-10-07) is to
-accumulate a few more assessment rounds before cutting v0.17.0. When it is cut
-it ships a format 4 artifact and cache version 3 (its upgrading note says to
-re-run `pull` then `generate`), and the examples' re-pin must regenerate them
-with it. Next is the nineteenth round. The 1.0 exit rule discussed with the
-user: release after two rounds in a row whose findings could all ship as a 1.x
-patch or minor — round 18's could not (renames, a narrowed `$unscoped`, a new
-error reason).
+Nothing. The nineteenth round (the WAL's odd shapes, a real-world schema, types
+against runtime at random, isolation under real anomalies; B328–B339) is merged
+on `main` after the eighteenth (B318–B327) and B316/B317, all under
+`CHANGELOG.md`'s `Unreleased`; the backlog is empty. The release waits: the
+user's call (2026-10-07) is to accumulate a few more assessment rounds before
+cutting v0.17.0. When it is cut it ships a format 4 artifact and cache version 3
+(its upgrading note says to re-run `pull` then `generate`), and the examples'
+re-pin must regenerate them with it. Next is the twentieth round. The 1.0 exit
+rule discussed with the user: release after two rounds in a row whose findings
+could all ship as a 1.x patch or minor — rounds 18 and 19 could not (round 19
+types a soft-deletable to-one relation `| null`, B332).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to

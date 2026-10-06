@@ -879,6 +879,49 @@ test('M3 transactions', async (t) => {
         await tx.$rollback();
       });
 
+      await t.step(
+        '$commit after a swallowed failure rejects (B328)',
+        async () => {
+          // Postgres answers COMMIT in an aborted transaction with a ROLLBACK
+          // tag, not an error: $commit used to resolve, and nothing was
+          // written.
+          const before = await client.label.count();
+          const errorsBefore = client.$metrics().transactions.commitErrors;
+          const tx = await client.$transaction();
+          await tx.label.create({ data: { name: 'b328-written' } });
+          await tx.label.create({ data: { name: 'news' } }).catch(() => {});
+          let rejected: Loose;
+          try {
+            await tx.$commit();
+          } catch (error) {
+            rejected = error;
+          }
+          assert(rejected instanceof TransactionAbortedError, 'rejects');
+          assert(rejected.cause instanceof UniqueViolationError, 'the cause');
+          assert(
+            rejected.message.includes(
+              'aborted by label.create (UniqueViolationError) and Postgres rolled it back',
+            ),
+            rejected.message,
+          );
+          assertSame(await client.label.count(), before, 'nothing written');
+          assertSame(
+            client.$metrics().transactions.commitErrors,
+            errorsBefore + 1,
+            'a commit error',
+          );
+          await tx.$rollback(); // the documented catch: a no-op
+          // A failure cosmo never saw (raw SQL) still rejects; no cause.
+          const raw = await client.$transaction();
+          await raw.$execute`select 1/0`.catch(() => {});
+          await assertThrows(
+            () => raw.$commit(),
+            'cosmo: $commit: the transaction was aborted and Postgres rolled it back',
+            'raw failure',
+          );
+        },
+      );
+
       await t.step('retry is the callback form’s alone', async () => {
         // The type layer keeps `retry` off both option types; this is the
         // untyped caller (a pre-built options object dodges the excess

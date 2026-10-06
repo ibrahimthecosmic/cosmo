@@ -550,6 +550,9 @@ export type PropPlan =
      * bytes): a decode that must not alias its source copies it. Absent on
      * primitive carriers and on decoded values, which are fresh anyway. */
     shared?: true;
+    /** Called when the value is `null`: a required translated column's
+     * missing translation row (B339). */
+    onNull?: () => void;
   }
   | { kind: 'row'; alias: string; row: RowPlan; many: boolean }
   | {
@@ -647,6 +650,7 @@ function decodeValue(
   value: unknown,
   copy: boolean,
 ): unknown {
+  if (value === null && plan.onNull !== undefined) plan.onNull();
   if (plan.decode !== undefined) return plan.decode(value);
   return copy && plan.shared === true && value !== null
     ? copyShared(value)

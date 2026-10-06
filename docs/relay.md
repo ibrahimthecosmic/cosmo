@@ -43,7 +43,8 @@ The relay reads the same `cosmo.json` as every other command: `url` (or
     "slot": "cosmo_relay_cosmo", // default: cosmo_relay_<publication>
     "token": "env:COSMO_RELAY_TOKEN", // required unless --insecure-no-auth
     "replayBytes": 67108864, // 64 MiB replay buffer, default
-    "socketBytes": 8388608 // 8 MiB per-connection backlog cap, default
+    "socketBytes": 8388608, // 8 MiB per-connection backlog cap, default
+    "txBytes": 4194304 // 4 MiB a transaction may buffer before it goes whole-table, default
   }
 }
 ```
@@ -56,7 +57,13 @@ pnpm exec cosmo relay --temporary --insecure-no-auth     # development, loopback
 
 Flags override the file: `--listen host:port`, `--slot name`,
 `--token env:NAME`, `--temporary`, `--replay-bytes n`, `--socket-bytes n`,
-`--insecure-no-auth`.
+`--tx-bytes n`, `--insecure-no-auth`.
+
+A transaction bigger than `txBytes` (4 MiB of changed values by default) is not
+sent row by row: the relay keeps none of its rows and marks its tables whole, so
+every query on them refreshes once. That bounds the relay's memory and keeps the
+slot moving whatever one transaction writes; `oversized` in `/metrics` counts
+them.
 
 - **The token is a shared secret** the apps present on connect. It is always an
   `env:` reference — a literal in `cosmo.json` or on the command line is
@@ -71,7 +78,10 @@ Flags override the file: `--listen host:port`, `--slot name`,
   first one's pid. It survives a relay restart — that is what lets a restart
   resume the apps instead of resetting them — and pins WAL while the relay is
   down, so remove it with `cosmo subscription-setup --drop-slot <name>` when you
-  retire the relay. `--temporary` uses a throwaway slot for development.
+  retire the relay. `--temporary` uses a throwaway slot for development. Slot
+  names are cluster-wide: two databases on one server that both keep the
+  publication `cosmo` would share the default, so the second relay fails at
+  start naming both databases — give each database's relay its own `relay.slot`.
 - **The publication must exist**: run `cosmo subscription-setup` first. The
   relay decodes only the tables some connected app is watching, whatever the
   publication covers.
@@ -427,6 +437,7 @@ Every endpoint takes the token as `Authorization: Bearer <token>`.
   `instance`, `priority`, `peers`, `failbacks` (times this process handed the
   slot to a higher priority), `deferrals` (polls on which it left a free slot to
   a better-placed peer), `promotions`, `demotions`, `stalls`, `transactions`,
+  `oversized` (transactions past `txBytes`, sent as whole-table marks),
   `frames`, `bytesOut`, `connections`, `disconnects` by reason (`closed`,
   `protocol`, `backlog`, `shutdown`, `failover`), `outages`, `lagMs`, `quietMs`
   (since its replication stream last delivered anything, keepalives included —

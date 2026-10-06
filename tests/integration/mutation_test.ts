@@ -1832,6 +1832,78 @@ test('M3 mutations', async (t) => {
 
       // ---------------- upsert ----------------
 
+      await t.step(
+        'a discriminator writes a key of its map (B337)',
+        async () => {
+          // The read type promises one of the map's keys; a write of any other
+          // string succeeded, and the row read typed as a map key with
+          // `Taggable` non-null and null at runtime.
+          const refusal =
+            "cosmo: tagging: `data.taggableType` is a discriminator — it must be one of 'Article', 'Video', the keys of its polymorphic relation's map, got \"w91\" (specs/polymorphic-relations.md)";
+          const bad = { topicId: 1, taggableType: 'w91', taggableId: 1 };
+          await assertThrows(
+            () => client.tagging.create({ data: bad }),
+            refusal,
+            'create',
+          );
+          // The cached statement checks it too: a string is a string to the
+          // shape key.
+          await client.$transaction(async (tx: Loose) => {
+            await tx.tagging.create({
+              data: { topicId: 1, taggableType: 'Video', taggableId: 77 },
+            });
+            throw new Error('b337 undo');
+          }).catch(() => {});
+          await assertThrows(
+            () => client.tagging.create({ data: bad }),
+            refusal,
+            'create, cached',
+          );
+          await assertThrows(
+            () =>
+              client.tagging.updateMany({
+                where: { id: -1 },
+                data: { taggableType: 'w91' },
+              }),
+            'is a discriminator',
+            'update',
+          );
+          await assertThrows(
+            () =>
+              client.tagging.createMany({
+                data: [bad, { ...bad, taggableId: 2 }],
+              }),
+            '`data[0].taggableType` is a discriminator',
+            'createMany',
+          );
+        },
+      );
+
+      await t.step(
+        'upsert: an empty create is default values (B338)',
+        async () => {
+          // `create({ data: {} })` inserted defaults while upsert's create
+          // branch refused the same `{}`.
+          const before = await client.edgeCase.count();
+          const created = await client.edgeCase.upsert({
+            where: { id: -1 },
+            update: {},
+            create: {},
+            select: { id: true, coachId: true },
+          });
+          assert(typeof created.id === 'number', 'a row of defaults');
+          assertSame(created.coachId, null, 'its nullable column null');
+          const again = await client.edgeCase.upsert({
+            where: { id: created.id },
+            update: {},
+            create: {},
+            select: { id: true },
+          });
+          assertSame(again, { id: created.id }, 'the update branch');
+          assertSame(await client.edgeCase.count(), before + 1, 'one row');
+        },
+      );
+
       await t.step('upsert: both branches, soft-delete interplay', async () => {
         const updated = await one(() =>
           client.video.upsert({
@@ -2402,6 +2474,88 @@ test('M3 mutations', async (t) => {
           'has no primary key',
           'stream on a PK-less model',
         );
+      });
+
+      await t.step('streams inside a transaction (B329)', async () => {
+        // A stream on a transaction client used to open a BEGIN of its own
+        // and never settle. It runs in a savepoint of the enclosing
+        // transaction now, and `finish` reports committed: false — its
+        // rows commit with the transaction.
+        const comments = () =>
+          client.comment.count({ where: { content: { startsWith: 'b329' } } });
+        const each = async (tx: Loose, form: string) => {
+          const created = await collect(tx.comment.createMany({
+            data: [
+              { content: 'b329 1', userId: 1, articleId: 1 },
+              { content: 'b329 2', userId: 2, articleId: 1 },
+            ],
+            stream: true,
+            select: { content: true },
+          }));
+          assertSame(created.finish, [2, false], `${form}: create finish`);
+          const updated = await tx.comment.updateMany({
+            where: { content: { startsWith: 'b329' } },
+            data: { content: 'b329 x' },
+            stream: true,
+            select: { content: true },
+          });
+          assertSame(updated.length, 2, `${form}: update awaited`);
+          // A row failure undoes the stream alone; the transaction goes on.
+          const failed = await collect(tx.video.createMany({
+            data: [
+              { title: 'b329 v', url: 'b329', meta: {}, authorId: 1 },
+              { title: 'Brand new', url: 'dup', meta: {}, authorId: 1 },
+            ],
+            stream: true,
+          }));
+          assertSame(failed.finish, [0, false], `${form}: failed finish`);
+          assertSame(
+            await tx.video.count({ where: { url: 'b329' } }),
+            0,
+            `${form}: the failed stream undone`,
+          );
+          const kept = await tx.video.createMany({
+            data: [
+              { title: 'Brand new', url: 'dup', meta: {}, authorId: 1 },
+              { title: 'b329 k', url: 'b329-k', meta: {}, authorId: 1 },
+            ],
+            stream: true,
+            continueOnError: true,
+            select: { title: true },
+          });
+          assertSame(kept, [{ title: 'b329 k' }], `${form}: survivors`);
+          const deleted: Loose[] = [];
+          for await (
+            const row of tx.comment.deleteMany({
+              where: { content: 'b329 x' },
+              force: true,
+              stream: true,
+              select: { content: true },
+            })
+          ) deleted.push(row);
+          assertSame(deleted.length, 2, `${form}: delete iterated`);
+          await tx.video.deleteMany({ where: { url: 'b329-k' }, force: true });
+        };
+        await client.$transaction((tx: Loose) => each(tx, 'callback'));
+        const manual = await client.$transaction();
+        await each(manual, 'manual');
+        await manual.$commit();
+        assertSame(await comments(), 0, 'every stream ran');
+        // Rolled back with the transaction: a stream's rows were never the
+        // stream's own to commit.
+        await assertThrows(
+          () =>
+            client.$transaction(async (tx: Loose) => {
+              await tx.comment.createMany({
+                data: [{ content: 'b329 gone', userId: 1, articleId: 1 }],
+                stream: true,
+              });
+              throw new Error('b329 undo');
+            }),
+          'b329 undo',
+          'rolled back',
+        );
+        assertSame(await comments(), 0, 'the rows went with it');
       });
 
       // ---------------- translation management ----------------

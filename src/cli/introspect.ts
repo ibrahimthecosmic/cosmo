@@ -102,6 +102,57 @@ function fkActions(
   };
 }
 
+/** How much an action changes the referencing rows, for merging two (B331):
+ * a delete outranks an assignment, and any action outranks none. */
+const ACTION_RANK: Readonly<Record<FkAction, number>> = {
+  cascade: 3,
+  setNull: 2,
+  setDefault: 1,
+};
+
+function stronger(
+  a: FkAction | undefined,
+  b: FkAction | undefined,
+): FkAction | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return ACTION_RANK[b] > ACTION_RANK[a] ? b : a;
+}
+
+/** One foreign key per `(columns → target columns)` (B331). A second
+ * constraint over the same columns — the state a Rails FK swap leaves, a
+ * `NOT VALID` copy beside the original — describes the same relationship:
+ * one related row. Kept twice, the pull named them `Proj` and `ProjRef`,
+ * both claimed one cache entry, and every pull after the first emitted
+ * `ProjRef` twice. The merged key keeps the stronger of each action, so a
+ * cascade either declares still marks the rows it changes (B320). */
+export function mergeDuplicates<T extends IntrospectedForeignKey>(
+  fks: readonly T[],
+): T[] {
+  const byShape = new Map<string, T>();
+  for (const fk of fks) {
+    const shape = JSON.stringify([
+      fk.schema,
+      fk.table,
+      Object.entries(fk.columns).sort(([a], [b]) => a < b ? -1 : 1),
+    ]);
+    const seen = byShape.get(shape);
+    if (seen === undefined) {
+      byShape.set(shape, fk);
+      continue;
+    }
+    const onDelete = stronger(seen.onDelete, fk.onDelete);
+    const onUpdate = stronger(seen.onUpdate, fk.onUpdate);
+    const { onDelete: _d, onUpdate: _u, ...rest } = seen;
+    byShape.set(shape, {
+      ...rest,
+      ...(onDelete === undefined ? {} : { onDelete }),
+      ...(onUpdate === undefined ? {} : { onUpdate }),
+    } as T);
+  }
+  return [...byShape.values()];
+}
+
 export interface IntrospectedType {
   name: string;
   schema: string;
@@ -183,7 +234,19 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                      'description', pg_catalog.col_description(a.attrelid, a.attnum),
                      'type', pg_catalog.format_type(a.atttypid, a.atttypmod),
                      'default', pg_get_expr(ad.adbin, ad.adrelid),
-                     'nullable', NOT a.attnotnull,
+                     -- A validated CHECK (col IS NOT NULL) is NOT NULL too
+                     -- (B336): the online way to add one to a big table,
+                     -- which many stop at. A NOT VALID one may still have
+                     -- NULL rows.
+                     'nullable', NOT a.attnotnull AND NOT EXISTS (
+                       SELECT 1 FROM pg_constraint ck
+                       WHERE ck.conrelid = a.attrelid
+                         AND ck.contype = 'c'
+                         AND ck.convalidated
+                         AND ck.conkey = ARRAY[a.attnum]::int2[]
+                         AND pg_get_expr(ck.conbin, ck.conrelid) =
+                           '(' || quote_ident(a.attname) || ' IS NOT NULL)'
+                     ),
                      'identity', CASE WHEN a.attidentity <> '' THEN true END,
                      'generated', CASE WHEN a.attgenerated <> '' THEN true END,
                      'nondeterministic',
@@ -382,20 +445,29 @@ function liftPartitionKeys(
   },
 ): IntrospectedTable {
   const { partitionForeignKeys, reads, ...raw } = row;
-  const rest = { ...raw, foreignKeys: raw.foreignKeys.map(fkActions) };
+  const rest = {
+    ...raw,
+    foreignKeys: mergeDuplicates(raw.foreignKeys.map(fkActions)),
+  };
   // Null on everything but a plain view.
   const table: IntrospectedTable = reads === null ? rest : { ...rest, reads };
   const local = (fk: IntrospectedForeignKey) =>
     JSON.stringify(Object.keys(fk.columns));
   const own = new Set(table.foreignKeys.map(local));
+  // Grouped by action too, so two constraints over the same columns that
+  // differ only in action merge here, as the table's own do.
+  const declared = mergeDuplicates(partitionForeignKeys.map((fk) => ({
+    ...fkActions(fk),
+    declaring: fk.declaring,
+  })));
   const targets = new Map<string, number>();
-  for (const fk of partitionForeignKeys) {
+  for (const fk of declared) {
     targets.set(local(fk), (targets.get(local(fk)) ?? 0) + 1);
   }
-  for (const { declaring, ...fk } of partitionForeignKeys) {
+  for (const { declaring, ...fk } of declared) {
     if (own.has(local(fk)) || targets.get(local(fk))! > 1) continue;
     table.foreignKeys.push({
-      ...fkActions(fk),
+      ...fk,
       lifted: { declaring, partitions: table.partitions.length },
     });
   }

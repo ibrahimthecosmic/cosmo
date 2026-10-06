@@ -160,8 +160,9 @@ export type MutationStream<R> =
 - **`error` carries the failing index** where one exists (a per-row failure);
   absent for whole-statement failures (connection loss, serialization failure).
 - **`finish` carries `(count, committed)`** — rows actually applied, and whether
-  the enclosing transaction committed. The streaming path's version of the count
-  the Promise path returns.
+  the stream's transaction committed (always `false` for a stream inside a
+  `$transaction`, whose rows commit with it — below). The streaming path's
+  version of the count the Promise path returns.
 
 Execution contract for a runtime: the rows mutate inside a single transaction,
 emitting `data` per row in input order with its index. An all-or-nothing stream
@@ -208,6 +209,19 @@ A `continueOnError` stream mutates one row per statement, each in a savepoint
   the applied count.
 
 `finish` always fires exactly once, last.
+
+**Inside a transaction** (B329): a stream on a transaction client (either
+`$transaction` form) runs on the transaction's own connection, inside one
+savepoint of it, instead of a transaction of its own — it used to send a BEGIN
+of its own and never settle. A failure rolls back to that savepoint, so it
+undoes the stream alone and the enclosing transaction carries on;
+`continueOnError` keeps its per-row savepoints inside it. Nothing commits until
+the enclosing transaction does, so `finish` reports `committed: false` on
+success too (the count is the rows applied, `0` after a failure), and the
+stream's promise and iterator settle on whether the stream succeeded. Await or
+drain the stream before the transaction's next statement: a statement
+interleaved on the connection while the stream runs lands inside its savepoint,
+and the stream's failure would undo it.
 
 ### Client surface (`client.ts`)
 

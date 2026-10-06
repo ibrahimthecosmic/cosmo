@@ -1264,6 +1264,17 @@ const _ag14: AggregateQuery<Article> = {
   pageSize: 10,
 };
 
+// B338: an aggregate() names at least one block — one with none has no
+// result, and the runtime always refused it.
+// @ts-expect-error no aggregate block
+void client.article.aggregate({});
+// @ts-expect-error no aggregate block, a filter alone
+void client.article.aggregate({ where: { id: 1 } });
+// @ts-expect-error no argument at all
+void client.article.aggregate();
+void client.article.aggregate({ where: { id: 1 }, _min: { id: true } });
+void client.article.aggregate({ _count: { _all: true } });
+
 // groupBy(): by-columns land in the row, aggregates are non-null (a group
 // always has ≥1 row) unless the column itself is Nullable.
 const commentGroups = client.comment.groupBy({
@@ -4198,13 +4209,17 @@ type RevisionRecordRow = Result<
 declare const revRow: RevisionRecordRow;
 
 if (revRow.entity === 'Article') {
+  // @ts-expect-error B332: Article is soft-deletable — a deleted one is null
   revRow.Record.slug;
-  revRow.Record.id;
-  // Article also declares `content` (its i18n-virtual column) — not a
-  // cross-variant leak, so no @ts-expect-error belongs here.
-  revRow.Record.content;
-  // @ts-expect-error narrowed to Article — Video's field isn't visible
-  revRow.Record.url;
+  if (revRow.Record !== null) {
+    revRow.Record.slug;
+    revRow.Record.id;
+    // Article also declares `content` (its i18n-virtual column) — not a
+    // cross-variant leak, so no @ts-expect-error belongs here.
+    revRow.Record.content;
+    // @ts-expect-error narrowed to Article — Video's field isn't visible
+    revRow.Record.url;
+  }
 }
 if (revRow.entity === 'Video') {
   revRow.Record.url;
@@ -4231,7 +4246,7 @@ type RevisionRecordIdOnly = Result<
 >;
 declare const revIdRow: RevisionRecordIdOnly;
 if (revIdRow.entity === 'Article') {
-  revIdRow.Record.id;
+  revIdRow.Record?.id;
 }
 revIdRow.data;
 revIdRow.createdAt;
@@ -4286,6 +4301,33 @@ type _b134b = Expect<
     true
   >
 >;
+
+// B337: the discriminator writes as it reads — one of the map's keys. A
+// write of any string type-checked, and the row then read typed as a map
+// key with `Taggable` non-null and `null` at runtime.
+type _b337a = Expect<
+  Eq<CreatePayload<B134Tagging>['taggableType'], 'Article' | 'Video'>
+>;
+declare const b337Create: (data: CreatePayload<B134Tagging>) => void;
+b337Create({ taggableId: 1, taggableType: 'Video' });
+// @ts-expect-error not a key of the discriminator map
+b337Create({ taggableId: 1, taggableType: 'w91' });
+declare const b337Update: (data: UpdatePayload<B134Tagging>) => void;
+b337Update({ taggableType: 'Article' });
+// @ts-expect-error not a key of the discriminator map
+b337Update({ taggableType: 'Photo' });
+// Still optional on update, and an update may still copy a column in.
+b337Update({});
+// An enum discriminator keeps its own members (every one is in the map).
+type _b337b = Expect<
+  Eq<
+    NonNullable<CreatePayload<Revision>['entity']>,
+    NonNullable<Result<Revision>['entity']>
+  >
+>;
+declare const b337RevisionCreate: (data: CreatePayload<Revision>) => void;
+// @ts-expect-error a bare string is no enum member
+b337RevisionCreate({ entity: 'Video', data: { comment: 'c' } });
 
 // No `include` at all: `Record` is still opt-in exactly as before — the
 // discriminator correlation is a no-op when the relation wasn't fetched.
@@ -5369,10 +5411,13 @@ type _b1Named = Expect<
 const _b1Deep = await split.comment.findMany({
   include: { Post: { include: { Author: { select: { name: true } } } } },
 });
-type _b1Deep1 = Expect<Eq<typeof _b1Deep[number]['Post']['title'], string>>;
-type _b1Deep2 = Expect<
-  Eq<typeof _b1Deep[number]['Post']['Author'], { name: string }>
+// Post is soft-deletable here: a deleted one reads null (B332).
+type _b1Deep0 = Expect<
+  Eq<null extends typeof _b1Deep[number]['Post'] ? true : false, true>
 >;
+type _b1DeepPost = NonNullable<typeof _b1Deep[number]['Post']>;
+type _b1Deep1 = Expect<Eq<_b1DeepPost['title'], string>>;
+type _b1Deep2 = Expect<Eq<_b1DeepPost['Author'], { name: string }>>;
 
 // where / orderBy through relations.
 split.author.findMany({
@@ -5444,7 +5489,7 @@ type _b1Through1 = Expect<
 // so the discriminator still narrows — to the entry models.
 const _b1Rev = await split.revision.findMany({ include: { Record: true } });
 const _b1RevRow = _b1Rev[0];
-if (_b1RevRow.entity === 'Post') {
+if (_b1RevRow.entity === 'Post' && _b1RevRow.Record !== null) {
   _b1RevRow.Record.title;
   const _b1Meta: { readingMinutes?: number; cover?: string } =
     _b1RevRow.Record.meta;
@@ -6417,9 +6462,63 @@ type _b47NotNull = Result<
   CommentM,
   undefined,
   undefined,
-  { Article: true }
->['Article'];
+  { User: true }
+>['User'];
 type _b47d = Expect<Eq<null extends _b47NotNull ? true : false, false>>;
+
+// ---------------- Backlog B332 — a soft-deletable to-one target ------------
+//
+// A deleted target reads `null` (specs/soft-delete.md), whatever the FK's
+// nullability: `comment.Article.title` compiled and threw on the first
+// comment whose article was soft-deleted. The relation is `| null` unless its
+// argument says `withDeleted: true`.
+type _b332Include = Result<CommentM, undefined, undefined, { Article: true }>[
+  'Article'
+];
+type _b332a = Expect<Eq<null extends _b332Include ? true : false, true>>;
+type _b332Select = Result<
+  CommentM,
+  { Article: { select: { title: true } } }
+>['Article'];
+type _b332b = Expect<Eq<_b332Select, { title: string } | null>>;
+// onlyDeleted keeps it nullable: a live target reads null there.
+type _b332Only = Result<
+  CommentM,
+  { Article: { select: { id: true }; onlyDeleted: true } }
+>['Article'];
+type _b332c = Expect<Eq<_b332Only, { id: number } | null>>;
+// withDeleted reads the row whatever its state.
+type _b332With = Result<
+  CommentM,
+  { Article: { select: { title: true }; withDeleted: true } }
+>['Article'];
+type _b332d = Expect<Eq<_b332With, { title: string }>>;
+type _b332WithInclude = Result<
+  CommentM,
+  undefined,
+  undefined,
+  { Article: { withDeleted: true } }
+>['Article'];
+type _b332e = Expect<
+  Eq<null extends _b332WithInclude ? true : false, false>
+>;
+// Through the client: the narrowing the compiler now asks for.
+const _b332Rows = await client.comment.findMany({
+  select: { Article: { select: { title: true } } },
+});
+// @ts-expect-error B332: the article may be soft-deleted
+_b332Rows[0].Article.title;
+_b332Rows[0].Article?.title;
+// A to-many relation is unchanged: a deleted row is simply not in the list.
+type _b332f = Expect<
+  Eq<
+    Result<
+      Models['article']['withRelations'],
+      { Comments: { select: { id: true } } }
+    >['Comments'],
+    { id: number }[]
+  >
+>;
 
 // The relation is still a relation: filtering, ordering and nested writes
 // through an optional belongsTo are unchanged.

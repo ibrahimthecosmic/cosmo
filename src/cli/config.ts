@@ -76,6 +76,9 @@ export interface CosmoConfig {
     replayBytes?: number;
     /** Per-connection backlog cap in bytes (default 8 MiB). */
     socketBytes?: number;
+    /** What one transaction may buffer before its tables are sent as
+     * whole-table marks (default 4 MiB; B330). */
+    txBytes?: number;
     /** Stand by when the slot is held, and take it over when it clears,
      * instead of exiting (specs/relay-ha.md). */
     ha?: boolean;
@@ -138,6 +141,7 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
     'token',
     'replayBytes',
     'socketBytes',
+    'txBytes',
     'ha',
     'acquireInterval',
     'grace',
@@ -337,6 +341,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       const key of [
         'replayBytes',
         'socketBytes',
+        'txBytes',
         'acquireInterval',
         'grace',
         'takeoverGrace',

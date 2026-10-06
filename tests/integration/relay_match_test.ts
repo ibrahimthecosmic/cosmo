@@ -189,6 +189,9 @@ test('B22 step 3 relay matching', async (t) => {
         insecureNoAuth: false,
         replayBytes: 64 * 1024 * 1024,
         socketBytes: 8 * 1024 * 1024,
+        // Small, so the B330 step's transaction crosses it; every other
+        // step's transactions are a few rows.
+        txBytes: 64 * 1024,
         log: (line: string) => logs.push(line),
         positionDelayMs: 100,
         lingerMs: 300,
@@ -646,53 +649,49 @@ test('B22 step 3 relay matching', async (t) => {
             // B82) — so under FULL both images carry `search`; older servers
             // never stream it. Either way the relay and the in-process
             // matcher agree: a write that moves `search` refreshes a query
-            // reading it, one that moves nothing a query reads stays quiet.
+            // filtering on it, one that moves nothing a query reads stays
+            // quiet. (A search column is never selected — B335.)
             await admin.unsafe('ALTER TABLE videos REPLICA IDENTITY FULL');
             const baseline = relay.relay.metrics().matching;
             try {
-              const reads = (client: Loose, select: Loose) =>
+              const reads = (client: Loose, where: Loose) =>
                 client.video.findMany({
-                  where: { id: 1 },
-                  select,
+                  where: { id: 1, ...where },
+                  select: { id: true, title: true },
                   subscribe: true,
                 });
-              const title = watch(
-                reads(matched, { id: true, title: true }),
-                'generated-title',
-              );
+              const title = watch(reads(matched, {}), 'generated-title');
+              const filter = { search: { query: 'b82' } };
               const search = watch(
-                reads(matched, { id: true, search: true }),
+                reads(matched, filter),
                 'generated-search',
               );
               const plainSearch = watch(
-                reads(plain, { id: true, search: true }),
+                reads(plain, filter),
                 'generated-search-plain',
               );
               await title.next();
               await search.next();
               await plainSearch.next();
               await sleep(80);
-              const before = search.rows()[0].search;
+              assert(search.rows().length === 0, 'no b82 yet');
               // `search` reads meta.description; nothing reads meta itself.
               await admin`update videos
                           set meta = '{"description":"b82 at sea"}'
                           where id = 1`;
               await search.until(
-                (rows) => rows[0]?.search !== before,
+                (rows) => rows.length === 1,
                 'the relay marked the generated column moving',
               );
               await plainSearch.until(
-                (rows) => rows[0]?.search !== before,
+                (rows) => rows.length === 1,
                 'so did the in-process matcher',
               );
               await title.quiet(400, 'a query that reads neither column');
               await admin`update videos
                           set meta = '{"description":"sailing the sea"}'
                           where id = 1`;
-              await search.until(
-                (rows) => rows[0]?.search === before,
-                'and back',
-              );
+              await search.until((rows) => rows.length === 0, 'and back');
               title.sub.destroy();
               search.sub.destroy();
               plainSearch.sub.destroy();
@@ -754,6 +753,45 @@ test('B22 step 3 relay matching', async (t) => {
         );
 
         // ---------------- doubt, and replay ----------------
+
+        await t.step(
+          'a transaction past txBytes reaches both modes (B330)',
+          async () => {
+            // One past V8's string limit used to throw at encode, leave
+            // every app at its old answer and pin the slot. Past txBytes
+            // the relay keeps no rows: its tables go out whole-table.
+            const [erin] = await admin<{ id: number }[]>`
+              insert into users (name, email, tags, settings)
+              values ('b330-erin', 'b330-erin@x', '{}', '{}') returning id
+            `;
+            const query = (client: Loose) =>
+              client.article.count({
+                where: { userId: erin.id },
+                subscribe: true,
+              });
+            const a = watch(query(matched), 'matched');
+            const b = watch(query(plain), 'plain');
+            await a.next();
+            await b.next();
+            const before = relay.relay.metrics().oversized;
+            await admin`insert into articles (user_id, slug, tags)
+                        select ${erin.id}, 'b330-' || n || repeat('x', 100), '{}'
+                        from generate_series(1, 2000) n`;
+            // A count emits the number itself.
+            const counted = (w: Loose) => () =>
+              w.events.some((e: Loose) =>
+                e.type === 'data' && e.args[0] === 2000
+              );
+            await until(counted(a), 'matched counts every row');
+            await until(counted(b), 'plain counts every row');
+            assert(
+              relay.relay.metrics().oversized === before + 1,
+              'sent whole-table',
+            );
+            a.sub.destroy();
+            b.sub.destroy();
+          },
+        );
 
         await t.step('a truncate reaches the floor', async () => {
           const w = watch(
