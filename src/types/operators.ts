@@ -1,6 +1,7 @@
 // Field-level filter operators (string / number / date / json / scalar-list).
 import type {
   GeoJsonGeometry,
+  JsonDocument,
   JsonObject,
   JsonPure,
   NumericPure,
@@ -490,13 +491,23 @@ export type ScalarListUpdate<
 // would land at `{ a: { b } }`, and a digit segment is taken as an index.
 // `P` is the dotted prefix (`never` once a key cannot be spelled dotted),
 // `S` the segment prefix.
+// An unnarrowed subtree (`JsonPure` itself: what `pull` emits for every json
+// column, or a `meta: JsonPure` inside a shape) has no shape to walk — the
+// walk below would recurse through its string index forever (TS2589, B364)
+// — so any path under it goes, with any document as the value.
 export type JsonPatch<
   T,
   P extends string = '',
   S extends JsonPathSegment[] = [],
-> = T extends readonly (infer E)[] ?
-    | { path: `${P}.${number}` | readonly [...S, number]; value: E }
-    | JsonPatch<E, `${P}.${number}`, [...S, number]>
+> = [JsonPure] extends [T] ? {
+    path:
+      | `${P}.${string}`
+      | readonly [...S, JsonPathSegment, ...JsonPathSegment[]];
+    value: JsonPure;
+  }
+  : T extends readonly (infer E)[] ?
+      | { path: `${P}.${number}` | readonly [...S, number]; value: E }
+      | JsonPatch<E, `${P}.${number}`, [...S, number]>
   : T extends JsonObject ? {
       [K in keyof T & string]:
         | { path: DottedKey<P, K> | readonly [...S, K]; value: T[K] }
@@ -518,7 +529,7 @@ type DottedKey<P extends string, K extends string> = K extends
 // declared Shape is a closed contract and deletion would violate it.
 /** @internal */
 export type JsonUpdate<Shape extends JsonPure> =
-  | Shape // whole replacement (existing spelling, still the full shape)
+  | JsonDocument<Shape> // whole replacement (still the full shape)
   | { patch: JsonPatch<Shape>[] };
 
 // `R` is the kit of the list's own class (another list of its elements'

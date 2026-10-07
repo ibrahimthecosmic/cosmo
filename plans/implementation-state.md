@@ -62,8 +62,9 @@ with the user: release after two rounds in a row whose findings could all ship
 as a 1.x patch or minor — rounds 18, 19 and 20 could not (round 20 makes a
 conditionally selected key optional in the row, B342), and neither could 21
 (B354 renames inherited-name columns, B360 narrows a json payload type). `main`
-now calls itself `0.17.0-dev` (B363). The backlog holds B364 (TS2589 on `patch`
-over an unnarrowed `Json<JsonPure>`).
+now calls itself `0.17.0-dev` (B363). B364 (TS2589 on `patch` over an unnarrowed
+`Json<JsonPure>`) landed after it; the backlog is empty — the next round of
+assessments refills it.
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to

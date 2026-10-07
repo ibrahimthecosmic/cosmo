@@ -76,14 +76,21 @@ export type ScalarListUpdate<Type extends PGScalar> =
 // contribute a numeric segment and recurse on the element type. Two
 // spellings (B307): a segment list (any key), and the dotted string, offered
 // only while every key on the way holds no dot and does not look like a
-// number (`P` turns `never` past one).
+// number (`P` turns `never` past one). An unnarrowed subtree (`JsonPure`)
+// takes any path below it, with any document as the value (B364).
 export type JsonPatch<
   T,
   P extends string = '',
   S extends JsonPathSegment[] = [],
-> = T extends readonly (infer E)[] ?
-    | { path: `${P}.${number}` | readonly [...S, number]; value: E }
-    | JsonPatch<E, `${P}.${number}`, [...S, number]>
+> = [JsonPure] extends [T] ? {
+    path:
+      | `${P}.${string}`
+      | readonly [...S, JsonPathSegment, ...JsonPathSegment[]];
+    value: JsonPure;
+  }
+  : T extends readonly (infer E)[] ?
+      | { path: `${P}.${number}` | readonly [...S, number]; value: E }
+      | JsonPatch<E, `${P}.${number}`, [...S, number]>
   : T extends JsonObject ? {
       [K in keyof T & string]:
         | { path: DottedKey<P, K> | readonly [...S, K]; value: T[K] }
@@ -92,7 +99,7 @@ export type JsonPatch<
   : never;
 
 export type JsonUpdate<Shape extends JsonPure> =
-  | Shape // whole replacement (existing spelling, still the full shape)
+  | JsonDocument<Shape> // whole replacement (still the full shape)
   | { patch: JsonPatch<Shape>[] }; // ordered, chained jsonb_set
 ```
 
@@ -125,6 +132,13 @@ key's value type — the same "reject, don't guess" stance as the dead-knob
 tombstones elsewhere in this layer. A model author who wants a JSON field with
 that name has to rename it; the ambiguity can no longer be authored, so there's
 nothing left for a runtime to resolve.
+
+An **open** shape declares no keys to reject — `JsonPure` (what `pull` emits for
+every json column), a `Record<string, …>` — yet its index signature accepted
+`{ patch: [...] }` as a whole document, which the runtime reads as the op form
+(and `create` refuses). So a write payload's whole document is
+`core.ts#JsonDocument<Shape>`: a top-level object with a string index carries
+`patch?: never` (B364). A `patch` key deeper in the document is only a key.
 
 ### `UpdatePayload` scalar half (`inputs.ts`)
 
@@ -215,18 +229,18 @@ client.user.create({ data: { /* … */ tags: { push: 'a' } } }); // ops are upda
 
 ## Decisions
 
-| Decision                | Choice                                                      | Why                                                                                                                                                       |
-| ----------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Op spelling             | Plain value \| ops object, per column                       | The pattern numeric columns already established (`X \| { increment … }`); no new payload-wide syntax to learn.                                            |
-| Ops placement           | `operators.ts`, beside the filter operators                 | Field-level operators; keeps `inputs.ts` about assembling payloads, not defining op vocabularies.                                                         |
-| List `remove`           | Drops **all** occurrences (`array_remove` semantics)        | Matches the Postgres primitive 1:1; remove-first-occurrence has no native spelling and would imply read-modify-write.                                     |
-| List op mixing          | `remove` + `push` legal in one op; remove applies first     | "Replace these members" is the common real use; fixed order makes it deterministic. `set` with either is legal type-wise but pointless.                   |
-| JSON partial spelling   | `{ patch: [{ path, value }] }`, paths computed from `Shape` | Correlated-pair discrimination is the house JSON style (`JsonObjectFilter.filter`); untyped `` `.${string}` `` paths rejected — the shape is right there. |
-| Patch list, not one     | Always an array, applied in order                           | Multi-key touches are the norm; order resolves overlapping paths (last write wins, chained `jsonb_set`).                                                  |
-| JSON key deletion       | Excluded                                                    | Would violate the declared `Shape` — unsound under shape-driven typing, not just unimplemented.                                                           |
-| Create side             | Plain values only, unchanged                                | Ops describe a delta against an existing value; a create has none.                                                                                        |
-| Nullable columns        | `null` stays a sibling of the ops object                    | Setting a nullable column to NULL is a replacement, not an op; `Extract<…, null>` carries it through the new branches.                                    |
-| `patch`-named Shape key | Rejected outright (`Json<T>` collapses to `never`)          | A Shape's own `patch` key collides with the op-form discriminant. Blocking the name at authoring time beats a runtime guessing rule.                      |
+| Decision                | Choice                                                      | Why                                                                                                                                                                                                                                        |
+| ----------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Op spelling             | Plain value \| ops object, per column                       | The pattern numeric columns already established (`X \| { increment … }`); no new payload-wide syntax to learn.                                                                                                                             |
+| Ops placement           | `operators.ts`, beside the filter operators                 | Field-level operators; keeps `inputs.ts` about assembling payloads, not defining op vocabularies.                                                                                                                                          |
+| List `remove`           | Drops **all** occurrences (`array_remove` semantics)        | Matches the Postgres primitive 1:1; remove-first-occurrence has no native spelling and would imply read-modify-write.                                                                                                                      |
+| List op mixing          | `remove` + `push` legal in one op; remove applies first     | "Replace these members" is the common real use; fixed order makes it deterministic. `set` with either is legal type-wise but pointless.                                                                                                    |
+| JSON partial spelling   | `{ patch: [{ path, value }] }`, paths computed from `Shape` | Correlated-pair discrimination is the house JSON style (`JsonObjectFilter.filter`); untyped `` `.${string}` `` paths rejected — the shape is right there. Under an unnarrowed `JsonPure` there is no shape: any path below it goes (B364). |
+| Patch list, not one     | Always an array, applied in order                           | Multi-key touches are the norm; order resolves overlapping paths (last write wins, chained `jsonb_set`).                                                                                                                                   |
+| JSON key deletion       | Excluded                                                    | Would violate the declared `Shape` — unsound under shape-driven typing, not just unimplemented.                                                                                                                                            |
+| Create side             | Plain values only, unchanged                                | Ops describe a delta against an existing value; a create has none.                                                                                                                                                                         |
+| Nullable columns        | `null` stays a sibling of the ops object                    | Setting a nullable column to NULL is a replacement, not an op; `Extract<…, null>` carries it through the new branches.                                                                                                                     |
+| `patch`-named Shape key | Rejected outright (`Json<T>` collapses to `never`)          | A Shape's own `patch` key collides with the op-form discriminant. Blocking the name at authoring time beats a runtime guessing rule.                                                                                                       |
 
 ## The database clock (B286)
 
@@ -274,6 +288,14 @@ client.job.update({
   expressions.
 
 ## Edge cases
+
+- **An unnarrowed document** (B364): `Json<JsonPure>`, and a `JsonPure` key
+  inside a narrowed shape, have no keys to derive paths from — walking the
+  recursive union's string index made every `patch` on such a column TS2589.
+  Below an open subtree a path is any dotted path or non-empty segment list, and
+  the value any JSON document; a narrowed part beside it keeps its typed paths.
+  Missing parents are created as for any patch (B127), an object or an array by
+  the next segment.
 
 - **The JSON document `null`** (B360): a payload's bare `null` is SQL NULL, and
   only a `Nullable` column takes it (types and database agree). The document

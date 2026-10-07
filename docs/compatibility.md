@@ -264,7 +264,7 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (169)</summary>
+<summary>The machinery type exports (170)</summary>
 
 <!-- surface: cosmo machinery -->
 
@@ -329,6 +329,7 @@ HiddenTag
 I18nLang
 IfStrictNullChecks
 IntervalTag
+JsonDocument
 JsonPathSegment
 JsonNullTag
 JsonShape

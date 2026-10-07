@@ -8608,3 +8608,86 @@ createClient<CdModels>({
     tagList: { parse: (n: number) => [String(n)], serialize: () => '' },
   },
 });
+
+// ---------------------------------------------------------------------------
+// Patching an unnarrowed document (B364). `Json<JsonPure>` — what `pull`
+// emits for every json column — made any `patch` TS2589: the path walk
+// recursed through JsonPure's string index forever. Under an open subtree
+// any path goes, with any document as the value; a narrowed part beside it
+// stays typed. And an open object cannot be a whole document with a
+// top-level `patch` key, which the runtime reads as the op form.
+interface OpenDoc {
+  id: PKey<Auto<Numeric<number>>>;
+  any: Json<JsonPure>;
+  maybe: Nullable<Json<JsonPure>>;
+  nested: Json<
+    { meta: JsonPure; tags: string[]; bag: Record<string, JsonPure> }
+  >;
+  rec: Nullable<Json<Record<string, number>>>;
+}
+declare const od: Client<{ doc: ModelEntry<OpenDoc> }>;
+void (async () => {
+  await od.doc.update({
+    where: { id: 1 },
+    data: {
+      any: {
+        patch: [
+          { path: '.a.b', value: 1 },
+          { path: ['a', 0, 'x.y'], value: { z: null } },
+        ],
+      },
+      maybe: { patch: [{ path: '.a', value: [1] }] },
+      nested: {
+        patch: [
+          { path: '.meta.x.y', value: 1 },
+          { path: ['bag', 'k', 0], value: 'v' },
+          { path: '.tags.0', value: 's' },
+        ],
+      },
+    },
+  });
+  // A `patch` key below the top is only a key.
+  await od.doc.create({
+    data: {
+      any: { a: { patch: 1 } },
+      nested: { meta: { patch: 1 }, tags: [], bag: {} },
+    },
+  });
+  await od.doc.update({
+    where: { id: 1 },
+    // @ts-expect-error a path needs its leading dot
+    data: { any: { patch: [{ path: 'a', value: 1 }] } },
+  });
+  await od.doc.update({
+    where: { id: 1 },
+    // @ts-expect-error a segment list is non-empty
+    data: { any: { patch: [{ path: [], value: 1 }] } },
+  });
+  await od.doc.update({
+    where: { id: 1 },
+    // @ts-expect-error the value is a JSON document
+    data: { any: { patch: [{ path: '.a', value: new Date() }] } },
+  });
+  await od.doc.update({
+    where: { id: 1 },
+    // @ts-expect-error a narrowed key stays typed beside an open one
+    data: { nested: { patch: [{ path: '.tags.0', value: 1 }] } },
+  });
+  await od.doc.update({
+    where: { id: 1 },
+    // @ts-expect-error and an unknown key of the narrowed part stays unknown
+    data: { nested: { patch: [{ path: '.nope', value: 1 }] } },
+  });
+  await od.doc.create({
+    data: {
+      // @ts-expect-error a top-level patch key is an op — create refuses it
+      any: { patch: [] },
+      nested: { meta: 1, tags: [], bag: {} },
+    },
+  });
+  await od.doc.update({
+    where: { id: 1 },
+    // @ts-expect-error and a Record shape cannot take one either
+    data: { rec: { patch: 1 } },
+  });
+})();

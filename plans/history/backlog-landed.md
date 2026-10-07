@@ -9,6 +9,54 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found building round 21 (2026-10-07; landed 2026-10-07)
+
+### B364 — `patch` on an untyped `Json<JsonPure>` column is TS2589 (landed 2026-10-07)
+
+- **Where from:** building B360 (`probe/round21b/p.ts`); `main` before round 21
+  fails the same way.
+- **What a user hits:** a model with `any: Json<JsonPure>` (what `pull` emits
+  for every `json` / `jsonb` column until the entry narrows it), and
+  `update({ where: { id: 1 }, data: { any: { patch: [] } } })` fails to compile
+  with "Type instantiation is excessively deep and possibly infinite" on the
+  whole call. A narrowed shape (`Json<{ a: number }>`) patches fine; the
+  recursive `JsonPure` union is what `JsonUpdate`'s path machinery expands
+  without a bound.
+- **Candidate fix:** give `JsonUpdate` (and the patch path types under it) a
+  fast branch for an unnarrowed document: when the shape is `JsonPure` itself, a
+  patch op's path is `readonly (string | number)[]` and its value `JsonPure`,
+  with no shape walk. Pin the call in `tests/type-tests.ts` and measure it in
+  `bench:types`.
+- **Landed:** as the candidate fix, one level more general. `JsonPatch` asks
+  `[JsonPure] extends [T]` before walking: an unnarrowed subtree — the column's
+  whole document, or a `meta: JsonPure` / `Record<string, JsonPure>` inside a
+  narrowed shape — offers `` `${P}.${string}` `` or a non-empty segment list
+  below its prefix, with `JsonPure` as the value; a narrowed part beside it
+  keeps its typed paths. The probe (`probe/b364/p.ts`) went from TS2589 in 35 s
+  to a clean check in 7 s.
+- **Found on the way:** with the patch compiling, the rejections did not — on an
+  open document `{ patch: [{ path: 'a', … }] }` (no leading dot, an empty
+  segment list, a non-segment) still type-checked as a whole-document
+  replacement, because `JsonPure`'s string index admits any object. The runtime
+  reads every top-level `patch` key on a json column as the op form
+  (`isOpObject`) and `create` refuses it, so types and runtime disagreed.
+  `core.ts#JsonDocument` gives a write payload's whole document — `WriteValue`
+  for creates, `JsonUpdate`'s replacement arm for updates — `patch?: never` when
+  the top-level object has a string index (`JsonPure`, a `Record`); a `patch`
+  key deeper in the document is only a key.
+- **Pins:** `tests/type-tests.ts` "Patching an unnarrowed document (B364)" —
+  open paths both spellings, a nested open key beside narrowed ones, `patch`
+  below the top; refused: no leading dot, an empty list, a non-JSON value, a
+  wrong value or unknown key on the narrowed part, a top-level `patch` in a
+  create and on a `Record` shape (2× TS2589 and 7 unused directives on the old
+  types). The runtime was unchanged and already covered open paths
+  (`mutation_test.ts` `plainJson`, `write_integrity_test.ts` B127/B307).
+- **Cost:** `bench:types` step "a patch on an open document" (two patches on
+  `t004.meta: Auto<Json<JsonPure>>`): 15.2K, of which a whole-document write in
+  its place is 10.5K; ceiling 16.8K. `JsonDocument` moved the other steps by
+  under 0.1K. `specs/mutation-payloads.md` carries the open branch, the
+  `JsonDocument` rule and an edge case.
+
 ## Randomized schemas, upgrading from v0.16.0, porting from TypeORM (assessment 2026-10-07, twenty-first round; landed 2026-10-07)
 
 Three lenses no round had run, inline, judged against the 1.0 bar. Probes are in
