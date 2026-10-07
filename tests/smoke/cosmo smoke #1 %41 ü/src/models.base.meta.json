@@ -1,5 +1,6 @@
 {
   "cacheVersion": 3,
+  "generatedBy": "0.17.0-dev",
   "enums": {},
   "models": {
     "AuthorsBase": {

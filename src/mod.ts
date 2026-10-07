@@ -15,6 +15,7 @@ export {
   defineSeed,
   ExclusionViolationError,
   ForeignKeyError,
+  JsonNull,
   LockTimeoutError,
   NotFoundError,
   NotNullViolationError,

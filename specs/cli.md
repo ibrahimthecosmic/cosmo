@@ -378,10 +378,12 @@ step 8).
    columns, or it has a surrogate key and a unique constraint over exactly the
    two — the shape Rails, Django and most hand-written schemas produce (backlog
    B53). Naming: a `BelongsTo` drops the referenced column's suffix (`user_id` →
-   `User`, and `warehouse_code` → `warehouses(code)` → `Warehouse`), falling
-   back to the target model's name **singularized** — the relation holds one
-   row. An inverse takes the owner's model name, pluralized for a `HasMany` and
-   singularized for a `HasOne` (`profiles.user_id` unique → `User.Profile`;
+   `User`, and `warehouse_code` → `warehouses(code)` → `Warehouse`), a trailing
+   `_fk`, and a leading `id_` / `fk_` (`id_ancestor` → `Ancestor`, TypeORM's
+   closure tables; backlog B362 — a name an earlier pull recorded sticks, B318),
+   falling back to the target model's name **singularized** — the relation holds
+   one row. An inverse takes the owner's model name, pluralized for a `HasMany`
+   and singularized for a `HasOne` (`profiles.user_id` unique → `User.Profile`;
    `HasOneThrough` likewise, backlog B117 — it was the table's name as is, so
    one row read plural), and the `Via<belongsToProp>` form whenever the plain
    name would be ambiguous: several FKs share it, a `BelongsTo` on the same
@@ -452,7 +454,12 @@ step 8).
 
 Naming: tables → PascalCase interfaces, columns → camelCase properties, with the
 original names preserved in the mapping `generate` writes into metadata — the TS
-side never needs to match DB spelling.
+side never needs to match DB spelling. A column named after a member of
+TypeScript's `Object` (`constructor`, `toString`, `valueOf`, `hasOwnProperty`,
+`isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`) gains a `_`
+(`constructor_`), as a camelCase collision does (backlog B354): as an optional
+key it met the literal's inherited member, and every literal on its model failed
+to compile.
 
 A Postgres identifier is not a TypeScript identifier, and emitted code must
 still parse (backlog B51). A **property** position — an interface member, a
@@ -769,9 +776,13 @@ like any durable slot.
   difference. Version 3 (B320) records a `belongsTo`'s foreign-key actions
   (`onDelete` / `onUpdate`), and a relation's schema-only name where the
   previous pull's was kept (`derived`, B318). `generate` reads 1 and 2 as well,
-  warning that the actions are missing. One part of the cache is covered by
-  `docs/compatibility.md`: a later cosmo reads the relation names an earlier one
-  recorded, since `pull` keeps them.
+  warning that the actions are missing. Since 0.17 the cache records the release
+  that wrote it (`generatedBy`, B357), and a cache from a newer cosmo (a version
+  above the one this cosmo writes) is refused by name: `generate` names both
+  versions and says to upgrade, and `pull` will not write it back down — that
+  drops what the newer release recorded — unless `--force`. One part of the
+  cache is covered by `docs/compatibility.md`: a later cosmo reads the relation
+  names an earlier one recorded, since `pull` keeps them.
 - Emitted files must pass `deno task check` + `deno fmt --check` untouched — the
   JSON ones too, whose layout is the one `deno fmt` keeps (`src/cli/json.ts`),
   so a project that formats its tree never sees generated files move. The M1

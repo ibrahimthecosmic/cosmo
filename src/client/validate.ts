@@ -41,6 +41,8 @@ import {
   type Shape,
   updateShape,
 } from './relation-ops.ts';
+import { lookup } from './lookup.ts';
+import { JsonNull } from './json-null.ts';
 
 type Rec = Record<string, unknown>;
 type Verb = 'create' | 'update';
@@ -369,10 +371,10 @@ function typmod(pgType: string): number[] {
     : found[1].split(',').map((part) => Number(part.trim()));
 }
 
-export const INT_RANGE: Record<string, readonly [number, number]> = {
+export const INT_RANGE: Record<string, readonly [number, number]> = lookup({
   smallint: [-32768, 32767],
   integer: [-2147483648, 2147483647],
-};
+});
 export const INT8_MIN = -(2n ** 63n);
 export const INT8_MAX = 2n ** 63n - 1n;
 
@@ -393,23 +395,23 @@ const GEOJSON_TYPES = new Set([
 ]);
 
 /** The element family of a `range:<kind>` bound. */
-const RANGE_ELEMENT: Record<string, DecodeFamily> = {
+const RANGE_ELEMENT: Record<string, DecodeFamily> = lookup({
   int4: 'number',
   int8: 'bigint',
   num: 'decimal',
   ts: 'date',
   tstz: 'date',
   date: 'date',
-};
+});
 
-const RANGE_ELEMENT_PGTYPE: Record<string, string> = {
+const RANGE_ELEMENT_PGTYPE: Record<string, string> = lookup({
   int4: 'integer',
   int8: 'bigint',
   num: 'numeric',
   ts: 'timestamp without time zone',
   tstz: 'timestamp with time zone',
   date: 'date',
-};
+});
 
 /** A synthetic column for a nested element (an array element, a range bound):
  * the element's family and type, nullable — Postgres allows NULL elements and
@@ -446,6 +448,10 @@ function checkValue(
       `${at} is not nullable`,
     );
   }
+  // A codec column's carrier is the codec's to judge (B358), as an Opaque
+  // column's is: `serialize` runs, and the stored form is checked, when
+  // the payload is written.
+  if (column.codec !== undefined) return value;
   // specs/column-refs.md "Validators": a reference in data can read a
   // Hidden column, and a body that arrived must not choose the copy source.
   if (isRef(column, value)) {
@@ -524,7 +530,11 @@ function checkValue(
         ? push(issues, path, 'format', `${at} expects a non-empty ${family}`)
         : value;
     case 'json':
-      return checkJson(value, path, issues, at, new Set());
+      // The document `null` (B360), a whole json/jsonb value.
+      return value === JsonNull &&
+          (column.pgType === 'json' || column.pgType === 'jsonb')
+        ? value
+        : checkJson(value, path, issues, at, new Set());
     case 'geometry':
     case 'geography':
       return checkGeo(value, path, issues, at);
@@ -1094,7 +1104,7 @@ function checkList(
 /** A domain's base type mapped to the family its values take. The artifact
  * spells the base with `format_type`, like every other pgType; anything not
  * listed passes through unjudged, the Opaque stance. */
-const DOMAIN_FAMILIES: Record<string, DecodeFamily> = {
+const DOMAIN_FAMILIES: Record<string, DecodeFamily> = lookup({
   'smallint': 'number',
   'integer': 'number',
   'real': 'number',
@@ -1115,7 +1125,7 @@ const DOMAIN_FAMILIES: Record<string, DecodeFamily> = {
   'interval': 'interval',
   'time without time zone': 'time',
   'time with time zone': 'time',
-};
+});
 
 function domainFamily(baseType: string): DecodeFamily {
   return DOMAIN_FAMILIES[baseName(baseType)] ?? 'opaque';

@@ -362,17 +362,24 @@ INSERT INTO posts (user_id) SELECT id FROM users;`,
             `SELECT checksum FROM ${LEDGER} WHERE name = $1`,
             [SEED],
           );
-          assertSame(
-            row.checksum,
-            createHash('sha256').update(text).digest('hex'),
-            're-recorded under the current checksum',
-          );
+          // Left as written (B356): an older cosmo on the same database
+          // reads its own hash back, never a modification.
+          assertSame(row.checksum, legacy, 'the row survives byte for byte');
         } finally {
           await sql.end();
         }
         write(SEED, text);
         const lost = await runCli([...base, 'status']);
         assert(lost.code === 0, `nor is losing it: ${lost.out}`);
+        const sql2 = postgres(url, { prepare: false });
+        try {
+          await sql2.unsafe(
+            `UPDATE ${LEDGER} SET checksum = $1 WHERE name = $2`,
+            [createHash('sha256').update(text).digest('hex'), SEED],
+          );
+        } finally {
+          await sql2.end();
+        }
       },
     );
 

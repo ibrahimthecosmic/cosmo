@@ -1,6 +1,7 @@
 // Database introspection for `cosmo pull` — reads tables, views, matviews,
 // partitions, keys, foreign keys, enums, and domains from pg_catalog.
 import type { Sql } from 'postgres';
+import { lookup } from '../client/lookup.ts';
 
 export interface IntrospectedColumn {
   name: string;
@@ -59,6 +60,8 @@ export interface IntrospectedTable {
   /** A plain view's base tables (B257): every table its definition reads,
    * through nested views, a partition as its root. Absent otherwise. */
   reads?: { schema: string; table: string }[];
+  /** A BEFORE INSERT row trigger exists on it (null when none). */
+  insertTrigger?: true | null;
 }
 
 export interface IntrospectedForeignKey {
@@ -81,11 +84,11 @@ export type FkAction = 'cascade' | 'setNull' | 'setDefault';
 
 /** `pg_constraint.confdeltype` / `confupdtype` → the action, when it
  * changes rows. */
-const FK_ACTIONS: Readonly<Record<string, FkAction>> = {
+const FK_ACTIONS: Readonly<Record<string, FkAction>> = lookup({
   c: 'cascade',
   n: 'setNull',
   d: 'setDefault',
-};
+});
 
 /** The two action codes as the introspection query returns them, made
  * `FkAction`s (or dropped). */
@@ -192,7 +195,14 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
              'foreignKeys', COALESCE(foreign_key_info.foreignKeys, '[]'::json),
              'partitionForeignKeys',
              COALESCE(partition_fk_info.foreignKeys, '[]'::json),
-             'reads', view_reads.reads
+             'reads', view_reads.reads,
+             -- A BEFORE INSERT row trigger, which may fill a column no
+             -- create names (B359: a NOT NULL tsvector it maintains).
+             'insertTrigger', CASE WHEN EXISTS (
+               SELECT 1 FROM pg_trigger tg
+               WHERE tg.tgrelid = c.oid AND NOT tg.tgisinternal
+                 AND tg.tgtype & 7 = 7 -- ROW (1) | BEFORE (2) | INSERT (4)
+             ) THEN true END
            ) AS _
     FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace

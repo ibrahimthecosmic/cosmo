@@ -29,6 +29,7 @@ import {
 import { paramCast } from './qualify.ts';
 import { typesOf } from './footprint.ts';
 import { isNaiveTimestamp } from './decode.ts';
+import { JsonNull } from './json-null.ts';
 import {
   arrayLiteral,
   geoExpr,
@@ -283,7 +284,8 @@ function jsonText(ctx: Ctx): (value: unknown) => unknown {
   const check = jsonParam(ctx);
   return (value) => {
     check(value);
-    return JSON.stringify(value);
+    // The document `null` (B360) is the JSON text `null`.
+    return value === JsonNull ? 'null' : JSON.stringify(value);
   };
 }
 
@@ -404,7 +406,8 @@ function checkElements(
  * `{ now: true }` or `{ now: { plus } }` (specs/mutation-payloads.md "The
  * database clock"). Any other object there is still the shape refusal. */
 export function isNowOp(column: ColumnMeta, value: unknown): boolean {
-  return column.decode === 'date' && plainObject(value) &&
+  return column.decode === 'date' && column.codec === undefined &&
+    plainObject(value) &&
     Object.hasOwn(value as Rec, 'now');
 }
 
@@ -535,6 +538,95 @@ function refuseUnmapped(
   });
 }
 
+/** A codec column's carrier → its stored form (B358): `serialize`, then the
+ * stored family's own checks and encoding, all on every bind — the carrier
+ * is one value to the statement cache, whatever its shape. A `null` from
+ * `serialize` writes SQL NULL. No op, `now` or reference: the carrier is
+ * whole. */
+function codecSerializer(
+  ctx: Ctx,
+  column: ColumnMeta,
+): (value: unknown, at: Path) => unknown {
+  const name = column.codec!;
+  const codec = ctx.schema.codecs.get(name)!;
+  return (value, at) => {
+    let raw: unknown;
+    try {
+      raw = codec.serialize(value);
+    } catch (cause) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath(at)
+        }\`: codecs['${name}'].serialize threw — ${
+          cause instanceof Error ? cause.message : String(cause)
+        }`,
+        cause,
+      });
+    }
+    if (raw === undefined) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath(at)
+        }\`: codecs['${name}'].serialize returned undefined — it returns the column's stored value, or null for SQL NULL`,
+      });
+    }
+    return raw;
+  };
+}
+
+function codecWrite(
+  ctx: Ctx,
+  column: ColumnMeta,
+  value: unknown,
+  at: Path,
+  refs: DataRefs,
+): Fragment {
+  const serialize = codecSerializer(ctx, column);
+  const encoding = encodingOf(ctx, column)!;
+  const stored = checkedParam(ctx, column, encoding, at);
+  const transform = (carrier: unknown) => {
+    // A filter's `eq: null` (a write's null never comes here): SQL NULL.
+    if (carrier === null) return null;
+    const raw = serialize(carrier, at);
+    if (raw === null) return null;
+    checkShape(ctx, column, encoding, raw, at, refs);
+    return stored === undefined ? raw : stored(raw);
+  };
+  return ctx.sql`${param(ctx, at, value, { transform })}${
+    cast(ctx, paramCast(column))
+  }`;
+}
+
+/** A codec column's filter operand (B358): the carrier, serialized and
+ * encoded as a write of the column encodes it. */
+export function codecOperand(
+  ctx: Ctx,
+  column: ColumnMeta,
+  value: unknown,
+  at: Path,
+  model: string,
+): Fragment {
+  return codecWrite(ctx, column, value, at, { scope: undefined, model });
+}
+
+/** `JsonNull` writes the document `null` (B360): a json or jsonb column's
+ * value, nothing else's. A `jsonb[]` element is a whole document too, but
+ * a list takes plain `null` for it. */
+function refuseJsonNull(column: ColumnMeta, at: Path): void {
+  if (
+    column.decode === 'json' &&
+    (column.pgType === 'json' || column.pgType === 'jsonb')
+  ) return;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: \`${
+      showPath(at)
+    }\`: JsonNull writes the JSON document null, and this is a ${column.pgType} column — write null for SQL NULL (specs/mutation-payloads.md)`,
+  });
+}
+
 export function writeValue(
   ctx: Ctx,
   column: ColumnMeta,
@@ -546,6 +638,10 @@ export function writeValue(
   if (value === null) {
     return sql`${param(ctx, at, value)}${cast(ctx, paramCast(column))}`;
   }
+  if (column.codec !== undefined) {
+    return codecWrite(ctx, column, value, at, refs);
+  }
+  if (value === JsonNull) refuseJsonNull(column, at);
   if (isNowOp(column, value)) return nowOp(ctx, column, value as Rec, at);
   if (isRef(column, value)) {
     return dataRef(ctx, refs.scope, value, at, classOf(column)!, refs.model)
@@ -619,6 +715,21 @@ export function batchColumn(
   column: ColumnMeta,
   refs: DataRefs,
 ): BatchColumn {
+  if (column.codec !== undefined) {
+    // The carrier is serialized on every execution, and the stored form
+    // then takes the column's own checks and text (B358).
+    const serialize = codecSerializer(ctx, column);
+    const stored = batchColumn(ctx, { ...column, codec: undefined }, refs);
+    return {
+      check: () => {},
+      text: (value, at) => {
+        if (value === null) return null;
+        const raw = serialize(value, at);
+        stored.check(raw, at);
+        return stored.text(raw, at);
+      },
+    };
+  }
   const encoding = encodingOf(ctx, column)!;
   const text = encoding.text;
   const whole = encoding.list !== true && isIntegerColumn(ctx, column);
@@ -846,6 +957,8 @@ export function isOpObject(column: ColumnMeta, value: unknown): boolean {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
+  // A codec column's value is its carrier, whole (B358).
+  if (column.codec !== undefined) return false;
   if (value instanceof Date || value instanceof Uint8Array) return false;
   const family = column.decode;
   if (family.startsWith('scalarList:')) return true;

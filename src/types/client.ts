@@ -1,8 +1,10 @@
 // The typed client surface: per-model methods and the top-level Client.
 import type { Fragment, PendingQuery, Row, Sql } from 'postgres';
 import type { UnionToIntersection } from 'utility-types';
+import type { JsonNull } from '../client/json-null.ts';
 import type {
   BelongsToTag,
+  CodecTag,
   CustomKey,
   CustomSqlKey,
   CustomSqlTag,
@@ -1046,6 +1048,91 @@ export type ScalarsOption<M extends ModelsCombined> = [
 ] extends [never] ? { scalars?: ScalarsConfig<M> }
   : { scalars: ScalarsConfig<M> };
 
+// ---------------------- Column codecs (B358) ----------------------
+
+/** The stored form ⇄ carrier of the columns tagged `Codec<Name, …>`: `parse`
+ * gets what the column reads as without the codec (a `string` for text, the
+ * document for json), `serialize` returns it. Never called with SQL NULL. */
+export interface ColumnCodec<T, Raw = string> {
+  /** The column's stored value → the carrier. */
+  parse(raw: Raw): T;
+  /** The carrier → the column's stored value. `null` writes SQL NULL; over
+   * a json column whose document may be `null`, `JsonNull` writes that
+   * document (B360). */
+  serialize(value: T): Raw | (null extends Raw ? typeof JsonNull : never);
+}
+
+// The codec columns of one model, asked directly of the tag (the OpaqueKey
+// maneuver, B199).
+type CodecColumn<Model> = {
+  [Key in keyof Model]-?: [Model[Key]] extends [never] ? never
+    : [NonNullable<Model[Key]>] extends [CodecTag] ? Key
+    : never;
+}[keyof Model];
+type CodecNameOf<Model, Key extends keyof Model> = NonNullable<
+  Model[Key]
+> extends CodecTag<infer N, unknown, unknown> ? N : never;
+
+/** The models with a `Codec` column, asked of the value union
+ * `ClientTagged` already narrowed: a mapped type over every column of every
+ * model put 30 % on `createClient` for a schema with none (bench/types.ts). */
+type CodecModelKey<M extends ModelsCombined> = {
+  [K in keyof M]: [Extract<ClientTagged<M, K>, CodecTag>] extends [never]
+    ? never
+    : K;
+}[keyof M];
+
+/** Every codec name the registry's columns carry. */
+type CodecNames<M extends ModelsCombined> = CodecNameIn<
+  Extract<ClientTagged<M, CodecModelKey<M>>, CodecTag>
+>;
+type CodecNameIn<T> = T extends CodecTag<infer N, unknown, unknown> ? N
+  : never;
+
+/** One name's carrier and raw form: the union over its columns (one codec,
+ * one carrier — declare them alike). */
+type CodecSide<
+  M extends ModelsCombined,
+  N extends string,
+  Raw extends boolean,
+> = {
+  [K in CodecModelKey<M>]: {
+    [Col in CodecColumn<RawModelOf<M, K>>]: CodecSideIf<
+      RawModelOf<M, K>,
+      Col,
+      N,
+      Raw
+    >;
+  }[CodecColumn<RawModelOf<M, K>>];
+}[CodecModelKey<M>];
+type CodecSideIf<
+  Model,
+  Col extends keyof Model,
+  N extends string,
+  Raw extends boolean,
+> = CodecNameOf<Model, Col> extends N
+  ? Raw extends true
+    ? NonNullable<Model[Col]> extends CodecTag<string, unknown, infer R> ? R
+    : never
+  : Unwrap<NonNullable<Model[Col]>>
+  : never;
+
+/** `createClient`'s `codecs` option: one codec per name the models' `Codec`
+ * columns carry, each typed over its carrier and the column's stored form. */
+export type CodecsConfig<M extends ModelsCombined> = {
+  [N in CodecNames<M>]: ColumnCodec<
+    CodecSide<M, N, false>,
+    CodecSide<M, N, true>
+  >;
+};
+
+/** The `codecs` member of `ClientOptions` (B358): required exactly when a
+ * model declares a `Codec` column — without its codec the column would read
+ * as its stored form under a carrier's type. */
+export type CodecsOption<M extends ModelsCombined> = [CodecModelKey<M>] extends
+  [never] ? { codecs?: { [name: string]: never } }
+  : { codecs: CodecsConfig<M> };
+
 /** The `custom` member of `ClientOptions` (B271): required exactly when some
  * model declares a Custom or CustomSql column, so a missing configuration is
  * a compile error at `createClient` — it was optional, and the omission
@@ -1073,13 +1160,14 @@ type CustomModelKey<M extends ModelsCombined> = {
 
 /** The columns of model `K` whose tags shape the client itself — Custom and
  * CustomSql (`custom` required) and Tenant (the root client's members): one
- * `Extract` over the model's value union, shared by `CustomModelKey` and
- * `TenantModelKey`, which each ask it again over its few members. Two
+ * `Extract` over the model's value union, shared by `CustomModelKey`,
+ * `TenantModelKey` and `CodecModelKey` (B358), which each ask it again over
+ * its few members. Two
  * passes over every column cost a schema without tenancy 8 % more at
  * `createClient` (bench/types.ts, B260). */
 type ClientTagged<M extends ModelsCombined, K extends keyof M> = Extract<
   M[K]['withRelations'][keyof M[K]['withRelations']],
-  { __custom: true } | { __customSql: true } | TenantTag
+  { __custom: true } | { __customSql: true } | TenantTag | CodecTag
 >;
 
 // ---------------------- Class statics (specs/class-statics.md) ------------

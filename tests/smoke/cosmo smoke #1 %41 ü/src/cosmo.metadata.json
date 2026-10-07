@@ -1,6 +1,6 @@
 {
   "version": 4,
-  "generatedBy": "0.16.0",
+  "generatedBy": "0.17.0-dev",
   "sourceHash": "ec6b868de7a29710e54fd1c20a8029564aecb564fbba0ea39ab8b88023f40ba6",
   "models": {
     "author": {

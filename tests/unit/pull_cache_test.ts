@@ -9,6 +9,7 @@ import {
   type PullCache,
   renderCache,
 } from '../../src/cli/cache.ts';
+import { VERSION } from '../../src/version.ts';
 
 const column = (
   name: string,
@@ -119,11 +120,41 @@ test('parseCache: objects are prototype-less', () => {
   assert(!('toString' in columns), 'no inherited keys');
 });
 
-test('parseCache: an unknown format is refused', () => {
+test('parseCache: an unknown format is refused, naming the versions (B357)', () => {
+  // A newer cosmo's: re-running this one's `pull` would write it back down.
+  assertThrowsMessage(
+    () =>
+      parseCache(
+        '{ "cacheVersion": 4, "generatedBy": "9.0.0" }',
+        'src/models.base.meta.json',
+      ),
+    `cosmo: src/models.base.meta.json is newer than this cosmo (cache version 4, written by cosmo 9.0.0; cosmo ${VERSION} reads versions 1–3) — upgrade cosmo to the release that wrote it`,
+    'format 4, by a release',
+  );
   assertThrowsMessage(
     () => parseCache('{ "cacheVersion": 4 }', 'src/models.base.meta.json'),
-    'cosmo: unsupported introspection cache version in ' +
-      'src/models.base.meta.json — re-run `cosmo pull`',
-    'format 4',
+    'cache version 4, written by a newer cosmo;',
+    'format 4, unsigned',
   );
+  assertThrowsMessage(
+    () => parseCache('{ "cacheVersion": 0 }', 'src/models.base.meta.json'),
+    `cosmo: unsupported introspection cache version 0 in src/models.base.meta.json (cosmo ${VERSION} reads versions 1–3) — re-run \`cosmo pull\``,
+    'format 0',
+  );
+  assertThrowsMessage(
+    () => parseCache('{ "models": {} }', 'src/models.base.meta.json'),
+    'unsupported introspection cache version null in',
+    'no version at all',
+  );
+});
+
+test('renderCache: the cache names the cosmo that wrote it (B357)', () => {
+  const text = renderCache({ cacheVersion: 2, enums: {}, models: {} });
+  assert(
+    text.startsWith(
+      `{\n  "cacheVersion": 3,\n  "generatedBy": "${VERSION}",\n`,
+    ),
+    text,
+  );
+  assertEq(parseCache(text, 'x').generatedBy, VERSION, 'reads back');
 });

@@ -32,6 +32,7 @@ import {
   shadowRead,
   showPath,
   showValue,
+  subjectAt,
   tableRef,
   tenantOf,
   tenantPredicate,
@@ -413,6 +414,17 @@ function partitionData(
           `cosmo: column ${model.key}.${prop} is a generated column — the database computes it`,
       });
     }
+    // A search column is filter/order-only on writes too (B359, completing
+    // B335's select/omit refusal): the types take no tsvector in a payload,
+    // and a JS caller's `{ fts: 'a b' }` was written as the lexemes 'a' 'b'.
+    if (column.decode === 'tsvector') {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${model.key}: \`${
+          showPath([...at, prop])
+        }\` is a search column — it filters (\`where\`) and orders (\`orderBy: { rank }\`), and is filled by the database: a generated column or a trigger (specs/full-text-search.md)`,
+      });
+    }
     if (model.shadowProps.has(prop)) partition.shadow.push([prop, value]);
     else partition.scalars.push([prop, value]);
   }
@@ -703,7 +715,13 @@ function stampTenant(
 // ---------------------- unique where ----------------------
 
 /** The AND of a UniqueWhere's entries. The type layer guarantees exactly one
- * selector; the runtime just compiles what it is handed. */
+ * selector; the runtime just compiles what it is handed — except a `null`,
+ * which the types refuse and a JS caller, an `as any` or a selector built
+ * from request input still reaches (B353). A unique column holds any number
+ * of NULLs, so `{ slug: null }` names no row: compiled as `is null` it made
+ * `upsert` update one of them, `connect` fail on a raw "more than one row"
+ * (or bind the one NULL row), and `update` blame a dropped constraint.
+ * `NULLS NOT DISTINCT` is not introspected (specs/unique.md non-goals). */
 function uniquePredicate(
   ctx: Ctx,
   scope: Scope,
@@ -714,6 +732,14 @@ function uniquePredicate(
   for (const [prop, value] of Object.entries(where)) {
     if (value === undefined) {
       undefinedFilter(ctx, scope.model.key, [...at, prop]);
+    }
+    if (value === null) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${
+          subjectAt(ctx, scope.model.key, [...at, prop])
+        } is null — a unique selector names one row by value, and a unique column holds any number of NULLs, so null names none; find such rows with findMany({ where: { ${prop}: null } }) (specs/unique.md)`,
+      });
     }
     preds.push(
       compileFieldCondition(ctx, scope, prop, value, [...at, prop], {

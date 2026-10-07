@@ -2,6 +2,8 @@
 // The original names always survive in the introspection cache / metadata
 // mapping, so these only have to be deterministic, not reversible.
 
+import { lookup } from '../client/lookup.ts';
+
 /** `user_accounts` / `user-accounts` / `userAccounts` → `UserAccounts`. */
 export function pascalCase(name: string): string {
   return name
@@ -97,7 +99,7 @@ export function modelName(schema: string, table: string): string {
 // `Models` key are singular (`User extends UsersBase`, `user: ModelEntry`).
 // A wrong guess is a stub the user renames once, so the rules stay small — a
 // short irregular table, pass-throughs, then suffix rules on the last word.
-const IRREGULAR: Record<string, string> = {
+const IRREGULAR: Record<string, string> = lookup({
   people: 'person',
   children: 'child',
   men: 'man',
@@ -127,7 +129,7 @@ const IRREGULAR: Record<string, string> = {
   stimuli: 'stimulus',
   syllabi: 'syllabus',
   radii: 'radius',
-};
+});
 const UNCOUNTABLE = new Set([
   'news',
   'series',

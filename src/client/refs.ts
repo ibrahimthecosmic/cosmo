@@ -26,6 +26,7 @@ import {
 import { comparable } from './qualify.ts';
 import { REF_KEYS, type RefKey, refKeyOf } from './ref-shape.ts';
 import type { RuntimeModel } from './schema.ts';
+import { lookup } from './lookup.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -84,7 +85,7 @@ function refuse(model: string, at: Path, message: string): never {
 
 // ---------------------- classes ----------------------
 
-const FAMILY_CLASSES: Readonly<Record<string, string>> = {
+const FAMILY_CLASSES: Readonly<Record<string, string>> = lookup({
   number: 'numeric',
   bigint: 'numeric',
   decimal: 'numeric',
@@ -95,7 +96,7 @@ const FAMILY_CLASSES: Readonly<Record<string, string>> = {
   interval: 'interval',
   uuid: 'uuid',
   bytes: 'bytes',
-};
+});
 
 /** `format_type`'s spelling without its typmod: `bit(8)` → `bit`,
  * `character varying(20)[]` → `character varying[]`. */
@@ -107,9 +108,13 @@ export function baseType(pgType: string): string {
  * decode family, refined by what the metadata knows and the types cannot —
  * the enum type, the SRID, the declared dimensions, the Opaque type, and a
  * `uuid[]`, which `pull` carries as a list of strings. Undefined for a
- * family no reference names (json, tsvector). A CustomSql column's family is
+ * family no reference names (json, tsvector), and for a codec column. A
+ * CustomSql column's family is
  * its value type's, which is its class as a subject. */
 export function classOf(column: ColumnMeta): string | undefined {
+  // A codec column (B358) compares by its carrier, which no other column
+  // shares: no reference names one.
+  if (column.codec !== undefined) return undefined;
   const family = column.decode;
   // A list element's pgType, below: `uuid[]` rides `scalarList:string`.
   if (family === 'string' && column.pgType === 'uuid') return 'uuid';

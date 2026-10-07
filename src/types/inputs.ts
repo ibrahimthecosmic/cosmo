@@ -6,6 +6,8 @@ import type {
   AutoPart,
   BelongsToTag,
   BytesTag,
+  CodecKey,
+  CodecTag,
   CustomKey,
   CustomSqlKey,
   CustomSqlTag,
@@ -60,6 +62,7 @@ import type {
   UuidTag,
   VectorTag,
   VersionKey,
+  WriteModel,
 } from './core.ts';
 import type {
   BooleanOperators,
@@ -89,6 +92,7 @@ import type {
   VectorOperators,
 } from './operators.ts';
 import type { OffsetFindManyQuery } from './query.ts';
+import type { JsonNull } from '../client/json-null.ts';
 
 // AND/OR are single-or-array, matching the field-level operator closers
 // (audit B-7 — the array-only spelling was the odd one out).
@@ -382,7 +386,10 @@ export type AggCustomSqlKey<Model, Type> =
  * numeric argless CustomSql columns (B349).
  * @internal */
 export type AggNumericFields<Model, Value = true> =
-  & SelectScalarFields<Model, Numeric | Decimal, Value>
+  & Omit<
+    SelectScalarFields<Model, Numeric | Decimal, Value>,
+    CodecKey<Model>
+  >
   & Partial<Record<AggCustomSqlKey<Model, NumericPure>, Value>>;
 
 // The `_min`/`_max` key set (the scalars.md deferral, closed with audit B-7):
@@ -394,7 +401,7 @@ export type AggNumericFields<Model, Value = true> =
 export type MinMaxFields<Model, Value = true> =
   & Omit<
     SelectScalarFields<Model, Numeric | string | Date, Value>,
-    KeyOfType<Model, UuidTag | JsonTag>
+    KeyOfType<Model, UuidTag | JsonTag | CodecTag>
   >
   & Partial<
     Record<AggCustomSqlKey<Model, NumericPure | string | Date>, Value>
@@ -454,8 +461,8 @@ type ElementClass<E> = E extends UuidTag ? 'uuid'
   : E extends NumericPure ? 'numeric'
   : never;
 
-type RefClassOf<T> = T extends CustomTag | CustomSqlTag | JsonTag | TsVectorTag
-  ? never
+type RefClassOf<T> = T extends
+  CustomTag | CustomSqlTag | JsonTag | TsVectorTag | CodecTag ? never
   : T extends ScalarListTag
     ? T extends readonly (infer Element)[] ? `list:${ElementClass<Element>}`
     : never
@@ -629,12 +636,12 @@ export type GroupScope<Model, By> = {
  * Json (MinMaxFields). */
 type MinMaxKey<Model> = Exclude<
   KeyOfType<Model, Numeric | string | Date>,
-  KeyOfType<Model, UuidTag | JsonTag>
+  KeyOfType<Model, UuidTag | JsonTag | CodecTag>
 >;
 
 /** What `_avg` / `_sum` take (AggNumericFields), as a key set. */
 type AggNumericKey<Model> =
-  | KeyOfType<Model, Numeric | Decimal>
+  | Exclude<KeyOfType<Model, Numeric | Decimal>, CodecKey<Model>>
   | AggCustomSqlKey<Model, NumericPure>;
 
 /** The aggregate paths of class `C`: counts, sums and averages are
@@ -725,7 +732,14 @@ export type WhereCondition<
   [Key in keyof Model]?: Model[Key] extends infer T | null
     // The plain value, unwrapped once for every branch that needs it.
     ? Unwrap<T> extends infer U
-      ? [T] extends [ScalarListTag]
+      // A codec column (B358) filters by identity over its carrier, through
+      // `serialize` — first, since the raw column under it may be any
+      // family. Opaque's shorthand rule: primitive carriers only.
+      ? [T] extends [CodecTag] ?
+          | OpaqueOperators<U>
+          | (U extends PGScalar ? U
+            : never)
+      : [T] extends [ScalarListTag]
         ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
           ? ScalarListOperators<
             Unwrap<Type>,
@@ -1086,6 +1100,9 @@ export type OrderByScalar<
     // otherwise dodge the Till check and fall through to plain SortDir.
     : Unwrap<NonNullable<_ScalarPart[Key]>, Json<JsonPure>> extends
       Json<JsonPure> ? { path: `.${string}`; dir: SortDir | SortInput }
+    // A codec column has no sort (B358): its stored form orders by an
+    // encoding, which says nothing about the carrier.
+    : [NonNullable<_ScalarPart[Key]>] extends [CodecTag] ? never
     // Geo columns order by distance ONLY (specs/postgis.md): plain asc/desc
     // on geometry compares bounding boxes — a trap that looks meaningful
     // and isn't, so it's typed away rather than documented around.
@@ -1337,17 +1354,17 @@ export type CreatePayload<
   // Nullable columns are optional too (audit 2026-07 §4 point 5): omitting one
   // means implicit NULL, matching Prisma's optional-nullable convention —
   // split out of the required half the same way Auto/FKey already are below.
-  & WithNow<UnwrapModel<Omit<_ScalarPart, NullableKey<Model>>>>
+  & WithNow<WriteModel<Omit<_ScalarPart, NullableKey<Model>>>>
   & Partial<
     WithNow<
-      UnwrapModel<Pick<_ScalarPart, NullableKey<Model> & keyof _ScalarPart>>
+      WriteModel<Pick<_ScalarPart, NullableKey<Model> & keyof _ScalarPart>>
     >
   >
   // UpdatedAt / Version build Auto in, so they would resurface through the
   // Auto half — cosmo owns them (specs/timestamps-versions.md).
   & Partial<
     WithNow<
-      UnwrapModel<
+      WriteModel<
         Omit<
           AutoPart<Model>,
           UpdatedAtKey<Model> | VersionKey<Model> | GeneratedKey<Model>
@@ -1544,7 +1561,7 @@ type ElementOf<C> = C extends `list:${infer E}` ? E : never;
 export type UpdatePayload<
   Model,
   _RelPart = RelationPart<Model>,
-  _ScalarPart = UnwrapModel<
+  _ScalarPart = WriteModel<
     Omit<
       ScalarPart<Model>,
       | CustomKey<Model>
@@ -1575,7 +1592,11 @@ export type UpdatePayload<
     // NULL is a replacement spelling, a sibling of the ops object. Ops are
     // update-only: CreatePayload keeps plain values (nothing to append to or
     // patch on a row that doesn't exist).
-    [Key in keyof _ScalarPart]?: Key extends keyof Model ? Unwrap<
+    // A codec column takes its carrier whole (B358): no ops, whatever the
+    // raw column under it would offer.
+    [Key in keyof _ScalarPart]?: Key extends keyof Model
+      ? [NonNullable<Model[Key]>] extends [CodecTag] ? _ScalarPart[Key]
+      : Unwrap<
         NonNullable<Model[Key]>,
         ScalarList<PGScalar>
       > extends ScalarList<infer Type> ?
@@ -1584,9 +1605,11 @@ export type UpdatePayload<
       : Unwrap<
         NonNullable<Model[Key]>,
         Json<JsonPure>
-      > extends Json<infer Shape extends JsonPure> ?
-          | JsonUpdate<JsonShape<Shape>>
-          | Extract<_ScalarPart[Key], null>
+      > extends Json<infer Shape extends JsonPure> // The document `null` is `JsonNull`, and SQL NULL only a
+        // Nullable column's (B360): both ride `_ScalarPart`.
+        ?
+          | JsonUpdate<Exclude<JsonShape<Shape>, null>>
+          | Extract<_ScalarPart[Key], null | typeof JsonNull>
         // Decimal is string-carried, so the value type alone cannot tell it
         // from text: the tag decides (B91). Operands are decimal strings like
         // the value itself — Postgres does the arithmetic, exactly.

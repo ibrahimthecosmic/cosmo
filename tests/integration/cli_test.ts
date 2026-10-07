@@ -286,7 +286,7 @@ test('cli: a flag the command does not read is refused, naming whose it is', asy
     ],
     [
       ['migrate', 'status', '--force'],
-      'cosmo migrate status: --force is not a migrate status option (migrate baseline and migrate reset take it)',
+      'cosmo migrate status: --force is not a migrate status option (pull, migrate baseline and migrate reset take it)',
     ],
     [
       ['generate', '--schema', 'public'],

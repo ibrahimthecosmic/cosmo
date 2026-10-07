@@ -61,6 +61,7 @@ import {
   setInterval,
   setTimeout,
 } from '../../runtime/timers.ts';
+import { lookup } from '../../client/lookup.ts';
 
 export interface MigrationFile {
   /** The file name — the migration's identity in the ledger. */
@@ -93,10 +94,10 @@ const SLUG = /^[a-z0-9_]+$/;
 /** A dry run's name for a file's transaction mode, by `noTransaction`. A
  * lookup, not a ternary: the coverage merge drops one arm of that ternary
  * although each run of the suite takes both. */
-const MODE: Record<string, string> = {
+const MODE: Record<string, string> = lookup({
   true: 'no-transaction',
   false: 'one transaction',
-};
+});
 
 /** Every failure `migrate` reports: invalid files, a failed integrity check,
  * a statement that failed (with `file`, `statement` — 1-based — and `line`
@@ -253,10 +254,6 @@ export interface Plan {
    * whose checksum is a missing row's, one to one — the usual re-timing of
    * a late-merged migration. Re-recorded under the new name, no SQL run. */
   renamed: { file: MigrationFile; row: LedgerRow }[];
-  /** Applied files whose ledger row holds the legacy checksum (B348): the
-   * same file, hashed with its BOM before a BOM stopped counting. Applied,
-   * and re-recorded under the current checksum without a word. */
-  rechecked: { file: MigrationFile; row: LedgerRow }[];
 }
 
 export function planMigrations(
@@ -280,7 +277,6 @@ export function planMigrations(
     squashed: [],
     partial: [],
     renamed: [],
-    rechecked: [],
   };
   // A checksum names a rename only when exactly one missing row and one
   // unrecorded file carry it: two files with one body (an empty migration)
@@ -295,7 +291,11 @@ export function planMigrations(
     }
     return (sum: string) => counts.get(sum) === 1;
   };
-  const oneFile = once(unrecorded, (file) => file.checksum);
+  // A file answers to either hash a row may hold for it (B348, B356).
+  const oneFile = once(
+    unrecorded.flatMap((file) => [file.checksum, file.legacyChecksum]),
+    (sum) => sum,
+  );
   const oneRow = once(plan.missing, (row) => row.checksum);
   const renamedFrom = new Map<string, LedgerRow>();
   for (const row of plan.missing) {
@@ -307,7 +307,8 @@ export function planMigrations(
   for (const file of files) {
     const from = byName.has(file.name)
       ? undefined
-      : renamedFrom.get(file.checksum);
+      : renamedFrom.get(file.checksum) ??
+        renamedFrom.get(file.legacyChecksum);
     // The same checksum is the same body, squash header and all: a squash
     // never matches a plain file.
     if (from !== undefined) {
@@ -328,8 +329,12 @@ export function planMigrations(
       continue;
     }
     if (row !== undefined) {
+      // A row an older cosmo hashed over the file's BOM is the same file
+      // (B348), and stays as written: rewritten under the current hash, it
+      // was a modification to every older cosmo still migrating this
+      // database — a rolled-back deploy, a second service (B356). Only
+      // `--repair` re-records a checksum.
       const legacy = row.checksum === file.legacyChecksum;
-      if (legacy) plan.rechecked.push({ file, row });
       (row.checksum === file.checksum || legacy ? plan.applied : plan.modified)
         .push({ file, row });
     } else if (newest !== undefined && file.name < newest) {
@@ -545,11 +550,6 @@ export async function applyMigrations(
     result.missing = plan.missing;
     if (plan.renamed.length > 0 && !options.dryRun) {
       await renameRows(session, plan.renamed);
-    }
-    if (!options.dryRun) {
-      for (const { file } of plan.rechecked) {
-        await updateChecksum(sql, ledger, file.name, file.checksum);
-      }
     }
     for (const { file, row } of plan.renamed) {
       result.renamed.push({ from: row.name, to: file.name });
@@ -1094,10 +1094,10 @@ async function applyFile(
 /** `SET [LOCAL] lock_timeout = `, by `noTransaction`: a transactional
  * file's ends with its transaction, a no-transaction file's with the
  * `RESET ALL` after it. A lookup, as `MODE` is. */
-const SET_LOCK_TIMEOUT: Record<string, string> = {
+const SET_LOCK_TIMEOUT: Record<string, string> = lookup({
   true: 'SET lock_timeout = ',
   false: 'SET LOCAL lock_timeout = ',
-};
+});
 
 /** A transactional file that trips `lock_timeout` is tried this many times
  * in all (B236, decided 2026-10-02). */

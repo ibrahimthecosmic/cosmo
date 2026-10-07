@@ -427,8 +427,9 @@ const GATES: {
     // (2026-09-29). Round 17 (2026-10-06): 41,465 → 41,538 — `Metrics`'
     // new members (`quietMs`, replica `conflicts` / `diverged`) and
     // `JsonPatch`'s segment-list form (B307: ~17 of the 73); proportional
-    // growth, not a new closure.
-    assignability: { registry: 42_500 },
+    // growth, not a new closure. Round 21 (2026-10-07): 42.9K — `Unwrap`'s
+    // `Codec` and JSON-null branches (B358, B360), asked of every column.
+    assignability: { registry: 44_000 },
     ceilings: {
       // B75 — linear, paid once per program. 151K until 2026-09-29, then
       // 166.2K with B154's brand test and 174.4K with B155's enum guard.
@@ -440,7 +441,11 @@ const GATES: {
       // `keyof CustomConfig<M>`). B260 — 96.9K (2026-10-05): the same
       // union asked for the Tenant tag too, in one shared `Extract`
       // (100.4K as a second pass; 110.8K as a `TenantKey` per model).
-      'createClient': 100_000,
+      // B358 — 100.6K (2026-10-07): `codecs` is required when a model has a
+      // `Codec` column, asked of the same shared union (2.8K; 131.8K when
+      // a mapped type walked every column of every model), and `Unwrap`'s
+      // two new branches (~0.9K).
+      'createClient': 110_000,
       // B73 — 346K before the closure learned to skip an empty start;
       // B74 — 34K before the table index replaced the structural scan.
       // B99 — 10.6K before column references (2026-09-25): a where's

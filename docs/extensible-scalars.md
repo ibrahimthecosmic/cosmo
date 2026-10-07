@@ -12,6 +12,10 @@ pgvector's `vector`. cosmo handles the whole class two ways:
   distance filters and distance ordering under pgvector's four metrics, and a
   runtime check that every vector you pass has the declared dimensions.
 
+And a column of an ordinary type that holds an encoding — a list in `text`, a
+money class's cents in an `integer` — takes a per-column codec,
+[`Codec<Name, Carrier>`](#columns-stored-as-an-encoding-codec).
+
 The contract is [`specs/extensible-scalars.md`](../specs/extensible-scalars.md).
 The snippets below declare their own small schema rather than the blog
 example's, because the blog has no such columns.
@@ -284,6 +288,91 @@ product) and `<+>` (l1); spell the same one the order uses.
 against 0.6 ms for the rest of the row, so a new table's stub from `pull`
 declares each vector column `Hidden` already (delete the line to read it by
 default), and `pull` names a vector column a migration adds to a modelled table.
+
+## Columns stored as an encoding: `Codec`
+
+Some columns hold a value in an encoding of the application's choosing: a comma
+list in `text` (TypeORM's `simple-array`), JSON in `text` (`simple-json`), cents
+in an `integer` behind a money class (any TypeORM `ValueTransformer`), a
+document wrapped in an object. `Codec<Name, Carrier, Raw>` keeps the pulled type
+as the stored form (`Raw`, `string` by default) and gives the column a carrier,
+read and written through the `codecs` entry `Name`:
+
+<!-- docs-check: no-run -->
+
+```ts
+import type { Codec } from 'cosmo';
+
+class Money {
+  readonly cents: number;
+  constructor(cents: number) {
+    this.cents = cents;
+  }
+}
+
+interface OrdersBase {
+  id: PKey<Auto<Numeric<number>>>;
+  labels: string; // text
+  total: Numeric<number>; // integer
+  extra: Nullable<string>; // text
+}
+
+interface Order extends OrdersBase {
+  labels: Codec<'simpleArray', string[]>;
+  total: Codec<'money', Money, Numeric<number>>;
+  extra: Nullable<Codec<'simpleJson', { gift: boolean }>>;
+}
+
+type OrderModels = { order: ModelEntry<Order> };
+declare const orderMetadata: CosmoMetadata;
+
+const shop = createClient<OrderModels>({
+  connection: 'postgres://…',
+  metadata: orderMetadata,
+  codecs: {
+    simpleArray: {
+      parse: (text) => (text === '' ? [] : text.split(',')),
+      serialize: (labels) => labels.join(','),
+    },
+    money: {
+      parse: (cents) => new Money(cents),
+      serialize: (money) => money.cents,
+    },
+    simpleJson: {
+      parse: (text) => JSON.parse(text),
+      serialize: (value) => JSON.stringify(value),
+    },
+  },
+});
+
+await shop.order.create({
+  data: { labels: ['gift', 'rush'], total: new Money(1250) },
+}); // stores 'gift,rush' and 1250
+const rush = await shop.order.findMany({
+  where: { labels: { eq: ['rush'] }, total: { in: [new Money(1250)] } },
+});
+rush[0]?.total satisfies Money | undefined;
+// @ts-expect-error a codec column has no sort: the stored form orders by
+// its encoding
+await shop.order.findMany({ orderBy: { total: 'asc' } });
+```
+
+`parse` receives the stored value as the column's family reads it (a string, a
+number, a JSON document) and is never called with SQL `NULL`; `serialize`
+returns that stored value, `null` for SQL `NULL`, and over a json column whose
+document may be `null`, `JsonNull` for that document. Every name a column
+declares is required in `codecs`, and a name no column declares is rejected at
+`createClient`. `generate` refuses a codec on a primary key, a tenant column,
+the columns cosmo maintains (`DeletedAt`, `UpdatedAt`, `Version`), a geometry
+and a Custom column.
+
+A codec column filters by identity only — `eq`, `neq`, `in`, `notIn`, `isNull`,
+each operand passed through `serialize` — with the plain-value shorthand for a
+primitive carrier. It has no sort, no aggregate, no `groupBy` and no update ops:
+the stored form would order, sum or group by its encoding, and an object carrier
+is a value, never an op object. A live query filtering on one refreshes
+correctly but cannot use it as an equality key, as for `Opaque`. `--classes`
+types the field `unknown`.
 
 ## A type's own operators
 

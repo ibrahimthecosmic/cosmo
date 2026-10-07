@@ -36,6 +36,12 @@ test('artifact format: the version constant is the package version', () => {
     VERSION === pkg.version,
     `src/version.ts says ${VERSION}, package.json ${pkg.version} — bump both`,
   );
+  // Between releases it is the next `-dev` prerelease (B363): an artifact
+  // from a commit must not call itself the release before it.
+  assert(
+    /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(VERSION),
+    `src/version.ts says ${VERSION}: a release (1.2.3) or a prerelease (1.3.0-dev)`,
+  );
 });
 
 test('artifact format: the range this cosmo reads', async (t) => {

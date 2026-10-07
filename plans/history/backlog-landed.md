@@ -9,6 +9,405 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Randomized schemas, upgrading from v0.16.0, porting from TypeORM (assessment 2026-10-07, twenty-first round; landed 2026-10-07)
+
+Three lenses no round had run, inline, judged against the 1.0 bar. Probes are in
+`probe/round21/` (git-excluded); scratch databases `cosmo_probe_rs_*`,
+`cosmo_probe_up_tasks` and `cosmo_probe_torm` on `cosmo-postgis`.
+
+- **Randomized schemas.** A seeded generator (`rs/gen.py`) writes 3–8 tables per
+  seed: every primary-key shape (serial, bigserial, both identities, uuid,
+  natural text, composite, none, a key that is also a foreign key), foreign keys
+  to primary keys and to unique columns (composite, self, several to one target,
+  nullable, every `ON DELETE`), join tables, generated columns, enums, domains,
+  45 column types, and table and column names drawn from reserved words,
+  irregular plurals and `Object.prototype` members. Per seed: `pull`,
+  `generate`, a runtime differential against the raw driver (`rs/ex.ts`: creates
+  with scalar FKs and `connect`, the returned row against the stored one,
+  `findMany` including every relation, `some`/`none`/`_count` per list relation,
+  to-one filters, `findOne` by every unique group, updates, deletes in a
+  rolled-back transaction), a typed file emitted from the artifact (`rs/use.py`)
+  through `deno check`, and a re-pull. 150 seeds.
+  - **Held:** every include, relation filter, `_count`, unique lookup, update
+    and delete matched the reference on every seed that pulled. Re-pull is
+    byte-identical and `generate --check` stays green on all of them. Models
+    keyed `constructor` and `hasOwnProperty` read, write and stream live.
+    Case-only column collisions (`name`, `Name`, `NAME`) get distinct
+    properties.
+  - **The yield:** `null` in a unique selector picks or misreports rows at
+    runtime (B353). A column named after an `Object.prototype` member breaks
+    every literal on its model (B354). Prototype-named tables and types crash or
+    corrupt `pull` (B355; 9 of 150 seeds). A plain `tsvector` is unwritable, and
+    a payload naming one is written anyway (B359). JSON `null` can be filtered
+    but not written (B360).
+- **Upgrading from v0.16.0.** `examples/tasks` (tenant scopes, a relay, two
+  instances, migrations, seed) brought up on v0.16.0, then pointed at `main`:
+  type-check, the old format-3 artifact under the new runtime, `pull` +
+  `generate`, then every version-skew combination of relay and instances, a
+  relay restarted across versions both ways mid-stream, both versions'
+  `subscription-setup` alternating, and both versions' `migrate` on one ledger
+  (`up/`). `examples/blog` type-checked against `main`.
+  - **Held:** both examples compile unchanged. The format-3 artifact runs the
+    whole fleet scenario. `pull` keeps every relation name, and the only diff is
+    the FK actions. All four relay/instance skews and both cross-version relay
+    restarts pass, including the write made in the dark. The two versions'
+    `subscription-setup` converge.
+  - **The yield:** `main` rewrites a ledger row that the older version then
+    refuses (B356). A cache from a newer cosmo gets the wrong advice and an
+    older `pull` silently downgrades it (B357). Unreleased `main` calls itself
+    0.16.0 (B363).
+- **Porting from TypeORM.** A TypeORM 0.3.31 app (EntitySchema, which writes the
+  same DDL as decorators) on `synchronize`: uuid users with soft delete,
+  `@VersionColumn` and a one-to-one profile, posts with many-to-many categories,
+  a self tree, a composite-key order line, enums, `simple-array`, `simple-json`;
+  19 typical queries (find options, `relations`, `ILike`, `Between`, `In`,
+  `IsNull`, `Not`, skip/take, a QueryBuilder `groupBy`) ported and diffed, plus
+  writes and a closure table (`torm/`).
+  - **Held:** all 19 match on values. The writes hold: `Version` on a column
+    with no default (cosmo writes 1), `UpdatedAt` on `timestamp`, soft delete
+    and restore, a nested one-to-one create, a many-to-many `connect`, a
+    composite-key update. TypeORM reads cosmo's writes. The self-closure through
+    relations go the right way.
+  - **The yield:** no per-column transform for `simple-array` / `simple-json` /
+    `ValueTransformer` columns (B358); no porting guide (B361); `id_`-prefixed
+    keys get their target's name (B362).
+
+### B353 — `null` in a unique selector picks a row, misreports, or leaks a raw error (landed 2026-10-07)
+
+- **Where from:** the randomized-schema lens (`rs/m2/t.ts`; seeds 26, 50, 51 hit
+  it through `connect`).
+- **What a user hits:** a unique column may hold any number of NULLs, so
+  `{ slug: null }` identifies no row. The types refuse `null` in a unique
+  selector, but a JS caller, an `as any`, or a selector built from request input
+  (`where: { slug: req.query.slug ?? null }`) reaches the runtime, which answers
+  four ways. Measured with two NULL rows:
+  - `update` / `delete` refuse, but say the database dropped the constraint
+    ("re-run `cosmo pull`"). That is the wrong diagnosis.
+  - `upsert` silently takes one of the NULL rows and applies its `update` to it.
+  - `connect` fails with the raw `PostgresError` "more than one row returned by
+    a subquery". With one NULL row it connects to that row.
+  - With no NULL row, `connect` writes NULL and fails on the not-null check, not
+    with `NotFoundError`.
+- **Candidate fix:** refuse a `null` (or `undefined`-valued) member of a unique
+  selector at intake, as `invalid-query` naming the column, on every verb that
+  takes one (`update`, `delete`, `upsert`, `connect`, connect-or-create, the
+  singular verbs' `where`). Pin each verb with the two-NULL fixture.
+  - **Decide** whether `UNIQUE NULLS NOT DISTINCT` (PG 15+) is introspected, so
+    `null` is accepted for exactly those groups. Postgres treats NULL as a key
+    there, and `pull` does not record it today; `specs/unique.md` lists it as a
+    non-goal.
+- **Decision (2026-10-07, the user):** refuse `null` in every unique selector;
+  `NULLS NOT DISTINCT` stays a non-goal (`specs/unique.md`).
+- **Landed:** as decided. `mutate.ts#uniquePredicate` — the one path every
+  unique selector compiles through (`update`, `delete`, `upsert`, `connect` on a
+  to-one and a to-many, `connect` with `create`, the to-many `set`) — refuses a
+  `null` member as `invalid-query` before any statement runs: "`where.email` is
+  null — a unique selector names one row by value, and a unique column holds any
+  number of NULLs, so null names none; find such rows with findMany(...)".
+  `findOne` is untouched: it takes any `where`, and `null` there is `IS NULL`.
+  Pins: `tests/unit/input_refusals_test.ts` (every verb), and an e2e step in
+  `tests/integration/input_refusals_test.ts` asserting each verb refuses and
+  nothing is written. `specs/unique.md` states the rule beside the
+  `NULLS NOT DISTINCT` non-goal.
+
+### B354 — a column named after an `Object.prototype` member breaks every literal on its model (landed 2026-10-07)
+
+- **Where from:** the randomized-schema lens (`rs/use.py` over 150 seeds;
+  minimal repro `rs/m3/t.ts`, a `cars."constructor"` column).
+- **What a user hits:** with a column `constructor` (`toString`, `valueOf`,
+  `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable`, `toLocaleString`),
+  `findMany({ where: { id: 1 } })`, `select: { model: true }` and
+  `orderBy: { model: 'asc' }` are compile errors. A nested `some: {}` through a
+  relation to the model fails the same way. TypeScript checks an optional
+  property of the target against the literal's inherited `Object` member
+  (`constructor: Function`, `valueOf: () => Object`) when the literal does not
+  name it (`tsq/a.ts`, `b.ts`: plain TS, no cosmo). The runtime is fine. A
+  `constructor` column is plausible (a vehicle or aircraft maker,
+  `constructeur`).
+- **Candidate fix — decide:**
+  - (a) `pull` treats these seven names as taken and emits `constructor_`, as it
+    already does for `user_id` beside `userId`. The DB spelling stays in the
+    mapping. It changes the row key for code that reads the column, but every
+    filter on such a model fails to compile today.
+  - (b) The type layer widens those keys' operand types with the inherited
+    member's type (`| Function`, `| (() => Object)`). That keeps the name but
+    opens a hole the runtime must refuse.
+  - **Recommend (a),** pinned by an e2e pull and a type test of a literal on
+    such a model.
+- **Decision (2026-10-07, the user):** (a) — `pull` emits a suffixed property
+  for the seven `Object.prototype` names; the DB spelling stays in the mapping.
+- **Landed:** (a). `emit.ts` exports `INHERITED_MEMBERS` (the seven names) and
+  seeds each model's taken-property set with them, so a column `constructor`
+  emits `constructor_` through the same suffixing `user_id` beside `userId`
+  gets; the mapping keeps the database spelling. Column names do not stick to
+  the cache, so the next `pull` renames such a column — accepted in the
+  decision, since every filter on such a model failed to compile. Pins: the e2e
+  pull in `pull_test.ts` ("tables and columns named after Object members") of a
+  `cars` table with `constructor`, `toString` and `valueOf` columns: the base
+  file says `constructor_` and the rest, literals that name none of them
+  (`where`, `orderBy`, a nested `some`) type-check, and a create reads back
+  under the suffixed keys and is stored under the database spelling;
+  `specs/cli.md`'s naming paragraph.
+
+### B355 — `Object.prototype` names crash `pull` or corrupt the base file (landed 2026-10-07)
+
+- **Where from:** the randomized-schema lens (seeds 21, 33, 57, 106, 107, 113,
+  115, 129 crash; 44, 85, 105 emit code that fails `generate`; repro
+  `rs/proto/`).
+- **What a user hits:**
+  - A table named `constructor` crashes `pull` with
+    `TypeError: Cannot read properties of undefined (reading 'toUpperCase')`.
+    `naming.ts#singularWord` reads `IRREGULAR[lower]` from a plain object and
+    gets `Object.prototype.constructor`.
+  - An array of an enum or type named `constructor` emits
+    `ScalarList<undefined>` (`pgtypes.ts#ARRAY_ELEMENTS`), and `generate`
+    refuses the base file.
+  - A `tsvector` with no parsed sources beside a string column named `toString`
+    / `valueOf` emits `TsVector<M, Record<PropertyKey, never>>`. That fails
+    TS2344 against `Partial<Record<TsSourceKey<M>, TsWeight>>`, the B354 rule
+    again.
+- **Candidate fix:** null-prototype lookups (`Object.hasOwn`, or a `Map`) across
+  the CLI's and the runtime's constant tables (`IRREGULAR`, `ARRAY_ELEMENTS`,
+  `RANGES`, `classes.ts#RANGE_ELEMENTS`, `INT_RANGE` and the rest), and a
+  weights spelling for "no sources" that has no inherited members. Pin with a
+  pull of each name.
+- **Landed:** `src/client/lookup.ts#lookup` builds a null-prototype table from a
+  literal, and every constant table keyed by user-supplied names goes through
+  it: `naming.ts#IRREGULAR`, `pgtypes.ts#ARRAY_ELEMENTS`/`RANGES`,
+  `classes.ts#RANGE_ELEMENTS`, `decode.ts#RANGE_ELEMENTS`, `validate.ts`'s four,
+  `where.ts`'s operator and range rosters, `qualify.ts#CARRIER_CASTS`,
+  `refs.ts#FAMILY_CLASSES`, `model-client.ts`'s two hint tables,
+  `introspect.ts#FK_ACTIONS`, `migrate/mod.ts`'s two. `TsVector<Model, Weights>`
+  takes one argument now (`Weights` defaults to `never`), `pull` emits
+  `TsVector<ModelBase>` for a column with no parsed sources, and
+  `extract.ts#aliasWeights` reads the one-argument form. Pins:
+  `tests/unit/proto_keys_test.ts` (`singularize` and `mapPgType` over every
+  inherited name), and the e2e pull above, which pulls a table named
+  `constructor` and a sourceless `tsvector` beside the inherited-name columns.
+
+### B356 — `main` re-records a BOM-hashed ledger row, and an older cosmo on the database then refuses to migrate (landed 2026-10-07)
+
+- **Where from:** the upgrade lens (`up/tasks016`, `up/tasks`; the BOM migration
+  `20261007000000_bom.sql`).
+- **What a user hits:** B348 made `migrate` hash a migration past its BOM, and
+  "re-record quietly" a ledger row an older cosmo hashed over the BOM. Once
+  `main`'s `migrate` has run, v0.16.0's `migrate` on the same database fails:
+  `integrity check failed: …_bom.sql was modified after it was applied`. That
+  hits a rollback of the deploy, and any second service, CI job or developer
+  still on the older release. The file never changed.
+- **Candidate fix:** never rewrite a ledger row to change its checksum. On read,
+  accept either hash of a file (with and without its BOM) as the recorded one,
+  and leave the row as written. `--repair` stays the explicit way to re-record.
+  Pin: a row hashed over a BOM survives a `migrate` byte for byte.
+- **Landed:** as proposed. `planMigrations` no longer re-records: the
+  `Plan.rechecked` field and its `updateChecksum` loop are gone, a row hashed
+  over a BOM is accepted against either hash and left as written, and the rename
+  check matches a file by either hash too. `--repair` stays the explicit
+  re-record. Pins: a `split_test.ts` case over a legacy-hashed row, and the e2e
+  BOM step in `migrate_test.ts`, which now asserts the row survives a `migrate`
+  byte for byte. `specs/migrations.md` and `docs/migrations.md` updated.
+
+### B357 — a cache from a newer cosmo gets the wrong advice, and an older `pull` silently downgrades it (landed 2026-10-07)
+
+- **Where from:** the upgrade lens (`up/mix`, `up/fut`).
+- **What a user hits:** in a team mid-upgrade, one developer's `pull` writes
+  cache version 3 and commits it. Another, still on v0.16.0, runs `generate` and
+  is told `unsupported introspection cache version … — re-run cosmo pull`. Doing
+  that rewrites the committed cache down to version 2, dropping the FK actions;
+  the next `generate` on the new version warns that the cache predates them.
+  `main` gives the same message for a cache from its own future (version 4), and
+  its `pull` overwrites a version-4 cache without a word. The artifact already
+  gets this right: "written by cosmo X, newer than this one (reads format 2–4) —
+  run the cosmo version that generated it".
+- **Candidate fix:** name the versions in the cache refusal ("written by a newer
+  cosmo: cache version 4, this one reads 1–3 — upgrade cosmo"). `pull` refuses
+  to replace a cache newer than its own unless `--force`. Record `generatedBy`
+  in the cache, as the artifact does, so the message can name the release. Pin
+  both.
+- **Landed:** as proposed. The cache records `generatedBy` (cosmo's version) and
+  `CACHE_VERSION` 3; `cache.ts#parseCache` refuses a newer cache naming both
+  sides ("is newer than this cosmo (cache version 4, written by cosmo 9.0.0;
+  cosmo X reads versions 1–3) — upgrade cosmo to the release that wrote it"),
+  and an unknown older one by its version. `pull` refuses to replace a newer
+  cache ("rewriting it would drop what that release recorded; upgrade cosmo, or
+  pass --force to replace it"); `cosmo pull --force` does. CI's examples diff
+  ignores the `generatedBy` line. Pins: `tests/unit/pull_cache_test.ts`, an e2e
+  step in `pull_test.ts`; `specs/cli.md` and `docs/schema-workflow.md`. The
+  committed examples' caches are version 2 until the release re-pin regenerates
+  them.
+
+### B358 — no per-column value transform: `simple-array`, `simple-json` and `ValueTransformer` columns read as raw text (landed 2026-10-07)
+
+- **Where from:** the TypeORM lens (`torm/c2`).
+- **What a user hits:** TypeORM stores `simple-array` (`'math,poetry'`),
+  `simple-json` and any `ValueTransformer` column as `text`. A cosmo port reads
+  the raw string. Codecs are keyed by Postgres type, so one for `text` would hit
+  every text column. Declaring the column `Opaque<'text', string[]>` in the
+  entry fails TS2430 against the base's `string`, and `scalars: { text }` is
+  refused ("matches no Opaque column"). The only way out is a migration to
+  `text[]` / `jsonb`. During an incremental port, that breaks the TypeORM side
+  still writing the column. Drizzle's `customType` and Prisma's string-encoded
+  fields end the same way.
+- **Candidate fix — decide:**
+  - (a) A per-column codec: an entry tag (`Codec<'tagList', string[]>` over the
+    pulled type), and `codecs: { tagList: { parse, serialize } }` on
+    `createClient`, typed like `scalars`. Filters are identity-only over the
+    carrier, as for `Opaque`.
+  - (b) Docs only: the port migrates the column, with a recipe that keeps both
+    ORMs working through a generated column.
+  - **Recommend (a):** additive, and it closes a gap every ORM port meets.
+- **Decision (2026-10-07, the user):** (a) — a per-column codec: an entry tag
+  and a `codecs` option on `createClient`, typed like `scalars`.
+- **Landed:** (a), with the user's two build decisions (2026-10-07): a codec
+  goes over **any** pulled column (`Codec<Name, Carrier, Raw = string>`, `Raw`
+  restating a non-text family), and it is **identity-only** — no `orderBy`,
+  aggregate, `groupBy` key, cursor or update op. Types: `CodecTag` (phantom
+  carrier and raw), `Codec`, `CodecKey`; `Unwrap` reads the carrier first;
+  `ColumnCodec` / `CodecsConfig` / `CodecsOption` type the new `codecs` option
+  of `createClient` and of the seed client (`SeedClientOptions`), required
+  exactly when a column declares a name. `generate` records `ColumnMeta.codec`
+  and refuses a codec on a primary key, a tenant column, `DeletedAt` /
+  `UpdatedAt` / `Version`, a geometry or a Custom column; `--classes` types it
+  `unknown`. The runtime validates the registry at `createClient` (missing,
+  unknown, half a codec), decodes through the stored family then `parse`
+  (copying an object-shaped stored value; a throw is `unexpected-value`), writes
+  through `serialize` then the stored family's checks and cast (per execution in
+  a cached statement; the batch path per row), filters with `eq` / `neq` / `in`
+  / `notIn` / `isNull` over serialized operands, and refuses the rest naming
+  `specs/extensible-scalars.md`. Live queries: no level-3 key on a codec column,
+  and `share.ts` treats class instances as uncanonical. Pins: `Cd*` in
+  `tests/type-tests.ts`, `tests/unit/codec_test.ts`,
+  `tests/integration/codec_test.ts` (pull → entry → generate → round trips on
+  both transports, and the refusals). Contract: `specs/extensible-scalars.md`
+  "`Codec`"; guide: `docs/extensible-scalars.md`, and `docs/from-typeorm.md` for
+  the TypeORM encodings. Type cost: requiring `codecs` through a mapped type
+  over every column put `createClient` at 131.8K instantiations on the 200-table
+  bench (ceiling 100K); asking the shared `ClientTagged` union instead costs
+  2.8K, and with `Unwrap`'s two new branches the step is 100.6K — the ceiling
+  moved to 110K and the registry's assignability ceiling to 44K, each with its
+  note in `bench/types.ts`. The gate also caught the tests' `Money` classes
+  using parameter properties, which Node's type stripping refuses.
+
+### B359 — a plain `tsvector` cannot be written, and a payload naming one is written anyway (landed 2026-10-07)
+
+- **Where from:** the randomized-schema lens (seeds 7, 26, 121, 133, 149; repro
+  `rs/m1/t.ts`).
+- **What a user hits:** `full-text-search.md` covers a generated `tsvector`.
+  `pull` emits the same `TsVector<M, Record<PropertyKey, never>>` for a plain
+  one, which apps fill themselves: a trigger, Django's `SearchVectorField`, an
+  `UPDATE … SET search = to_tsvector(…)`.
+  - A `NOT NULL` one with no default and no trigger makes every `create` on the
+    model fail at runtime with `NotNullViolationError`. The create type does not
+    ask for it and cannot take it.
+  - A trigger-maintained one works.
+  - A JS caller passing `{ fts: 'a b' }` in `create` has it written (`'a' 'b'`).
+    B335 made the runtime refuse a search column in `select` and `omit`, but
+    payloads were not covered.
+- **Candidate fix:** refuse a `tsvector` key in any payload (`invalid-query`,
+  naming the spec), completing B335. `pull` warns about a non-generated
+  `NOT NULL` `tsvector` with no default (cosmo can never insert a row), naming
+  the trigger and generated-column ways out. Pin both.
+- **Landed:** as proposed. `mutate.ts#partitionData` refuses a `tsvector` key in
+  any payload ("is a search column — … filled by the database: a generated
+  column or a trigger"), completing B335. Introspection records whether a table
+  has a row-level insert trigger, and `pull` warns about a `NOT NULL` `tsvector`
+  with no default, generated expression or insert trigger ("cosmo never writes a
+  search column, so every create on this table fails"). Pins: the B335 e2e step
+  extended to a plain search column, and the e2e pull's `notes` (warned) /
+  `memos` (trigger-filled, quiet) tables; `specs/full-text-search.md`'s edge
+  case.
+
+### B360 — JSON `null` can be filtered but not written (landed 2026-10-07)
+
+- **Where from:** the randomized-schema lens (`rs/m1/t.ts`).
+- **What a user hits:** `null` in a payload is always SQL NULL. On a `NOT NULL`
+  json column the types accept it (`JsonPure` includes `null`) and the runtime
+  throws `NotNullViolationError`. A nullable column can never be given the JSON
+  document `null`, though `isJsonNull` (B222) exists to find such rows when
+  another writer stored them.
+- **Candidate fix — decide:**
+  - (a) Top-level `null` leaves a `NOT NULL` json column's payload type, so the
+    error is at compile time.
+  - (b) An exported sentinel (`JsonNull`, as Prisma has) writes `'null'::jsonb`.
+  - (c) Document that cosmo never writes a JSON-null document.
+  - **Recommend (a) + (b).**
+- **Decision (2026-10-07, the user):** (a) + (b) — top-level `null` leaves a
+  `NOT NULL` json column's payload type, and an exported `JsonNull` sentinel
+  writes `'null'::jsonb`.
+- **Landed:** (a) + (b). `Json<T>` maps a shape that is `null` to
+  `JsonNullTag & JsonTag`, which `Unwrap` reads as `null`, and payloads go
+  through `WriteValue` / `WriteModel`: on a `NOT NULL` json column a top-level
+  `null` is a compile error, and `JsonNull` (a `Symbol.for('cosmo.JsonNull')`
+  exported from `cosmo`) is the JSON `null` document. The runtime writes it as
+  `'null'` (`payload.ts#jsonText`, `where.ts#jsonParam`), refuses it nested
+  inside a document and on a non-json column, and the validators accept it on
+  json columns. Pins: `JnDoc` in `tests/type-tests.ts`, a `mutate_test.ts` case,
+  and the e2e step "JsonNull writes the JSON null document" in `read_test.ts`
+  (`json_typeof` says `null` and the column is not SQL NULL, it reads back as
+  `null`, `null` still writes SQL NULL, and the `createMany` batch path writes
+  the document into a `NOT NULL` column). `specs/mutation-payloads.md`,
+  `docs/postgres-types.md`, `docs/from-prisma.md`. Found on the way: `patch` on
+  an untyped `Json<JsonPure>` column is TS2589, on `main` before this round too
+  (filed as B364).
+
+### B361 — `docs/from-typeorm.md` (landed 2026-10-07)
+
+- **Where from:** the TypeORM lens (`torm/app.mjs`, `c/port.ts`, `cmp.py`).
+- **What a user hits:** Prisma, Drizzle and Kysely have porting guides; the most
+  common TypeORM shapes have none. These are the decorator mapping
+  (`CreateDateColumn` → `Auto`, `UpdateDateColumn` → `UpdatedAt`,
+  `VersionColumn` → `Version`, `DeleteDateColumn` → `DeletedAt`, `withDeleted`),
+  find options (`ILike` → `iContains`, `Between`, `In`, `IsNull`, `Not`,
+  skip/take → `offset`/`pageSize`), `relations` → `include`, QueryBuilder
+  `groupBy`, and the join-table naming (`post_categories_category` gives
+  `CategoriesViaPostCategoriesCategory`, shortened by the entry recipe). Also:
+  the hashed constraint names, TypeORM's `migrations` table (`pull.exclude`),
+  `date` read as `Date`, and B358's columns.
+- **Candidate fix:** write the guide from the lens's verified port: 19 queries,
+  each matched on values. Its snippets are type-checked by `check:docs`.
+- **Landed:** `docs/from-typeorm.md`, linked from `docs/README.md`: the
+  decorator map (what `pull` brings, what the entry adds — `UpdatedAt`,
+  `Version`, `DeletedAt`), the date and decimal differences, the join-table name
+  and its shorter alias, TypeORM's `migrations` table through `pull.exclude` and
+  adopting cosmo migrations, the find-option reflexes, and `simple-array` /
+  `simple-json` through a `Codec` (B358). Its snippets type-check and run
+  (`check:docs --run`).
+
+### B362 — a foreign key spelled `id_<name>` takes its target's name (landed 2026-10-07)
+
+- **Where from:** the TypeORM lens (a closure table's `id_ancestor` /
+  `id_descendant`).
+- **What a user hits:** a single-column key's relation name drops a trailing
+  `_id`, but not a leading `id_` or `fk_`. TypeORM's closure tables use those,
+  and so do many codebases (`id_cliente`, `fk_customer`). Such keys fall back to
+  the target: `Category` and `CategoryRef`. Their through relations are
+  `CategoriesViaCategoryClosureCategory` / `…CategoryRef`, and nothing in either
+  name says ancestors from descendants. The data is right; the names are opaque.
+- **Candidate fix:** also strip a leading `id_` / `fk_` (and a trailing `_fk`)
+  when deriving a single-column key's name: `Ancestor`, `Descendant`. Only for
+  names the cache does not hold (B318), so committed code keeps its names. Pin
+  in the naming unit suite.
+- **Landed:** as proposed. `relations.ts#belongsToName` strips a trailing `_id`
+  / `Id` / `_fk` or `_<target>`, then a leading `id_` / `fk_`, before the target
+  fallback; a name the cache holds sticks (B318). Pins:
+  `tests/unit/relations_test.ts` (`id_ancestor` / `id_descendant` → `Ancestor` /
+  `Descendant`, `fk_customer` → `Customer`); `specs/cli.md`.
+
+### B363 — between releases, `main` calls itself the last release (landed 2026-10-07)
+
+- **Where from:** the upgrade lens (`up/mix/rt.ts`).
+- **What a user hits:** `src/version.ts` stays 0.16.0 after the release, so an
+  artifact from `main` is format 4 with `generatedBy: 0.16.0`. v0.16.0 refuses
+  it as "written by cosmo 0.16.0, newer than this one (cosmo 0.16.0 …)". It
+  affects anyone installing a commit, which the README's GitHub install allows.
+- **Candidate fix:** the release ritual's next step bumps `version.ts` and
+  `package.json` to the next `-dev` prerelease (`0.17.0-dev`). The unit test
+  holding the two equal accepts a prerelease.
+- **Landed:** as proposed. `src/version.ts` and `package.json` say `0.17.0-dev`;
+  `tests/unit/artifact_format_test.ts` holds them equal and to semver form with
+  an optional prerelease. The release ritual in `plans/implementation-state.md`
+  gained the post-release bump to the next `-dev`.
+
 ## Generic user code, the database's own history, a frozen process, real hand-written queries, libraries around cosmo, files from another OS (assessment 2026-10-07, twentieth round; landed 2026-10-07)
 
 Six lenses no round had run, inline, judged against the 1.0 bar. Probes are in

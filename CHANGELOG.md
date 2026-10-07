@@ -8,7 +8,9 @@ breaking it; then the nineteenth's (B328–B339): the WAL's odd shapes, a
 real-world schema (GitLab's), types against runtime at random, and isolation
 under real anomalies; then the twentieth's (B340–B352): code generic over cosmo,
 the database's own history, a frozen process, real hand-written queries,
-libraries around cosmo, and files from another OS.
+libraries around cosmo, and files from another OS; then the twenty-first's
+(B353–B363): randomized schemas, upgrading from v0.16.0, and porting from
+TypeORM.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -44,6 +46,16 @@ of such a key that needs a check — it was typed present and crashed at runtime
 moves to **v3.8.15** (B344). An app that reconnects to a restarted relay with a
 position ahead of the relay's stream is reset, where it used to resume (B340).
 
+A column named after an `Object.prototype` member (`constructor`, `toString`,
+`valueOf`, …) pulls as `constructor_` on the next `pull` (B354): code reading
+such a column reads the new key. Every literal on such a model failed to
+compile. On a `NOT NULL` json column, a top-level `null` in a payload no longer
+type-checks (B360) — it was a `NotNullViolationError` at runtime; write
+`JsonNull` for the JSON `null` document. `null` in a unique selector (`update`,
+`delete`, `upsert`, `connect`) is refused (B353). A `tsvector` in a payload is
+refused (B359). `pull` refuses to replace a cache a newer cosmo wrote unless
+`--force` (B357).
+
 ### Added
 
 - **`relay.txBytes` (`--tx-bytes`, default 4 MiB)** (B330): the encoded change
@@ -77,12 +89,38 @@ position ahead of the relay's stream is reset, where it used to resume (B340).
 - **macOS and Windows are supported for the CLI and the client** (B352), and
   `os-smoke.yml` proves them: the unit suite and a CLI smoke from a path with a
   space and `ü`, on Windows with a CRLF checkout.
+- **Per-column codecs: `Codec<Name, Carrier, Raw>` and the `codecs` option**
+  (B358): a column whose value is an encoding of the application's — TypeORM's
+  `simple-array` and `simple-json`, a `ValueTransformer`, Drizzle's `customType`
+  — reads and writes its carrier through `{ parse, serialize }` registered by
+  name on `createClient`. Any pulled column can carry one; it filters by
+  identity (`eq`, `neq`, `in`, `notIn`, `isNull`) and has no sort, aggregate,
+  `groupBy` or update ops.
+- **`JsonNull`** (B360): writes the JSON `null` document (`'null'::jsonb`),
+  where `null` writes SQL `NULL`.
+- **`cosmo pull --force`** (B357): replace an introspection cache a newer cosmo
+  wrote. The cache records `generatedBy`, and a cache from a newer cosmo is
+  refused naming both versions and the upgrade.
+- **Guides**: coming from TypeORM (B361) — the decorator map, find options as
+  filters, the join-table name, the `migrations` table, and the encoded columns
+  through a `Codec`.
 - **Guides**: batching point reads with DataLoader, Prisma's same-tick batching
   being gone (B350); what the typed builder does not express — window functions,
   `UNION`, `ROLLUP`, recursive CTEs — and `$execute` with a row type (B351).
 
 ### Changed
 
+- **Unreleased `main` calls itself `0.17.0-dev`** (B363): an artifact generated
+  from a commit between releases is no longer stamped with the last release,
+  which that release then refused as newer than itself.
+- **Inherited names are suffixed** (B354): a column `constructor`, `toString`,
+  `valueOf`, `hasOwnProperty`, `isPrototypeOf`, `propertyIsEnumerable` or
+  `toLocaleString` pulls as `<name>_`; the database spelling stays in the
+  mapping.
+- **A key spelled `id_<name>` or `fk_<name>` names its relation** (B362):
+  `id_ancestor` gives `Ancestor`, `fk_customer` `Customer`, `buyer_fk` `Buyer` —
+  TypeORM's closure tables among them. Names a cache already holds stay.
+- **A `NOT NULL` json column's payload type leaves out `null`** (B360).
 - **A key a query may leave out is optional in the row** (B342); `boolean` and
   `false` picks are accepted (`false` leaves the key out).
 - **A slot that resumed behind what was applied resets** (B340): a database
@@ -122,6 +160,24 @@ position ahead of the relay's stream is reset, where it used to resume (B340).
 
 ### Fixed
 
+- **`null` in a unique selector** (B353): `update` / `delete` blamed a dropped
+  constraint, `upsert` updated one of the NULL rows, and `connect` leaked the
+  driver's "more than one row returned by a subquery" or connected to the one
+  NULL row. Every unique selector now refuses `null`, naming the column, before
+  any statement runs.
+- **`Object.prototype` names crashed `pull` or broke its output** (B355): a
+  table named `constructor` crashed it, an array of a type named `constructor`
+  emitted `ScalarList<undefined>`, and a `tsvector` with no parsed sources
+  beside a `toString` column failed TS2344. The constant tables are
+  null-prototype and `TsVector<Model>` takes one argument.
+- **`migrate` re-recorded a ledger row hashed over a BOM** (B356), after which
+  an older cosmo on the same database refused to migrate. The row is left as
+  written and either hash matches.
+- **A cache from a newer cosmo** (B357) was told to re-run `pull`, which
+  downgraded it.
+- **A `tsvector` in a payload was written** (B359); it is refused, and `pull`
+  warns about a `NOT NULL` search column nothing can fill (no default, generated
+  expression or insert trigger).
 - **`CustomSql` filters compiled to SQL Postgres rejects** (B341): `in` /
   `notIn` on every carrier (`= any($1::[])`), every `Date` operator (`$1::`),
   and a `Date` expression built from operators projected with `::text` bound to

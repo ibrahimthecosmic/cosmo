@@ -68,7 +68,10 @@ carrying every tag introspection can prove: `PKey`/`Auto`/`Nullable`/`FKey`,
 relations, `Enum<T>` for emitted enum types, PostGIS SRIDs, range flavors,
 `Unique` groups, `PartitionKey`, view brands. It also writes an introspection
 cache (`models.base.meta.json`) that `generate` reads later, so `generate` never
-needs a live database connection. The blog's base file:
+needs a live database connection. The cache names the cosmo that wrote it: in a
+team mid-upgrade, an older cosmo refuses a newer one's cache and says which
+release to install, and its `pull` will not write that cache back down unless
+`--force`. The blog's base file:
 
 <!-- docs-check: skip -->
 

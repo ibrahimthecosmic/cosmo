@@ -20,7 +20,12 @@ import {
   orderDirOf,
 } from '../../src/client/compile.ts';
 import { compileAggregate, compileGroupBy } from '../../src/client/agg.ts';
-import { compileUpdate } from '../../src/client/mutate.ts';
+import {
+  compileCreate,
+  compileDelete,
+  compileUpdate,
+  compileUpsert,
+} from '../../src/client/mutate.ts';
 import { compileWhere } from '../../src/client/where.ts';
 import { newScope, PARAM_CEILING } from '../../src/client/context.ts';
 import { CosmoError } from '../../src/client/errors.ts';
@@ -151,6 +156,83 @@ test('refusals: the cache and share keys keep a nested undefined (B132)', () => 
   const deep = { where: nest(400, { id: 1 }) };
   assertEq(structureKey('user.findMany', deep), undefined, 'no cache key');
   assertEq(shareKey(user, 'list', deep, exact), undefined, 'no share key');
+});
+
+// ---------------------- B353: null in a unique selector -------------------
+
+test('refusals: null in a unique selector names no row, on every verb (B353)', () => {
+  const tail =
+    'is null — a unique selector names one row by value, and a unique column holds any number of NULLs, so null names none';
+  const cases: [string, () => unknown, string][] = [
+    [
+      'update',
+      () =>
+        compileUpdate(ctx(), model('user'), {
+          where: { email: null },
+          data: { name: 'x' },
+        }),
+      'where.email',
+    ],
+    [
+      'delete',
+      () => compileDelete(ctx(), model('user'), { where: { email: null } }),
+      'where.email',
+    ],
+    [
+      'upsert',
+      () =>
+        compileUpsert(ctx(), model('user'), {
+          where: { email: null },
+          create: { email: 'a@x.com', name: 'a' },
+          update: { name: 'b' },
+        }),
+      'where.email',
+    ],
+    [
+      'connect',
+      () =>
+        compileCreate(ctx(), model('post'), {
+          data: {
+            title: 'p',
+            views: 1n,
+            published: false,
+            author: { connect: { where: { email: null } } },
+          },
+        }),
+      'data.author.connect.where.email',
+    ],
+    [
+      'connect-or-create',
+      () =>
+        compileCreate(ctx(), model('post'), {
+          data: {
+            title: 'p',
+            views: 1n,
+            published: false,
+            author: {
+              connect: {
+                where: { email: null },
+                create: { email: 'a@x.com', name: 'a' },
+              },
+            },
+          },
+        }),
+      'data.author.connect.where.email',
+    ],
+  ];
+  for (const [label, run, at] of cases) {
+    let thrown: unknown;
+    try {
+      run();
+    } catch (error) {
+      thrown = error;
+    }
+    assert(
+      thrown instanceof CosmoError && thrown.reason === 'invalid-query' &&
+        thrown.message.includes(`\`${at}\` ${tail}`),
+      `${label}: ${String(thrown)}`,
+    );
+  }
 });
 
 // ---------------------- B136: depth cap in every filter walker -----------

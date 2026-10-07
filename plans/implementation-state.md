@@ -45,10 +45,11 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing. The twentieth round (generic user code, the database's own history, a
-frozen process, real hand-written queries, libraries around cosmo, files from
-another OS; B340–B352) merged on `main` 2026-10-07, after the nineteenth
-(B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
+Nothing. The twenty-first round (randomized schemas, upgrading from v0.16.0,
+porting from TypeORM; B353–B363) merged on `main` 2026-10-07, after the
+twentieth (generic user code, the database's own history, a frozen process, real
+hand-written queries, libraries around cosmo, files from another OS; B340–B352),
+the nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
 `CHANGELOG.md`'s `Unreleased`. It moved the driver pin to fork **v3.8.15**
 (B344, tagged and pushed) and added `os-smoke.yml` (B352: the unit suite and a
 CLI smoke on macOS and Windows), whose jobs first run when `main` reaches GitHub
@@ -59,8 +60,10 @@ re-run `pull` then `generate`), and the examples' re-pin must regenerate them
 with it (and moves their lockfiles to fork v3.8.15). The 1.0 exit rule discussed
 with the user: release after two rounds in a row whose findings could all ship
 as a 1.x patch or minor — rounds 18, 19 and 20 could not (round 20 makes a
-conditionally selected key optional in the row, B342). The backlog is empty; the
-next round is an assessment.
+conditionally selected key optional in the row, B342), and neither could 21
+(B354 renames inherited-name columns, B360 narrows a json payload type). `main`
+now calls itself `0.17.0-dev` (B363). The backlog holds B364 (TS2589 on `patch`
+over an unnarrowed `Json<JsonPure>`).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to
@@ -74,12 +77,15 @@ the committed cache).
    on its own for tags, a weekly cron and pushes touching version-sensitive
    files, so a batch can otherwise reach a tag never having run on 13–17.
 3. Move `CHANGELOG.md`'s `Unreleased` into the version (with an upgrading note
-   for anything breaking), bump `package.json#version` and `src/version.ts` (a
-   unit test holds them equal; the artifacts' `generatedBy` need no regenerate —
-   `generate --check` does not compare it), commit, annotated tag, push both; CI
-   must go green on the tag.
+   for anything breaking), bump `package.json#version` and `src/version.ts` from
+   the `-dev` to the release (a unit test holds them equal; the artifacts'
+   `generatedBy` need no regenerate — `generate --check` does not compare it),
+   commit, annotated tag, push both; CI must go green on the tag.
 4. Re-pin `examples/blog` to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.
+5. In that commit too, bump `package.json#version` and `src/version.ts` to the
+   next `-dev` prerelease (`0.18.0-dev` after v0.17.0; B363): an artifact from
+   an unreleased commit must not claim the release, which refuses it as newer.
 
 ## Environment bootstrap (fresh machine / session)
 

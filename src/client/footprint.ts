@@ -168,6 +168,9 @@ export function normalizeEq(
 ): string | undefined {
   if (value === null) return NULL_KEY;
   if (value === undefined) return undefined;
+  // A codec column's operand is a carrier and its replicated value the
+  // stored form (B358): only the codec relates them, so no key is sound.
+  if (column.codec !== undefined) return undefined;
   const family = column.decode;
   switch (family) {
     case 'number':

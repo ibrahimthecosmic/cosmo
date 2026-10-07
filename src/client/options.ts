@@ -137,6 +137,7 @@ const OPTIONS = group({
   metadata: 'object',
   custom: 'object',
   scalars: 'object',
+  codecs: 'object',
   defaultLang: 'tag',
   subscribe: { kind: 'object', group: SUBSCRIBE },
   cache: { kind: 'object', group: CACHE },

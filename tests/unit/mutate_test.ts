@@ -29,6 +29,7 @@ import {
   PARAM_CEILING,
   PER_ROW_CHUNK,
 } from '../../src/client/mutate.ts';
+import { JsonNull } from '../../src/client/json-null.ts';
 
 // The singular read-back tail: `__found` + a left-joined projection, so the
 // statement always returns exactly one row.
@@ -1122,4 +1123,44 @@ test('mutate: a translated-only updateMany upserts every matched shadow row', ()
     }).statement,
   ).text;
   assert(text.includes('from "w1" as s on conflict'), text);
+});
+
+test('mutate: JsonNull writes the JSON document null, and nothing else (B360)', () => {
+  const one = render(
+    compileCreate(ctx(), model('user'), {
+      data: { email: 'a@x.com', name: 'Ada', profile: JsonNull },
+    }).statement,
+  );
+  // The text `null`, typed unknown, read as JSON by the column's cast — a
+  // JS null would bind SQL NULL.
+  assert(
+    /\$3::jsonb/.test(one.text) && one.params[2] === 'null',
+    `${one.text} ${JSON.stringify(one.params)}`,
+  );
+  const many = render(
+    compileCreateMany(ctx(), model('user'), {
+      data: [
+        { email: 'a@x.com', name: 'Ada', profile: JsonNull },
+        { email: 'b@x.com', name: 'Bob', profile: { a: 1 } },
+      ],
+    }).statement,
+  );
+  // The batch's array literal quotes it: the JSON text, never SQL NULL.
+  assertEq(many.params[2], '{"null","{\\"a\\":1}"}', 'batch');
+  assertThrowsMessage(
+    () =>
+      compileCreate(ctx(), model('user'), {
+        data: { email: 'a@x.com', name: JsonNull },
+      }),
+    'cosmo: `data.name`: JsonNull writes the JSON document null, and this is a text column — write null for SQL NULL (specs/mutation-payloads.md)',
+    'a text column',
+  );
+  assertThrowsMessage(
+    () =>
+      compileCreate(ctx(), model('user'), {
+        data: { email: 'a@x.com', name: 'Ada', profile: { a: [JsonNull] } },
+      }),
+    'cosmo: `data.profile.a[0]`: JsonNull is a whole document — inside one, the JSON null is a plain null',
+    'inside a document',
+  );
 });

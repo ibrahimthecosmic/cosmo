@@ -12,6 +12,7 @@ import type { Ctx } from './context.ts';
 import { typesOf } from './footprint.ts';
 import { quoteIdent } from './names.ts';
 import type { RuntimeSchema } from './schema.ts';
+import { lookup } from './lookup.ts';
 
 /** The type a value for `column` is cast to. `pgType` comes from
  * `format_type()` via the artifact — generated text, not user input (the
@@ -56,12 +57,12 @@ export function paramCast(column: ColumnMeta): string {
  * carrier takes no cast at all: its operand binds as `unknown`
  * (intake.ts#dateParam), so Postgres reads the text as the expression's
  * own type — a naive timestamp, a `timestamptz` or a `date` alike. */
-const CARRIER_CASTS: Record<string, string> = {
+const CARRIER_CASTS: Record<string, string> = lookup({
   string: 'text',
   number: 'float8',
   bigint: 'int8',
   boolean: 'bool',
-};
+});
 
 /** Whether `column` is a CustomSql expression carrying a `Date`, whose
  * operands bind uncast as `unknown` (above). */

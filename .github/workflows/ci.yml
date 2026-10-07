@@ -313,11 +313,13 @@ jobs:
       - run: pnpm exec cosmo subscription-setup
 
       # `pull` against the migrated database must reproduce the committed base
-      # file and cache byte for byte; `check` = tsc + `generate --check`.
+      # file and cache byte for byte — but for the cache's `generatedBy` (B357),
+      # which names the commit under test's version, not the pinned tag's;
+      # `check` = tsc + `generate --check`.
       - name: Schema round-trip is current
         run: |
           pnpm exec cosmo pull
-          git diff --exit-code -- src/models.base.ts src/models.base.meta.json src/models.ts
+          git diff --exit-code -I '"generatedBy": ' -- src/models.base.ts src/models.base.meta.json src/models.ts
           pnpm run check
           deno task check
 

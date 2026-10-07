@@ -85,6 +85,10 @@ function canon(
   const object = value as object;
   if (object instanceof Date) return dateKey(object);
   if (depth > CANON_DEPTH) return undefined;
+  // An instance of a class — a codec's carrier (B358): a `Set`, a `Money` —
+  // has no canonical form here; its enumerable keys need not be its value
+  // (every Set walks as `{}`), so two different ones would share a group.
+  if (!plainOrBuiltin(object)) return undefined;
   if (object instanceof Uint8Array) {
     let hex = 'bytes:';
     for (const byte of object) hex += byte.toString(16).padStart(2, '0');
@@ -198,6 +202,9 @@ function fold(state: Fnv, value: unknown, seen: Set<object>): boolean {
   if (object instanceof Date) {
     feed(state, dateKey(object));
     return true;
+  }
+  if (!plainOrBuiltin(object)) {
+    return false;
   }
   if (object instanceof Uint8Array) {
     // The bytes themselves, not their hex: two characters of allocation per
@@ -549,4 +556,12 @@ export function projectRow(
     if (Object.hasOwn(row, key)) out[key] = row[key];
   }
   return out;
+}
+
+/** An object `canon` and `hashValue` can read by its keys: a plain object
+ * or array, or a Uint8Array (bytes) — not an instance of some class. */
+function plainOrBuiltin(object: object): boolean {
+  if (Array.isArray(object) || object instanceof Uint8Array) return true;
+  const proto = Object.getPrototypeOf(object);
+  return proto === Object.prototype || proto === null;
 }

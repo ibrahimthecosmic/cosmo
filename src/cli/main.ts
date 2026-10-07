@@ -118,7 +118,9 @@ and generate options its hand-off uses):
                          applied one.
   --no-pull              migrate: skip the pull + generate --check hand-off
                          (the publication reconcile still runs).
-  --force                migrate baseline: allow a non-empty ledger.
+  --force                pull: replace an introspection cache a newer
+                         cosmo wrote.
+                         migrate baseline: allow a non-empty ledger.
                          migrate reset: reset a database not on this machine,
                          or one whose ledger another project shares.
   --database             migrate reset: drop and create the database itself
@@ -568,7 +570,7 @@ const PULL_FLAGS = [
 ] as const;
 
 const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
-  ['pull', { positionals: 1, flags: PULL_FLAGS }],
+  ['pull', { positionals: 1, flags: [...PULL_FLAGS, 'force'] }],
   ['generate', {
     positionals: 1,
     flags: [
@@ -765,6 +767,7 @@ function pullOptions(
     excludePatterns: config.pull?.exclude ?? [],
     importSource: values.import ?? config.import ?? 'cosmo',
     tenantKey: config.tenantKey,
+    force: values.force === true,
     log: console.log,
     warn: console.error,
   };

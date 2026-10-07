@@ -3,6 +3,7 @@
 import type { Fragment, Sql } from 'postgres';
 import type {
   ArgsCustomSqlKey,
+  CodecKey,
   CustomKey,
   CustomSqlKey,
   DeletedAtKey,
@@ -374,7 +375,10 @@ export type AggregateQuery<
  * either, but the types cannot tell it from `jsonb`: the runtime refuses it. */
 export type GroupByKey<Model> = Exclude<
   ScalarKey<Model>,
-  CustomKey<Model> | ArgsCustomSqlKey<Model> | UnorderableKey<Model>
+  | CustomKey<Model>
+  | ArgsCustomSqlKey<Model>
+  | UnorderableKey<Model>
+  | CodecKey<Model>
 >;
 
 export type GroupByQuery<

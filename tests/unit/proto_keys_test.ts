@@ -22,6 +22,9 @@ import {
 } from '../../src/client/compile.ts';
 import { compileGroupBy } from '../../src/client/agg.ts';
 import { compileCreate, compileUpdate } from '../../src/client/mutate.ts';
+import { buildTypeRegistry, mapPgType } from '../../src/cli/pgtypes.ts';
+import { singularize } from '../../src/cli/naming.ts';
+import { INHERITED_MEMBERS } from '../../src/cli/emit.ts';
 
 // Every member a plain `{}` inherits, so the guard is pinned against the
 // whole prototype rather than the two names that found it.
@@ -190,4 +193,31 @@ test('proto keys: the artifact keeps its own shape', () => {
       `${key} relations`,
     );
   }
+});
+
+// ---------------------- B355: the CLI's own tables ----------------------
+
+test('proto names: pull maps a table or type named after a member (B355)', () => {
+  const registry = buildTypeRegistry([], (t) => t.name, (t) => t.name);
+  for (const name of INHERITED) {
+    // A table: its singular is a word like any other, not a crash on
+    // `Object.prototype.constructor.toUpperCase`.
+    assertEq(singularize(name), name, `singular of ${name}`);
+    // An unknown type and an array of one pass through as Opaque, never
+    // `ScalarList<undefined>`.
+    for (const pgType of [name, `${name}[]`]) {
+      const mapped = mapPgType(pgType, registry);
+      assertEq(
+        [mapped.source, mapped.decode],
+        [`Opaque<'${pgType}'>`, 'opaque'],
+        `${pgType} maps as Opaque`,
+      );
+    }
+  }
+  // `pull` keeps the property off the inherited member (B354).
+  assertEq(
+    [...INHERITED].sort(),
+    [...INHERITED_MEMBERS].sort(),
+    'emit treats every member TypeScript declares as taken',
+  );
 });
