@@ -50,6 +50,25 @@ export function paramCast(column: ColumnMeta): string {
   return type;
 }
 
+/** What a CustomSql expression's operand is cast to (B341): the carrier's
+ * type, since the expression has no column type of its own — its `pgType`
+ * is empty, and `$1::` / `= any($1::[])` were what Postgres got. A `Date`
+ * carrier takes no cast at all: its operand binds as `unknown`
+ * (intake.ts#dateParam), so Postgres reads the text as the expression's
+ * own type — a naive timestamp, a `timestamptz` or a `date` alike. */
+const CARRIER_CASTS: Record<string, string> = {
+  string: 'text',
+  number: 'float8',
+  bigint: 'int8',
+  boolean: 'bool',
+};
+
+/** Whether `column` is a CustomSql expression carrying a `Date`, whose
+ * operands bind uncast as `unknown` (above). */
+export function isCustomDate(column: ColumnMeta): boolean {
+  return column.custom === 'sql' && column.decode === 'date';
+}
+
 /** The type a filter value on `column` is cast to (B248): the column's own
  * (`paramCast`), except on a domain, whose base type it is — a cast to the
  * domain (or its array) runs its `CHECK` on the value, so one malformed
@@ -58,6 +77,8 @@ export function paramCast(column: ColumnMeta): string {
  * domain's cast. A domain over an enum takes the enum, qualified, which
  * the column is compared as (`comparable`). */
 export function filterCast(ctx: Ctx, column: ColumnMeta): string {
+  // Every carrier but `Date`, which no site casts (isCustomDate).
+  if (column.custom === 'sql') return CARRIER_CASTS[column.decode]!;
   const base = typesOf(ctx.schema)(column);
   if (base === column.pgType) return paramCast(column);
   return enumBehind(ctx.schema, base) ??

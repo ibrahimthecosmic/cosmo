@@ -655,7 +655,10 @@ class Supervisor {
 
   private up(info: SubscribeInfo): void {
     this.disarm();
-    this.relay.streamUp(info);
+    // A reconnect: the fork has just read the slot's confirmed point, which
+    // tells the core whether the history it decoded survived (B340). The
+    // first connect has no stream recorded yet, and nothing decoded.
+    this.relay.streamUp(info, this.stream?.position() ?? null);
   }
 
   /** The fork reports the loss, then every failed reconnect. The first

@@ -108,8 +108,14 @@ no config and no flags the defaults above apply against `$DATABASE_URL`.
   August 2025 minors) are skipped by the splitter: psql-only guards with no SQL
   effect, so a dump is a migration file as written (B216). Any other psql
   meta-command is refused.
-- **Checksum**: sha256 over the file's bytes with `\r\n` normalized to `\n`
-  (git's autocrlf must not flip a checksum), hex-encoded.
+- **Checksum**: sha256 over the file's bytes with `\r\n` normalized to `\n` and
+  a leading U+FEFF dropped (git's autocrlf and an editor's BOM must not flip a
+  checksum — B348), hex-encoded. A ledger row recorded before B348 over a file
+  with a BOM holds the hash with it (`split.ts#legacyChecksum`); it counts as
+  applied — whether the file kept the BOM or lost it — and the row is
+  re-recorded under the current checksum without a message (not on `--dry-run`).
+  `cosmo.json`, the introspection cache and the artifact are read past a BOM as
+  well.
 
 ### Ledger
 

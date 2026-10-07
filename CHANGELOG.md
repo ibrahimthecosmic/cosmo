@@ -6,7 +6,9 @@ The eighteenth assessment's findings (B318–B327), the first round judged again
 the 1.0 bar: what 1.0 would freeze that a later release could only change by
 breaking it; then the nineteenth's (B328–B339): the WAL's odd shapes, a
 real-world schema (GitLab's), types against runtime at random, and isolation
-under real anomalies.
+under real anomalies; then the twentieth's (B340–B352): code generic over cosmo,
+the database's own history, a frozen process, real hand-written queries,
+libraries around cosmo, and files from another OS.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -34,6 +36,14 @@ the same columns become one relation (B331), and a column with a validated
 to another database of the cluster now fails to start (B333): give each
 database's relay its own `relay.slot`.
 
+A key a query may leave out is optional in its row (B342): a `boolean` pick (now
+accepted), a key a conditional spread may drop, every key of a wide
+`Select<Model>` / `Include<Model>` parameter. The compiler points at each read
+of such a key that needs a check — it was typed present and crashed at runtime.
+`select: { x: false }` leaves `x` out instead of being refused. The driver fork
+moves to **v3.8.15** (B344). An app that reconnects to a restarted relay with a
+position ahead of the relay's stream is reset, where it used to resume (B340).
+
 ### Added
 
 - **`relay.txBytes` (`--tx-bytes`, default 4 MiB)** (B330): the encoded change
@@ -45,8 +55,46 @@ database's relay its own `relay.slot`.
   seed, a migration or another app) warns once per model through `onWarning`.
   The type stays `string`.
 
+- **`Exact<Q, Shape>`, `FindManyRow<Model, Q>` and `FindOneRow<Model, Q>`**
+  (B347): what a helper generic over a query takes and returns — the excess-key
+  check moves to the helper's call site, and the row is the one the client
+  computes. `docs/typing.md` "Generic code" has the recipe. An `any` query reads
+  `any` rows instead of TS2589 / TS2615.
+- **Aggregates over an argless `CustomSql` column** (B349): `_sum` / `_avg` over
+  a `number` or `bigint` carrier, `_min` / `_max` also `string` and `Date`, in
+  `aggregate()`, `groupBy`, `having` and `orderBy`. And the plain-value
+  shorthand on one (`year: 2012`), as a column takes (B341).
+- **`ConnectionError.retryable`** (B343): `true` when the connection was lost
+  inside a transaction before `COMMIT` — rolled back for certain — and
+  `$transaction`'s `retry` now runs such a callback again.
+- **A `replication` schema difference and the `unpublished-generated-columns`
+  warning** (B345): from Postgres 18, a table whose `REPLICA IDENTITY FULL`
+  holds a generated column the publication does not publish refuses every UPDATE
+  and DELETE — what a database set up on 17 and moved to 18 gets. `$verify()`
+  reports it and the live engine warns at start, each naming
+  `cosmo subscription-setup`; `docs/deployment.md` has "Moving to a new Postgres
+  major".
+- **macOS and Windows are supported for the CLI and the client** (B352), and
+  `os-smoke.yml` proves them: the unit suite and a CLI smoke from a path with a
+  space and `ü`, on Windows with a CRLF checkout.
+- **Guides**: batching point reads with DataLoader, Prisma's same-tick batching
+  being gone (B350); what the typed builder does not express — window functions,
+  `UNION`, `ROLLUP`, recursive CTEs — and `$execute` with a row type (B351).
+
 ### Changed
 
+- **A key a query may leave out is optional in the row** (B342); `boolean` and
+  `false` picks are accepted (`false` leaves the key out).
+- **A slot that resumed behind what was applied resets** (B340): a database
+  restored from a disk snapshot, or a lagging standby promoted, kept its slot at
+  an older position, and every live query froze on rows that no longer exist —
+  no error — until writes pushed transaction ids past the old horizon. The
+  direct transport and the relay compare the slot's position with the last
+  commit they applied and reset below it; an app ahead of a restarted relay's
+  stream resets too.
+- **The driver fork is v3.8.15** (B344): a statement answered `57P05` (the
+  server reaped an idle session under a frozen process) is sent again once on a
+  fresh connection.
 - **A soft-deletable to-one target is `| null` in the result type** (B332),
   unless the relation's argument carries `withDeleted: true`.
 - **A polymorphic discriminator writes only its map's keys** (B337); an unmapped
@@ -74,6 +122,29 @@ database's relay its own `relay.slot`.
 
 ### Fixed
 
+- **`CustomSql` filters compiled to SQL Postgres rejects** (B341): `in` /
+  `notIn` on every carrier (`= any($1::[])`), every `Date` operator (`$1::`),
+  and a `Date` expression built from operators projected with `::text` bound to
+  its last operand. Operands take the carrier's cast — a `Date` binds untyped,
+  read as the expression's own type — and the expression is parenthesised.
+- **`$transaction` rejected with the driver's raw error when its connection died
+  between statements** (B343) — a terminated backend, an idle-transaction
+  timeout, a frozen process — not `ConnectionError`; the callback's next
+  statement was told to "await it inside". Both are cosmo's now, and a manual
+  transaction's statement and `$commit` map the same way.
+- **`57P05` and `25P03` were not connection errors** (B344): after a freeze past
+  `idle_session_timeout` the first read failed raw on a statement that never
+  ran. Both are `ConnectionError` now (a replica sending one is marked down),
+  and the fork resends the `57P05` one.
+- **A CRLF checkout of a current artifact was stale to `generate --check`**
+  (B346), so every Windows developer saw drift on every `migrate`. Line endings
+  are normalised in the comparison; the documented `.gitattributes` lines add
+  `eol=lf`.
+- **A UTF-8 BOM broke `cosmo.json` and changed a migration's checksum** (B348).
+  Config, cache, artifact and migrations are read past it; a ledger row an older
+  cosmo hashed over a BOM still matches and is re-recorded quietly.
+- **`pull` appended LF stubs to a CRLF entry file** (B352); it keeps the file's
+  own line ending.
 - **`$commit` resolved on a transaction Postgres had rolled back** (B328). A
   failure caught inside a manual transaction aborts it, and Postgres answers the
   COMMIT with `ROLLBACK`; `$commit` now rejects with `TransactionAbortedError`,

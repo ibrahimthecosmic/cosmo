@@ -133,10 +133,24 @@ test('replicas: only a node that never answered fails over', () => {
 
   // …and the server saying the node itself is going: a backend terminated
   // under the statement reaches it as 57P01 from fork 3.8.4 (B110).
-  for (const code of ['57P01', '57P02', '57P03', '08006', '08P01']) {
+  // So is the server closing an idle session (57P05) or an idle
+  // transaction's (25P03): after a freeze past either timeout the first
+  // statement on the reaped connection met one (B344).
+  for (
+    const code of [
+      '57P01',
+      '57P02',
+      '57P03',
+      '57P05',
+      '25P03',
+      '08006',
+      '08P01',
+    ]
+  ) {
     assert(isConnectionError(serverError(code)), `SQLSTATE ${code}`);
   }
   assert(!isConnectionError(serverError('57P04')), 'another 57P is not');
+  assert(!isConnectionError(serverError('25P02')), 'nor another 25P');
 
   // Anything the server answered stays with the caller — including after
   // `mapError` has turned it into a cosmo class, where the name no longer

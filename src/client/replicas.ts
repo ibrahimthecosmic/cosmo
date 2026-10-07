@@ -111,10 +111,14 @@ const SOCKET_CODES: ReadonlySet<string> = new Set([
   'ETIMEDOUT',
 ]);
 
-/** SQLSTATEs about the node rather than the statement: connection
- * exceptions (class 08) and operator intervention's shutdown / crash / not
- * accepting connections. */
-const NODE_GONE = /^(08[0-9A-Z]{3}|57P0[123])$/;
+/** SQLSTATEs about the node or the session rather than the statement:
+ * connection exceptions (class 08), operator intervention's shutdown /
+ * crash / not accepting connections, and the server closing an idle
+ * session (`57P05`, `idle_session_timeout`) or an idle transaction's
+ * (`25P03`, `idle_in_transaction_session_timeout`) — B344: after a freeze
+ * longer than either, the first statement on a reaped pooled connection
+ * met one and failed raw. */
+const NODE_GONE = /^(08[0-9A-Z]{3}|57P0[1235]|25P03)$/;
 
 /** Whether a rejection means the node could not be reached, rather than the
  * statement being wrong (specs/read-replicas.md "Failover"). Three shapes,
@@ -129,7 +133,8 @@ const NODE_GONE = /^(08[0-9A-Z]{3}|57P0[123])$/;
  *   the `CONNECTION_*` family;
  * - the server saying the node is going or gone: SQLSTATE class 08
  *   (connection exception) and `57P01`–`57P03` (shutdown, crash, not
- *   accepting connections). From fork 3.8.4 a backend terminated under a
+ *   accepting connections), or that it closed the session: `57P05` and
+ *   `25P03` (B344). From fork 3.8.4 a backend terminated under a
  *   statement hands that statement the server's `57P01`, where it used to
  *   get `CONNECTION_CLOSED` (backlog B110).
  *

@@ -53,12 +53,19 @@ implies an external round-trip or a hidden expression evaluation.
 - **No SQL expression in the type layer**: the fragment lives in client config
   (`CustomSqlResolver`), not the tag — a type-level SQL string would be
   unverifiable documentation.
-- **No aggregates over custom columns**: excluded from the
-  `_min`/`_max`/`_avg`/`_sum`/`_count` pickers. For app resolvers the DB never
-  sees the value. For argless `CustomSql` — _closed 2026-09-25_: a derived value
-  worth aggregating belongs in a **generated column** (`generated-columns.md`),
-  which is a real column: it aggregates, indexes, and invalidates live queries
-  by its own name, none of which an expression re-evaluated per statement gives.
+- **No aggregates over app resolvers, nor over an args-bearing `CustomSql`**:
+  excluded from the `_min`/`_max`/`_avg`/`_sum`/`_count` pickers — the DB never
+  sees a resolver's value, and an aggregate has nowhere to pass args. An argless
+  `CustomSql` **does** aggregate (B349, 2026-10-07; this reverses the 2026-09-25
+  closure that sent every such case to a generated column): `by` already took
+  it, so grouping by an expression but not summing one was an arbitrary hole,
+  and "revenue per facility" — `sum(slots * price)` — is the canonical aggregate
+  query. `_avg` / `_sum` take a `number` or `bigint` carrier, `_min` / `_max`
+  also `string` and `Date`, typed like a real column of the carrier
+  (`AggCustomSqlKey`). The live footprint is the whole table, as in `where`.
+  Relation aggregates still refuse custom columns (relation-aggregates.md §
+  Deferred). A generated column stays the answer for an exact `numeric` sum, an
+  index, or column-level live narrowing.
 - **No per-query ad-hoc computed fields** (Prisma `$extends`-style `addSelect`):
   every custom column is declared in the model. (One-off raw _predicates_ and
   _order expressions_ are `where.$sql` / `orderBy.$sql` — `raw-sql.md`; a
@@ -129,6 +136,27 @@ type CustomSqlCondition<V, Args> = [Args] extends [never]
   ? CustomSqlOperators<V>
   : CustomSqlOperators<V> & { args: Args };
 ```
+
+An argless `CustomSql` also takes the plain-value shorthand of its carrier
+(`CustomSqlPlain`: `year: 2012` for `{ eq: 2012 }`; a `Date` or its text for a
+`Date`), as a column does (B341). An args-bearing one keeps the operator object,
+which is where its args go.
+
+**Operand casts (B341).** An expression has no column type: `generate` writes
+its `pgType` empty, and every cast the compiler derived from it was empty —
+`= any($1::[])` for `in` / `notIn` on every carrier, `>= $1::` for every `Date`
+operator. The operand's cast comes from the carrier instead
+(qualify.ts#filterCast): `text`, `float8` (a `number` operand is cast too, so a
+fraction against an integer expression compares rather than failing integer
+input), `int8`, `bool`. A `Date` operand takes no cast: it binds as the
+pseudo-type `unknown` (OID 705), so Postgres reads the text as the expression's
+own type — the instant against a `timestamptz`, the UTC wall clock against a
+naive `timestamp`, the UTC day against a `date`, each the way the decode reads
+it back — and the driver, which serializes by the type it was given, sends the
+text as is. An `in` list binds the same way, as an array of the expression's
+type. And the expression is parenthesised wherever it is used
+(context.ts#colRef), so a cast or operator after it — the decode's `::text` —
+binds to the whole expression, not its last operand.
 
 CustomSql carriers are **unbranded on purpose** — a computed expression has no
 column tags of its own; `CustomSql<UUID>` or `CustomSql<Geometry<…>>` is not a

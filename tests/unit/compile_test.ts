@@ -993,45 +993,36 @@ test('read: the cursor is the primary key, and orderBy is not optional — B67',
   );
 });
 
-test('read: a selection value is true or an argument object — B66', () => {
+test('read: a selection value is true, false or an argument object — B66', () => {
   // `select: { id: false }` is Prisma's own idiom for "leave this out", and
   // the runtime selected the column: `selectionOf` looked at the key and
-  // never at the value. So did `5`, `'yes'`, `{}` and `null`.
+  // never at the value. So did `5`, `'yes'`, `{}` and `null`. `false` is
+  // dropped at intake now (B342, unselected_test.ts); the rest are refused.
   const rows: [label: string, query: Rec, expected: string][] = [
-    [
-      "Prisma's exclusion idiom",
-      { select: { id: false } },
-      'cosmo: user: `select.id` must be true or an argument object, got false',
-    ],
     [
       'a truthy string',
       { select: { id: 'yes' } },
-      'cosmo: user: `select.id` must be true or an argument object, got "yes"',
+      'cosmo: user: `select.id` must be true, false or an argument object, got "yes"',
     ],
     [
       'a number',
       { select: { id: 5 } },
-      'cosmo: user: `select.id` must be true or an argument object, got 5',
+      'cosmo: user: `select.id` must be true, false or an argument object, got 5',
     ],
     [
       'null',
       { select: { id: null } },
-      'cosmo: user: `select.id` must be true or an argument object, got null',
-    ],
-    [
-      'a relation switched off',
-      { include: { posts: false } },
-      'cosmo: user: `include.posts` must be true or an argument object, got false',
+      'cosmo: user: `select.id` must be true, false or an argument object, got null',
     ],
     [
       'a relation given a number',
       { include: { posts: 5 } },
-      'cosmo: user: `include.posts` must be true or an argument object, got 5',
+      'cosmo: user: `include.posts` must be true, false or an argument object, got 5',
     ],
     [
       'a nested selection value',
       { include: { posts: { select: { title: 0 } } } },
-      'cosmo: post: `include.posts.select.title` must be true or an argument object, got 0',
+      'cosmo: post: `include.posts.select.title` must be true, false or an argument object, got 0',
     ],
     [
       'select beside include — the include used to be dropped',

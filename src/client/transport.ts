@@ -7,11 +7,13 @@
 // tables it indexes — and does not know which it has.
 import type {
   Sql,
+  SubscribeInfo,
   SubscriptionHandle,
   TransactionChange,
   TransactionInfo,
 } from 'postgres';
 import { CosmoError } from './errors.ts';
+import { parseLsn } from './replicas.ts';
 import type { WireRegistration } from './registration.ts';
 import { parseChanges, type Parser, type WireMark } from './wire.ts';
 
@@ -109,6 +111,9 @@ export class DirectTransport implements Transport {
   private readonly slot: string | null;
   private handle: SubscriptionHandle | undefined;
   private stopped = false;
+  /** The end LSN of the newest transaction the engine finished with — on a
+   * durable slot, the furthest point the slot can have confirmed. */
+  private applied: bigint | null = null;
 
   constructor(sql: Sql, publication: string, slot: string | null) {
     this.sql = sql;
@@ -170,8 +175,9 @@ export class DirectTransport implements Transport {
       : (changes: AsyncIterable<TransactionChange>) => changes;
     const handle = await this.sql.subscribe(
       'transaction',
-      (changes, info) => sink.consume(parse(changes), info),
-      (info) => sink.subscribed(info),
+      (changes, info) =>
+        sink.consume(parse(changes), info).then(() => this.handled(info)),
+      (info) => sink.subscribed(this.verdict(info)),
       (error) => sink.lost(error),
       slot === null ? undefined : { slot },
     );
@@ -182,6 +188,40 @@ export class DirectTransport implements Transport {
       return;
     }
     this.handle = handle;
+  }
+
+  private handled(info: TransactionInfo): void {
+    // deno-coverage-ignore-start -- the fork hands the consumer a
+    // transaction only once it committed, with its end LSN set.
+    if (info.end === null) return;
+    // deno-coverage-ignore-stop
+    const end = parseLsn(info.end);
+    if (this.applied === null || end > this.applied) this.applied = end;
+  }
+
+  /** Whether a resumed durable slot really kept the history this consumer
+   * saw (B340). A database restored from a snapshot, or a standby promoted
+   * behind the primary, keeps its slot at an older position: the stream
+   * resumes, and every new transaction reuses an xid the subscriptions'
+   * snapshots already count as visible, so each is deduped and every live
+   * query freezes on rows that no longer exist. The fork has just read the
+   * slot's confirmed position (`handle.position`) for this connect; one
+   * below the last commit this consumer applied means history was
+   * rewound, and the stream is "not resumed" — every subscription
+   * refreshes once, on snapshots taken from the restored database. An ack
+   * the server had not yet received when the stream dropped reads the
+   * same, and costs one refresh: the check leans toward resetting. */
+  private verdict(info: SubscribeInfo): SubscribeInfo {
+    if (!info.resumed || this.applied === null) return info;
+    // deno-coverage-ignore-start -- something was applied, so start()
+    // returned its handle, and a resumed reconnect runs on an established
+    // stream, whose handle has a position.
+    const position = this.handle?.position ?? null;
+    if (position === null) return info;
+    // deno-coverage-ignore-stop
+    if (parseLsn(position) >= this.applied) return info;
+    this.applied = null;
+    return { ...info, resumed: false };
   }
 
   /** The fork asks the engine's `watches` predicate per change

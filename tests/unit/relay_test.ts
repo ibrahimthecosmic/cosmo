@@ -5,7 +5,8 @@
 // a table joining while a streamed transaction is open), the position
 // watermark, resume-versus-reset across reconnects (buffer base, per-table
 // decode history, linger, the start-up grace, a `since` ahead of the head),
-// stream loss and slot recreation, the backlog cap, and shutdown.
+// stream loss, slot recreation and rewound history, the backlog cap, and
+// shutdown.
 import type { RelationInfo, TransactionChange } from 'postgres';
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
@@ -525,10 +526,14 @@ test('relay: reconnects resume from the buffer or reset', async () => {
   );
   again.handlers.closed();
 
-  // Ahead of the head: the slot re-delivers, so nothing is missing.
+  // Ahead of the head: history this stream has not reached — a database
+  // restored under a restarted relay — so a reset (B340).
   const ahead = hello(relay, ['public.posts'], '0/500');
-  assert(ahead.socket.of('ready')[0].resumed, 'ahead resumes');
-  assert(logs.some((l) => l.includes('ahead of the stream')), 'logged');
+  assert(!ahead.socket.of('ready')[0].resumed, 'ahead resets');
+  assert(
+    logs.some((l) => l.includes('ahead of the stream') && l.includes('reset')),
+    'logged',
+  );
   ahead.handlers.closed();
 
   // A table nobody decoded over the gap: reset. `comments` was never
@@ -621,6 +626,31 @@ test('relay: a stalled stream tells apps, a recreated slot resets them', async (
   }, 'buffer cleared, history restarts at the head');
   assertEq(relay.metrics().outages, 2, 'two outages');
   assertEq(relay.metrics().stalls, 2, 'each told the apps once');
+  relay.close();
+});
+
+test('relay: a slot that resumed behind the last decoded transaction resets (B340)', async () => {
+  const { relay, logs } = await make();
+  const a = hello(relay, ['public.posts']);
+  await commit(relay, '0/200', [insert(posts, 1)]);
+  await commit(relay, '0/400', [insert(posts, 2)]);
+  relay.streamLost(new Error('restored'));
+  // A snapshot restore: the slot came back at 0/250, behind 0/400.
+  relay.streamUp({ slot: 'cosmo_relay_test', resumed: true }, '0/250');
+  assertEq(a.socket.last(), {
+    t: 'reset',
+    reason: 'history rewound',
+    position: '0/250',
+  }, 'reset at the slot, not the old head');
+  assert(logs.some((l) => l.includes('history rewound')), 'logged');
+  assertEq(relay.metrics().replay.headLsn, '0/250', 'the head starts over');
+  // The new history's transactions reach the app again.
+  await commit(relay, '0/300', [insert(posts, 3)]);
+  assertEq(a.socket.last().t, 'tx', 'delivered');
+  // A slot at or past the last decoded transaction resumed for real.
+  relay.streamLost(new Error('blip'));
+  relay.streamUp({ slot: 'cosmo_relay_test', resumed: true }, '0/300');
+  assertEq(a.socket.last().t, 'streaming', 'nothing lost');
   relay.close();
 });
 

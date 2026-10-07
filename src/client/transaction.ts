@@ -11,10 +11,12 @@ import type { Ended, SelfWriteContext, SelfWriteImages } from './execute.ts';
 import { nearestName, showValue } from './context.ts';
 import {
   ConcurrencyError,
+  ConnectionError,
   CosmoError,
   mapError,
   TransactionAbortedError,
 } from './errors.ts';
+import { isConnectionError } from './replicas.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { Counters } from './metrics.ts';
 import { clearTimeout, setTimeout } from '../runtime/timers.ts';
@@ -301,8 +303,40 @@ function staleCachedPlan(error: unknown): boolean {
   return revalidated((error as { cause?: unknown } | null)?.cause);
 }
 
+/** The default `retry.on`: a concurrency failure, a stale cached plan, or a
+ * connection lost before COMMIT (B343) — rolled back for certain, so the
+ * one reason connection loss is not retryable, an unknown outcome, does not
+ * hold. A failover mid-transaction is the case `retry` exists for. */
 const RETRYABLE = (error: unknown) =>
-  error instanceof ConcurrencyError || staleCachedPlan(error);
+  error instanceof ConcurrencyError || staleCachedPlan(error) ||
+  (error instanceof ConnectionError && error.retryable);
+
+/** A transaction's own loss of its connection (B343) — the driver's
+ * rejection of BEGIN's body or of COMMIT, which no statement of cosmo's
+ * awaited, so it reached the caller raw. `committing`: COMMIT was sent, and
+ * whether it landed is unknown — unless the server said it closed an idle
+ * transaction (`25P03`), which it does only before a COMMIT arrives.
+ * Anything else is mapped as before. */
+function transactionLost(
+  schema: RuntimeSchema,
+  error: unknown,
+  committing: boolean,
+): unknown {
+  if (error instanceof CosmoError || !isConnectionError(error)) {
+    return mapError(schema, error);
+  }
+  const raised = error as Error & { code?: unknown };
+  const code = String(raised.code);
+  const certain = !committing || code === '25P03';
+  return new ConnectionError({
+    code,
+    message: certain
+      ? `cosmo: $transaction: its connection was closed — ${raised.message} (${code}) — the transaction rolled back`
+      : `cosmo: $transaction: the connection failed during COMMIT — ${raised.message} (${code}) — whether the transaction committed is unknown`,
+    cause: raised,
+    retryable: certain,
+  });
+}
 
 /** The default retry budget and backoff (B210): ten attempts, waiting a
  * full-jitter exponential `random() · min(1000, 10 · 2^attempt)` ms after
@@ -528,7 +562,9 @@ export function makeTransaction(
     } catch (error) {
       counters.transactions.failed++;
       if (committing) counters.transactions.commitErrors++;
-      throw threw && error === fromBody ? error : mapError(schema, error);
+      throw threw && error === fromBody
+        ? error
+        : transactionLost(schema, error, committing);
     }
   };
   /** One attempt of the callback form: a whole transaction of its own —
@@ -557,6 +593,10 @@ export function makeTransaction(
       );
     } catch (error) {
       ended.reason = 'rolled back';
+      // Lost before COMMIT: the callback may still be running.
+      if (error instanceof ConnectionError && error.retryable) {
+        ended.lost = error;
+      }
       throw error;
     }
     ended.reason = 'committed';
@@ -751,7 +791,7 @@ async function manualTransaction(
       return (await reserved.unsafe(command) as unknown as { command: string })
         .command;
     } catch (error) {
-      throw mapError(schema, error);
+      throw transactionLost(schema, error, command === 'commit');
     } finally {
       reserved.release();
       open.delete(opened);

@@ -76,7 +76,11 @@ import type {
   Delta,
   DeltaEvents,
   Enum,
+  Exact,
+  FindManyQuery,
+  FindManyRow,
   FindOneQuery,
+  FindOneRow,
   FKey,
   FKeyKey,
   GeneratedKey,
@@ -1016,9 +1020,9 @@ const deleteStream = client.user.deleteMany({ where: {}, stream: true });
 type _mu14 = Expect<Eq<Has<'on', typeof deleteStream>, true>>;
 
 // Projections and stream flags stay in their lane.
+// @ts-expect-error projections require stream: true
 void client.user.createMany({
   data: [userPayload],
-  // @ts-expect-error projections require stream: true
   select: { id: true },
 });
 // @ts-expect-error continueOnError requires stream: true
@@ -3236,7 +3240,7 @@ void client.user.findOne({
 });
 void client.place.aggregate({
   _min: {
-    // @ts-expect-error computed columns aren't aggregable
+    // @ts-expect-error an args-bearing expression has nowhere to take its args
     distance: true,
   },
 });
@@ -4175,6 +4179,20 @@ void client.place.findOne({
   },
 });
 void client.place.findMany({ where: { nameLength: { gt: 3 } } });
+// B341: an argless CustomSql takes the plain-value shorthand, like a column.
+void client.place.findMany({ where: { nameLength: 3 } });
+void client.place.findMany({
+  where: {
+    // @ts-expect-error the shorthand is the carrier's value — number here
+    nameLength: 'x',
+  },
+});
+void client.place.findMany({
+  where: {
+    // @ts-expect-error an args-bearing expression keeps the operator object
+    distance: 5000,
+  },
+});
 const _cvCsBadArgs: Where<Place> = {
   // @ts-expect-error argless CustomSql's filter has no args key either
   nameLength: { args: {}, gt: 3 },
@@ -4183,12 +4201,8 @@ const _cvCsBadArgs: Where<Place> = {
 void client.place.findMany({ orderBy: { nameLength: 'asc' } });
 type _cvCs1 = Expect<Eq<Has<'nameLength', Result<Place>>, false>>;
 type _cvCs2 = Expect<Eq<Writable<'nameLength', CreatePayload<Place>>, false>>;
-void client.place.aggregate({
-  _min: {
-    // @ts-expect-error computed columns aren't aggregable, same as distance
-    nameLength: true,
-  },
-});
+// B349: an argless numeric CustomSql aggregates like a column of its carrier.
+void client.place.aggregate({ _min: { nameLength: true } });
 
 // ---------------- Audit 2026-07 — §4 point 3: polymorphic BelongsTo --------
 // discriminator (fixed). `Revision.Record` (models.ts) now carries a
@@ -4353,7 +4367,7 @@ articleUserRow.User.name;
 // reliably exercises the rejection (same caveat as generic client calls).
 type RevisionRecordInclude = Exclude<
   NonNullable<Include<Revision>['Record']>,
-  true
+  boolean
 >;
 declare const _cvPolyInclude: RevisionRecordInclude;
 if (_cvPolyInclude.select) {
@@ -5841,7 +5855,8 @@ try {
       | 'collation'
       | 'setting'
       | 'enum'
-      | 'nullability' = error.differences[0].kind;
+      | 'nullability'
+      | 'replication' = error.differences[0].kind;
     const _model: string = error.differences[0].model;
     const _prop: string | undefined = error.differences[0].prop;
     // @ts-expect-error SchemaMismatchError is not a DatabaseError
@@ -8242,3 +8257,191 @@ void client.comment.findMany({ subscribe: { every: 1_000, throttle: 50 } });
 void client.comment.findOne({ where: { id: 1 }, subscribe: { every: 1 } });
 // @ts-expect-error the interval is milliseconds, a number
 void client.comment.count({ subscribe: { every: '5s' } });
+
+// ---------------- Round 20: CustomSql in aggregates (B349) and the ----------
+// shorthand (B341). An argless expression joins the pickers its carrier
+// allows — `_avg` / `_sum` numeric, `_min` / `_max` also string and Date —
+// typed like a real column of that carrier; one with args never does.
+interface CsBooking {
+  (table: never): 'public.bookings';
+  id: PKey<Auto<Numeric<number>>>;
+  facility: string;
+  year: CustomSql<number>;
+  big: CustomSql<bigint>;
+  label: CustomSql<string>;
+  day: CustomSql<Date>;
+  score: CustomSql<number, { weight: number }>;
+}
+declare const csDb: Client<{ booking: ModelEntry<CsBooking> }>;
+void (async () => {
+  const total = await csDb.booking.aggregate({
+    _sum: { year: true, big: true },
+    _avg: { year: true },
+    _min: { label: true, day: true, year: true },
+  });
+  type _csa1 = Expect<Eq<typeof total._sum.year, number | null>>;
+  type _csa2 = Expect<Eq<typeof total._sum.big, bigint | null>>;
+  type _csa3 = Expect<Eq<typeof total._min.day, Date | null>>;
+  type _csa4 = Expect<Eq<typeof total._min.label, string | null>>;
+  const groups = await csDb.booking.groupBy({
+    by: ['facility'],
+    _sum: { year: true },
+    _max: { day: true },
+    having: { _sum: { year: { gt: 10 } }, _max: { year: { lt: 2020 } } },
+    orderBy: { _sum: { year: 'desc' } },
+  });
+  type _csa5 = Expect<Eq<(typeof groups)[number]['_sum']['year'], number>>;
+  type _csa6 = Expect<Eq<(typeof groups)[number]['_max']['day'], Date>>;
+});
+void csDb.booking.aggregate({
+  // @ts-expect-error no sum over a string expression
+  _sum: { label: true },
+});
+void csDb.booking.aggregate({
+  // @ts-expect-error nor over a Date one
+  _avg: { day: true },
+});
+void csDb.booking.aggregate({
+  // @ts-expect-error an args-bearing expression is never aggregated
+  _max: { score: true },
+});
+void csDb.booking.findMany({
+  where: { year: 2012, label: 'a', day: new Date(), big: 1n },
+});
+void csDb.booking.findMany({ where: { day: '2012-09-01' } });
+void csDb.booking.findMany({
+  where: {
+    // @ts-expect-error a Date expression's shorthand is a Date or its text
+    day: 5,
+  },
+});
+
+// ---------------- B342: a key that may be absent is optional in the row ----
+// `true` keeps a key required, `false` drops it, and `boolean` or an
+// optional key (a conditional spread, a wide `Select<Model>`) makes it
+// optional — the runtime takes `false` as "not picked", so a row never
+// claims a key it may lack.
+type Vid = Models['video']['withRelations'];
+declare const pick: boolean;
+void (async () => {
+  const spread = await client.video.findMany({
+    select: { id: true, ...(pick ? { url: true } : {}) },
+  });
+  type _o1 = Expect<Eq<(typeof spread)[number], { id: number; url?: string }>>;
+  // @ts-expect-error the conditionally picked key may be missing
+  spread[0].url.length;
+  const flag = await client.video.findMany({ select: { id: true, url: pick } });
+  type _o2 = Expect<Eq<(typeof flag)[number], { id: number; url?: string }>>;
+  const off = await client.video.findMany({ select: { id: true, url: false } });
+  type _o3 = Expect<Eq<(typeof off)[number], { id: number }>>;
+  const rel = await client.video.findMany({
+    select: { id: true, Author: pick, ...(pick ? { _count: true } : {}) },
+  });
+  type _o4 = Expect<Eq<Has<'Author', (typeof rel)[number]>, true>>;
+  type _o5 = Expect<
+    Eq<undefined extends (typeof rel)[number]['Author'] ? 1 : 0, 1>
+  >;
+  type _o6 = Expect<
+    Eq<undefined extends (typeof rel)[number]['_count'] ? 1 : 0, 1>
+  >;
+  const inc = await client.video.findMany({ include: { Author: pick } });
+  type _o7 = Expect<
+    Eq<undefined extends (typeof inc)[number]['Author'] ? 1 : 0, 1>
+  >;
+  const sure = await client.video.findMany({ include: { Author: true } });
+  type _o8 = Expect<
+    Eq<undefined extends (typeof sure)[number]['Author'] ? 1 : 0, 0>
+  >;
+  const kept = await client.video.findMany({
+    omit: { url: pick, title: true },
+  });
+  type _o9 = Expect<Eq<Has<'title', (typeof kept)[number]>, false>>;
+  type _o10 = Expect<
+    Eq<undefined extends (typeof kept)[number]['url'] ? 1 : 0, 1>
+  >;
+  const notOmitted = await client.video.findMany({ omit: { url: false } });
+  type _o11 = Expect<Eq<(typeof notOmitted)[number]['url'], string>>;
+})();
+// A helper taking the wide picker: every key optional, never all present.
+function wideSelect(select: Select<Vid>) {
+  return client.video.findMany({ select });
+}
+type WideRow = Awaited<ReturnType<typeof wideSelect>>[number];
+type _o12 = Expect<Eq<undefined extends WideRow['url'] ? 1 : 0, 1>>;
+type _o13 = Expect<Eq<undefined extends WideRow['Author'] ? 1 : 0, 1>>;
+// An options bag's wide include gives optional relations, where it gave
+// none.
+function wideInclude(opts: { include?: Include<Vid> }) {
+  return client.video.findMany({ include: opts.include });
+}
+type WideInc = Awaited<ReturnType<typeof wideInclude>>[number];
+type _o14 = Expect<Eq<Has<'Author', WideInc>, true>>;
+type _o15 = Expect<Eq<undefined extends WideInc['Author'] ? 1 : 0, 1>>;
+type _o16 = Expect<Eq<WideInc['url'], string>>;
+// An include that may be absent leaves its relations uncertain too.
+void (async () => {
+  const maybe = await client.video.findMany({
+    include: pick ? { Author: true } : undefined,
+  });
+  type _o17 = Expect<
+    Eq<undefined extends (typeof maybe)[number]['Author'] ? 1 : 0, 1>
+  >;
+  // A select that may be absent is the default row or the picked one.
+  const either = await client.video.findMany({
+    select: pick ? { id: true } : undefined,
+  });
+  type _o18 = Expect<Eq<Has<'url', (typeof either)[number]>, false>>;
+})();
+void client.video.findMany({
+  // @ts-expect-error a pick is a boolean or an argument object
+  select: { id: 1 },
+});
+
+// ---------------- B347: code generic over a query piece ----------------
+// The recipe: constrain `Q`, take `Exact<Q, Shape>` — the excess-key check
+// travels with the type parameter to the helper's call site — cast once
+// inside, and return the row the client would have computed.
+type VidShape = FindManyQuery<Vid>;
+function published<Q extends VidShape>(
+  q: Exact<Q, VidShape>,
+): QueryPromise<FindManyRow<Vid, Q>[]> {
+  const wide = q as VidShape;
+  return client.video.findMany({
+    ...wide,
+    where: { AND: [wide.where ?? {}, { url: { neq: '' } }] },
+  }) as never;
+}
+void (async () => {
+  const rows = await published({ select: { id: true, title: true } });
+  type _g1 = Expect<Eq<(typeof rows)[number], { id: number; title: string }>>;
+  const withAuthor = await published({ include: { Author: true } });
+  type _g2 = Expect<Eq<Has<'Author', (typeof withAuthor)[number]>, true>>;
+  const plain = await published({});
+  type _g3 = Expect<Eq<Has<'url', (typeof plain)[number]>, true>>;
+})();
+// @ts-expect-error an unknown key is still refused at the helper's call site
+void published({ select: { id: true }, bogus: 1 });
+// @ts-expect-error and an unknown nested one
+void published({ select: { id: true, nope: true } });
+// The row types are the client's own.
+declare const vq: { select: { id: true; url: boolean } };
+type _g4 = Expect<
+  Eq<FindManyRow<Vid, typeof vq>, { id: number; url?: string }>
+>;
+type _g5 = Expect<
+  Eq<FindOneRow<Vid, typeof vq>, { id: number; url?: string } | null>
+>;
+// An `any` query reads `any` rows — no TS2589 / TS2615 on any schema.
+// deno-lint-ignore no-explicit-any
+declare const anyQuery: any;
+void (async () => {
+  const many = await client.comment.findMany(anyQuery);
+  type _g6 = Expect<Eq<0 extends 1 & (typeof many)[number] ? 1 : 0, 1>>;
+  const grouped = await client.comment.groupBy(anyQuery);
+  type _g7 = Expect<Eq<0 extends 1 & (typeof grouped)[number] ? 1 : 0, 1>>;
+  const one = await client.comment.findOne(anyQuery);
+  type _g8 = Expect<Eq<0 extends 1 & typeof one ? 1 : 0, 1>>;
+  const counted = await client.comment.count(anyQuery);
+  type _g9 = Expect<Eq<typeof counted, number>>;
+  void (await client.comment.aggregate(anyQuery));
+})();

@@ -45,17 +45,22 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing. The nineteenth round (the WAL's odd shapes, a real-world schema, types
-against runtime at random, isolation under real anomalies; B328–B339) is merged
-on `main` after the eighteenth (B318–B327) and B316/B317, all under
-`CHANGELOG.md`'s `Unreleased`; the backlog is empty. The release waits: the
-user's call (2026-10-07) is to accumulate a few more assessment rounds before
-cutting v0.17.0. When it is cut it ships a format 4 artifact and cache version 3
-(its upgrading note says to re-run `pull` then `generate`), and the examples'
-re-pin must regenerate them with it. Next is the twentieth round. The 1.0 exit
-rule discussed with the user: release after two rounds in a row whose findings
-could all ship as a 1.x patch or minor — rounds 18 and 19 could not (round 19
-types a soft-deletable to-one relation `| null`, B332).
+Nothing. The twentieth round (generic user code, the database's own history, a
+frozen process, real hand-written queries, libraries around cosmo, files from
+another OS; B340–B352) merged on `main` 2026-10-07, after the nineteenth
+(B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
+`CHANGELOG.md`'s `Unreleased`. It moved the driver pin to fork **v3.8.15**
+(B344, tagged and pushed) and added `os-smoke.yml` (B352: the unit suite and a
+CLI smoke on macOS and Windows), whose jobs first run when `main` reaches GitHub
+— check them then. The release waits: the user's call (2026-10-07) is to
+accumulate a few more assessment rounds before cutting v0.17.0. When it is cut
+it ships a format 4 artifact and cache version 3 (its upgrading note says to
+re-run `pull` then `generate`), and the examples' re-pin must regenerate them
+with it (and moves their lockfiles to fork v3.8.15). The 1.0 exit rule discussed
+with the user: release after two rounds in a row whose findings could all ship
+as a 1.x patch or minor — rounds 18, 19 and 20 could not (round 20 makes a
+conditionally selected key optional in the row, B342). The backlog is empty; the
+next round is an assessment.
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to

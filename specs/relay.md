@@ -260,11 +260,16 @@ the process.
 it learned (`since`, null for a first connect) and the tables it watches. The
 relay answers `resumed: true` when **both** hold, else `resumed: false`:
 
-1. `since >= base` — every frame after `since` is still retained. A `since`
-   **ahead of the head** is accepted: it means the previous relay died between
-   fan-out and ack, the slot re-delivers those transactions, and the app dedups
-   them by snapshot; it is logged, not reset. _(The design treated this
-   defensively as a reset; on a durable slot it is provably nothing lost.)_
+1. `since >= base` — every frame after `since` is still retained, and `since` is
+   **not ahead of the head**. An app ahead of the head saw history this stream
+   has not reached: a database restored from a snapshot under a restarted relay,
+   whose new transactions reuse xids the app's snapshots already count as
+   visible (B340). It is reset, and logged. A relay that died between fan-out
+   and ack reads the same way and costs the app one refresh per subscription,
+   where the slot would have re-delivered the difference — the check leans
+   toward resetting, because a missed rewind freezes every live query on rows
+   that no longer exist. _(Until B340 this case was accepted as "provably
+   nothing lost" on a durable slot; a rewound slot disproves it.)_
 2. For every table in the hello's watch set, the table has been decoded
    continuously since a position at or before `since` — the relay tracks per
    table the position it is **complete from**: the `decoded` position when it
@@ -429,7 +434,7 @@ Relay → app:
 { "t": "ready", "resumed": true, "slot": "cosmo_relay_cosmo", "position": "0/…" }
 { "t": "watching", "position": "0/…" }
 { "t": "position", "lsn": "0/…" }
-{ "t": "reset", "reason": "slot recreated", "position": "0/…" }
+{ "t": "reset", "reason": "slot recreated", "position": "0/…" } // or "history rewound" (B340)
 { "t": "stalled", "reason": "walsender gone", "position": "0/…" } // relay-ha.md
 { "t": "streaming", "position": "0/…" }                           // relay-ha.md
 {
@@ -651,9 +656,14 @@ scraper's cardinality for a number only ever read as a maximum, which
   the relay's start position (the slot's confirmed point); `since` on the next
   reconnect is that position, so a quiet start still resumes.
 - **App's `since` is newer than the relay's head** (the relay restarted and its
-  slot resumed behind where the app was): the previous relay died between
-  fan-out and ack. The slot re-delivers those transactions, the app dedups them
-  by snapshot; the relay logs it and resumes.
+  slot resumed behind where the app was): either the previous relay died between
+  fan-out and ack, or the database's history was rewound under it. The relay
+  cannot tell them apart, logs it and resets the app (B340, above).
+- **The relay's own slot resumed behind the last transaction it decoded** (a
+  snapshot restore or a lagging failover while the relay ran): `streamUp`
+  compares the slot's confirmed position, read by the fork for the connect, with
+  `decoded`, and below it sends every app `reset` with reason `history rewound`;
+  the head and the replay buffer start over at the slot.
 - **Watch set shrinks while a replay is in flight**: replay filters by the set
   current at each frame; a table removed mid-replay stops arriving, which is
   correct — no query watches it.

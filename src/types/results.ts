@@ -18,9 +18,9 @@ import type {
 } from './core.ts';
 import type {
   Include,
+  OmitFields,
   Select,
   SelectOmitInclude,
-  SelectScalarFields,
   UniqueWhere,
 } from './inputs.ts';
 
@@ -93,7 +93,7 @@ type DefaultResult<Model> = Flat<
 type SubResult<Ref, Q> = Q extends SelectOmitInclude<Ref> ? Result<
     Ref,
     Q['select'] extends Select<Ref> ? Q['select'] : undefined,
-    Q['omit'] extends SelectScalarFields<Ref> ? Q['omit'] : undefined,
+    Q['omit'] extends OmitFields<Ref> ? Q['omit'] : undefined,
     Q['include'] extends Include<Ref> ? Q['include'] : undefined
   >
   : DefaultResult<Ref>;
@@ -157,33 +157,130 @@ type ResolveAgg<Model, Block, Arg> = Arg extends { select: infer S } ? {
 // `title`, and find-references on a column lists the rows that read it. A
 // mapping over the select's keys linked the row to the query literal instead.
 // The `_count` and relation-aggregate blocks are the select's own.
+//
+// What a pick says about its key (B342): `'always'` when the key is required
+// and its value can be neither `false` nor `undefined` — the row has it;
+// `'never'` when it can only be those — the row does not; `'maybe'` for the
+// rest — a `boolean`, an optional key (a conditional spread, a wide
+// `Select<Model>` parameter) — and the row has it optionally. The runtime
+// takes `false` as "not picked", so a row never claims a key it may lack.
+type Picked<Q, Key> = Key extends keyof Q
+  ? [Exclude<Q[Key], false | undefined>] extends [never] ? 'never'
+    // An optional key: the empty object has it (`{}`, deliberately — the
+    // lint rule's "any non-nullish" reading is the point here).
+    // deno-lint-ignore ban-types
+  : {} extends Pick<Q, Key> ? 'maybe'
+  : [Q[Key]] extends [Exclude<Q[Key], false | undefined>] ? 'always'
+  : 'maybe'
+  : 'never';
+
+/** A pick's value with its "not picked" members gone. */
+type PickArg<Q, Key> = Exclude<Q[Key & keyof Q], false | undefined>;
+
+type SelectValue<Model, Key extends keyof Model, _Select> = Model[Key] extends
+  Scalar ? Unwrap<Model[Key]>
+  : ResolveRelation<Model[Key], PickArg<_Select, Key>>;
+
+type PseudoValue<Model, Key, Q> = Key extends '_count'
+  ? ResolveCount<Model, PickArg<Q, Key>>
+  : Key extends RelationAggBlock ? ResolveAgg<Model, Key, PickArg<Q, Key>>
+  : never;
+
 export type SelectResult<
   Model,
   _Select extends Select<Model> | undefined = undefined,
 > = _Select extends undefined ? DefaultResult<Model>
   :
     & {
-      [Key in keyof Model as Key extends keyof _Select ? Key : never]:
-        Model[Key] extends Scalar ? Unwrap<Model[Key]>
-          : ResolveRelation<Model[Key], _Select[Key & keyof _Select]>;
+      [
+        Key in keyof Model as Picked<_Select, Key> extends 'always' ? Key
+          : never
+      ]: SelectValue<Model, Key, _Select>;
     }
     & {
-      [Key in Exclude<keyof _Select, keyof Model>]: Key extends '_count'
-        ? ResolveCount<Model, _Select[Key]>
-        : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Select[Key]>
-        : never;
+      [
+        Key in keyof Model as Picked<_Select, Key> extends 'maybe' ? Key : never
+      ]?: SelectValue<Model, Key, _Select>;
+    }
+    & {
+      [
+        Key in Exclude<keyof _Select, keyof Model> as Picked<
+          _Select,
+          Key
+        > extends 'always' ? Key : never
+      ]: PseudoValue<Model, Key, _Select>;
+    }
+    & {
+      [
+        Key in Exclude<keyof _Select, keyof Model> as Picked<
+          _Select,
+          Key
+        > extends 'maybe' ? Key : never
+      ]?: PseudoValue<Model, Key, _Select>;
     };
 
-export type IncludeResult<Model, _Include extends Include<Model>> =
+type IncludeValue<Model, Key extends keyof Model, _Include> = ResolveRelation<
+  Model[Key],
+  PickArg<_Include, Key>
+>;
+
+/** `Picked`, where the whole pick may be absent (`include: cond ? { … } :
+ * undefined`): nothing in it is certain. */
+type PickedIn<Q, Key, Absent> = Absent extends true
+  ? Picked<Q, Key> extends 'never' ? 'never' : 'maybe'
+  : Picked<Q, Key>;
+
+// `Absent`: the include may be `undefined` — every relation it names is
+// then optional, so a wide `include?: Include<Model>` in an options bag
+// gives optional relations (B342).
+export type IncludeResult<
+  Model,
+  _Include extends Include<Model>,
+  Absent = false,
+> =
   & {
-    [Key in keyof Model as Key extends keyof _Include ? Key : never]:
-      ResolveRelation<Model[Key], _Include[Key & keyof _Include]>;
+    [
+      Key in keyof Model as PickedIn<_Include, Key, Absent> extends 'always'
+        ? Key
+        : never
+    ]: IncludeValue<Model, Key, _Include>;
   }
   & {
-    [Key in Exclude<keyof _Include, keyof Model>]: Key extends '_count'
-      ? ResolveCount<Model, _Include[Key]>
-      : Key extends RelationAggBlock ? ResolveAgg<Model, Key, _Include[Key]>
-      : never;
+    [
+      Key in keyof Model as PickedIn<_Include, Key, Absent> extends 'maybe'
+        ? Key
+        : never
+    ]?: IncludeValue<Model, Key, _Include>;
+  }
+  & {
+    [
+      Key in Exclude<keyof _Include, keyof Model> as PickedIn<
+        _Include,
+        Key,
+        Absent
+      > extends 'always' ? Key : never
+    ]: PseudoValue<Model, Key, _Include>;
+  }
+  & {
+    [
+      Key in Exclude<keyof _Include, keyof Model> as PickedIn<
+        _Include,
+        Key,
+        Absent
+      > extends 'maybe' ? Key : never
+    ]?: PseudoValue<Model, Key, _Include>;
+  };
+
+/** The default row after `omit` (B342): a key omitted for certain is gone,
+ * one that may be omitted is optional, the rest stay as they were. */
+type OmitResult<R, _Omit, Absent> =
+  & {
+    [K in keyof R as PickedIn<_Omit, K, Absent> extends 'never' ? K : never]-?:
+      R[K];
+  }
+  & {
+    [K in keyof R as PickedIn<_Omit, K, Absent> extends 'maybe' ? K : never]?:
+      R[K];
   };
 
 // Polymorphic-relation discriminator (specs/polymorphic-relations.md). `Select`/`Include`/`Where` only ever see
@@ -267,16 +364,50 @@ type CorrelateDiscriminator<Model, Base, _Select, _Include> =
 export type Result<
   Model,
   _Select extends Select<Model> | undefined = undefined,
-  _Omit extends SelectScalarFields<Model> | undefined = undefined,
+  _Omit extends OmitFields<Model> | undefined = undefined,
   _Include extends Include<Model> | undefined = undefined,
   _Result = SelectResult<Model, _Select>,
-  _Omitted = _Omit extends SelectScalarFields<Model>
-    ? Required<Omit<_Result, keyof _Omit>>
-    : _Result,
-  _Combined = _Include extends Include<Model>
-    ? _Omitted & IncludeResult<Model, NonUndefined<_Include>>
-    : _Omitted,
+  _Omitted = [_Omit] extends [undefined] ? _Result
+    : OmitResult<
+      _Result,
+      NonUndefined<_Omit>,
+      undefined extends _Omit ? true : false
+    >,
+  _Combined = [_Include] extends [undefined] ? _Omitted
+    :
+      & _Omitted
+      & IncludeResult<
+        Model,
+        NonUndefined<_Include>,
+        undefined extends _Include ? true : false
+      >,
 > = Flat<CorrelateDiscriminator<Model, _Combined, _Select, _Include>>;
+
+// ---------------------- the row a query reads (B347) ----------------------
+
+/** Query member `K` of `Q` when it is a `Shape` (or absent), else
+ * `undefined`. */
+type QueryPart<Q, K extends string, Shape> = K extends keyof Q
+  ? Q[K & keyof Q] extends Shape | undefined ? Q[K & keyof Q] : undefined
+  : undefined;
+
+/** The row a `findMany` with query `Q` resolves to — the one the client
+ * computes for every row-returning verb (`findMany`, `$raw`, a mutation's
+ * read-back), from `Q`'s `select`, `omit` and `include`. A generic helper
+ * names it in its return type (docs/typing.md "Generic code"). An `any`
+ * query reads `any` rows: the projection is unknowable. */
+export type FindManyRow<Model, Q> = 0 extends 1 & Q
+  // deno-lint-ignore no-explicit-any
+  ? any
+  : Result<
+    Model,
+    QueryPart<Q, 'select', Select<Model>>,
+    QueryPart<Q, 'omit', OmitFields<Model>>,
+    QueryPart<Q, 'include', Include<Model>>
+  >;
+
+/** What a `findOne` with query `Q` resolves to: its row, or `null`. */
+export type FindOneRow<Model, Q> = FindManyRow<Model, Q> | null;
 
 // Live-query emissions (specs/subscriptions.md emit contract): every `data`
 // carries the FULL result of a fresh run of the compiled statement — never a

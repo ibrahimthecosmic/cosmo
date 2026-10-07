@@ -234,6 +234,12 @@ subscription stale once. In plain terms:
 - **The relay's own slot recreated** (Postgres invalidated it, or the relay runs
   on `--temporary` and its stream dropped): a `reset` to every app, counted in
   `$metrics().live.relay.resets`.
+- **The relay's slot resumed behind what it decoded** (the database restored
+  from a disk snapshot, a lagging standby promoted): `reset`, reason
+  `history rewound` — resuming there would freeze every live query. So is an app
+  reconnecting with a position **ahead** of a restarted relay's stream: the
+  relay cannot tell a rewound database from one whose last acknowledgement was
+  lost in the restart, and resets either way.
 
 A quiet app is not left behind: when transactions it does not watch move the
 stream, the relay sends it a position every few seconds, so a reconnect after an

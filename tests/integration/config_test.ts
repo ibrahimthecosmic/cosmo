@@ -103,6 +103,18 @@ test('config: invalid JSON errors', async () => {
   rmSync(dir, { recursive: true });
 });
 
+test('config: a BOM before the JSON is not content (B348)', async () => {
+  const dir = makeProjectDir();
+  // PowerShell 5's `Set-Content -Encoding UTF8` writes one; it used to be an
+  // invisible "Unexpected token" in an invalid-JSON error.
+  writeConfig(dir, '\ufeff{ "nope": 1 }');
+  const result = await runCli(['pull'], { cwd: dir });
+  assert(result.code === 2, 'usage exit code');
+  assert(!result.err.includes('invalid JSON'), result.err);
+  assertContains(result.err, 'nope');
+  rmSync(dir, { recursive: true });
+});
+
 test('config: non-object JSON errors', async () => {
   const dir = makeProjectDir();
   for (const bad of ['[1, 2]', '"url"', 'null']) {

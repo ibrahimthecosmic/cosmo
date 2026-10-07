@@ -118,7 +118,8 @@ tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
                 fixture.sql + in-process CLI harness), workers/ (the workerd
                 smoke test; its own pnpm workspace for wrangler), runtime.ts
                 (the test/step shim over Deno.test and node:test),
-                coverage_gate.ts
+                coverage_gate.ts, smoke/ (the CLI smoke over a committed
+                project: os-smoke.yml on macOS and Windows, ci.yml on Linux)
 ````
 
 ### The e2e suite and its Postgres

@@ -685,8 +685,12 @@ export class Relay {
   /** `onsubscribe`: the first time, nothing; a reconnect that resumed the
    * slot needs nothing either (the gap arrives as ordinary transactions); a
    * recreated slot lost history — every connection resets once and the
-   * replay buffer restarts. */
-  streamUp(info: SubscribeInfo): void {
+   * replay buffer restarts. So did a slot that resumed **behind** the last
+   * transaction this relay decoded (B340): the database was restored from
+   * a snapshot, or a lagging standby promoted, and the stream's xids start
+   * over below what every app's snapshots count as visible. `position` is
+   * the slot's confirmed point the fork read for this connect. */
+  streamUp(info: SubscribeInfo, position: string | null = null): void {
     this.streaming = true;
     if (this.role === 'standby') {
       // The subscribe resolved: this process holds the slot now, and only
@@ -704,16 +708,24 @@ export class Relay {
       );
       return;
     }
+    const at = position === null ? null : parseLsn(position);
+    const rewound = info.resumed && at !== null && at < this.decoded;
     this.options.log(
       `cosmo relay: stream restored, slot ${info.slot} ${
-        info.resumed ? 'resumed — nothing lost' : 'recreated — history lost'
+        rewound
+          ? `resumed behind the last transaction (at ${position}, decoded ${
+            formatLsn(this.decoded)
+          }) — history rewound`
+          : info.resumed
+          ? 'resumed — nothing lost'
+          : 'recreated — history lost'
       }`,
     );
     // The stall is over. Resumed: the gap arrives as ordinary transactions,
     // and the app only needs to know it can trust the stream again (its
     // outage closes, its read cache admits again — specs/relay-ha.md
     // "Demotion"). Not resumed: `reset` says both at once.
-    if (info.resumed) {
+    if (info.resumed && !rewound) {
       const frame: StreamingFrame = {
         t: 'streaming',
         position: formatLsn(this.head),
@@ -724,12 +736,15 @@ export class Relay {
       }
       return;
     }
+    // The new history starts at the slot: a head from the old one would
+    // make every app's position look reached.
+    if (rewound) this.head = at!;
     this.buffer!.clear(this.head);
     this.decoded = this.head;
     for (const entry of this.union.values()) entry.since = this.head;
     const frame: ResetFrame = {
       t: 'reset',
-      reason: 'slot recreated',
+      reason: rewound ? 'history rewound' : 'slot recreated',
       position: formatLsn(this.head),
     };
     const text = JSON.stringify(frame);
@@ -1114,15 +1129,20 @@ export class Relay {
     // table the app watches, was complete for it — the table has been in the
     // decode union (kept there by another connection, or lingering) since a
     // position at or before `since`. Decided before this connection's own
-    // tables join, which they do at the head. A `since` ahead of the head is
-    // a relay that died between fan-out and ack: the slot re-delivers those
-    // transactions and the app dedups them, so nothing is missing.
+    // tables join, which they do at the head. A `since` ahead of the head
+    // is a reset (B340): the app saw history this stream has not reached —
+    // a database restored under a restarted relay, whose transactions would
+    // reuse xids the app's snapshots already count as visible. A relay that
+    // died between fan-out and ack reads the same, and costs the app one
+    // refresh per subscription where the slot would have re-delivered the
+    // difference: the check leans toward resetting.
     let resumed = since !== null && since >= buffer.base;
     if (since !== null && since > this.head) {
+      resumed = false;
       this.options.log(
         `cosmo relay: connection ${conn.id} is ahead of the stream (since ${frame.since}, head ${
           formatLsn(this.head)
-        }) — the slot re-delivers the difference`,
+        }) — history may have been rewound, resetting it`,
       );
     }
     if (resumed) {

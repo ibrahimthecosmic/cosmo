@@ -16,8 +16,11 @@ import {
   type ClientModel,
   createClient,
   type CreatePayload,
+  type Exact,
   type FindManyQuery,
+  type FindManyRow,
   type OrderBy,
+  type QueryPromise,
   type Result,
   type Select,
   type TransactionClient,
@@ -349,6 +352,65 @@ function narrow(db: BaseClient<Models, Lang>) {
 The `Lang` parameter is the same object you pass to `createClient`'s generics;
 declaring it once as a type alias, as this guide does, keeps the three client
 types and the query types in step.
+
+## Generic code
+
+A helper that passes a query piece through to the client does not compile as the
+obvious generic:
+
+```ts
+function cardsOf<S extends Select<PostModel>>(select: S) {
+  // @ts-expect-error S may carry keys Select<PostModel> does not know
+  return client.post.findMany({ select });
+}
+```
+
+The client refuses a key a query's shape does not know, and TypeScript cannot
+prove a type parameter carries none: `S extends Select<PostModel>` admits extra
+keys. Accepting it would drop that check for every caller. So the check moves to
+the helper's own signature, where the literal is written: constrain `Q`, take
+`Exact<Q, Shape>`, cast once inside, and return the row the client would have
+computed, `FindManyRow<Model, Q>` (`FindOneRow` for a `findOne`):
+
+```ts
+type PostQuery = FindManyQuery<PostModel, Lang['langs'], true>;
+
+/** The caller's query, over published posts only. */
+function published<Q extends PostQuery>(
+  query: Exact<Q, PostQuery>,
+): QueryPromise<FindManyRow<PostModel, Q>[]> {
+  const wide = query as PostQuery;
+  return client.post.findMany({
+    ...wide,
+    where: { AND: [wide.where ?? {}, { publishedAt: { isNull: false } }] },
+  }) as never;
+}
+
+const teasers = await published({ select: { slug: true, title: true } });
+teasers[0].title; // string — the caller's projection
+// @ts-expect-error not selected
+teasers[0].body;
+// @ts-expect-error an unknown key is refused at the call, nested ones too
+await published({ select: { slug: true, titel: true } });
+```
+
+The one cast is sound because a row never claims a key the query may leave out
+(a conditional pick is optional in the row, see
+[projection](querying.md#projection-select-include-omit-_count)).
+
+Two shapes are not supported. An `any` query reads `any` rows — the projection
+is unknowable — so it is an escape hatch, not a recipe. And a model chosen by a
+generic name, `db[model].findMany(…)` with `model: K extends keyof Models`, is a
+union of differently overloaded methods TypeScript cannot call: write one
+function per model, or take the model's client as the parameter.
+
+```ts
+async function countOf(posts: BaseClient<Models, Lang>['post']) {
+  return await posts.count();
+}
+await countOf(client.post);
+await client.$transaction((tx) => countOf(tx.post));
+```
 
 ## What a schema costs the type-check
 

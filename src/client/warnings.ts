@@ -25,7 +25,11 @@ export type CosmoWarningCode =
   | 'replica-diverged'
   /** A required translated column read null: its row has no translation
    * row (B339). */
-  | 'missing-translation';
+  | 'missing-translation'
+  /** A model table Postgres refuses UPDATE and DELETE on: its REPLICA
+   * IDENTITY FULL holds a generated column the publication does not
+   * publish (B345). */
+  | 'unpublished-generated-columns';
 
 /** One warning, as `onWarning` receives it. */
 export interface CosmoWarning {

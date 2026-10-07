@@ -305,6 +305,29 @@ const byOmit = await client.author.findMany({ omit: { createdAt: true } });
 byOmit[0].email; // everything else stays
 ```
 
+A pick can be conditional. `false` leaves the key out, and a key whose value is
+a `boolean` — or that a conditional spread may leave out — is optional in the
+row, so the compiler asks for the check the runtime needs:
+
+```ts
+declare const withBody: boolean;
+const picked = await client.post.findMany({
+  select: { title: true, body: withBody },
+});
+picked[0].title; // string
+// @ts-expect-error `body` is there only when `withBody` was true
+picked[0].body.length;
+picked[0].body?.length; // number | undefined
+
+const spread = await client.post.findMany({
+  include: { ...(withBody ? { Author: true } : {}) },
+});
+spread[0].Author?.name; // the relation is optional too
+```
+
+The same holds for `include` and `omit`, and for a wide `Select<Model>` a helper
+takes as a parameter: every key it may name is optional in the row.
+
 `_count` is a pseudo-field beside the real columns, counting a model's list
 relations — `true` for every one, or
 `{ select: { <relation>: true | { where } } }` per relation:
@@ -942,6 +965,64 @@ client.author.createMany({
 
 A translated model's rows each write a shadow row too, so a bulk upsert refuses
 them; `upsert` per row is the form there.
+
+## Batching point reads (N+1)
+
+Every `findOne` is its own statement — Prisma's implicit batching of same-tick
+`findUnique` calls has no counterpart. A resolver that loads each post's author
+(a GraphQL field, a component per row) issues one statement per post. The batch
+is a `findMany` over the keys, with the rows put back in the keys' order, `null`
+where a key found nothing:
+
+```ts
+async function authorsById(ids: readonly number[]) {
+  const rows = await client.author.findMany({
+    where: { id: { in: [...ids] } },
+  });
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id) ?? null);
+}
+```
+
+[DataLoader](https://github.com/graphql/dataloader) turns the calls of one tick
+into one such batch, with a per-request cache you can see — make one loader per
+request:
+
+<!-- docs-check: skip -->
+
+```ts
+import DataLoader from 'dataloader';
+
+const authors = new DataLoader(authorsById);
+const [ada, grace] = await Promise.all([authors.load(1), authors.load(2)]);
+```
+
+## Beyond the typed builder
+
+The builder types one model's rows, their relations and their aggregates. Some
+questions are not that shape: window functions over a result (`rank`,
+`row_number`, `ntile`), `UNION`, `ROLLUP` and `GROUPING SETS`, recursive CTEs,
+arithmetic over aggregates (`sum(a) / sum(b)`). For those, `client.$execute` is
+the driver's tag, with the row type you give it:
+
+```ts
+type AuthorRank = { name: string; comments: string; rank: string };
+const ranked = await client.$execute<AuthorRank[]>`
+  select a.name, count(c.id) as comments,
+         rank() over (order by count(c.id) desc) as rank
+  from authors a left join comments c on c.author_id = a.id
+  group by a.id, a.name
+  order by rank`;
+ranked[0]?.rank; // a bigint, as the driver's text
+```
+
+The type is a promise you make, not one the compiler checks, and the values are
+the driver's, not cosmo's: a `bigint` or `numeric` arrives as a string, a naive
+`timestamp` as host-local time ([Naive timestamps](typing.md#naive-timestamps)),
+and nothing is translated, soft-delete-filtered or tenant-scoped. `.values()`
+gives the rows as arrays. When the result _is_ one model's rows — a recursive
+walk that ends in post ids, say — [`$raw`](raw-sql.md) keeps the typed row and
+the decode.
 
 ```ts
 await client.$disconnect();

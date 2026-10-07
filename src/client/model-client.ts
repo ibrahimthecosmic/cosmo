@@ -16,6 +16,7 @@ import {
   compileFindMany,
   compileFindOne,
   compileRaw,
+  withoutUnselected,
 } from './compile.ts';
 import { compileAggregate, compileGroupBy } from './agg.ts';
 import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
@@ -672,8 +673,12 @@ export function buildModelClient(
     : core.tenant === 'unscoped'
     ? 'unscoped'
     : { [core.tenant.prop]: core.tenant.value };
-  const scoped = (query: Rec): Rec =>
-    tenancy === undefined ? query : { ...query, $scope: tenancy };
+  // `false` in a select / include is dropped here too (B342), past every
+  // verb's intake.
+  const scoped = (raw: Rec): Rec => {
+    const query = withoutUnselected(core.schema, model, raw);
+    return tenancy === undefined ? query : { ...query, $scope: tenancy };
+  };
   /** The effective signal of one call (specs/cancellation.md): the query's
    * own `signal` beside the connection scope's — a $transaction's `signal`
    * option, when this client is a transaction's. A batch adoption ands in

@@ -172,8 +172,8 @@ rows, not the type.
 ### `Date` in `_min`/`_max`, `Decimal` in `_avg`/`_sum` (`query.ts`)
 
 ```ts
-_avg?: SelectScalarFields<Model, Numeric | Decimal>;
-_sum?: SelectScalarFields<Model, Numeric | Decimal>;
+_avg?: AggNumericFields<Model>; // Numeric | Decimal, + numeric CustomSql (B349)
+_sum?: AggNumericFields<Model>;
 _min?: MinMaxFields<Model>; // Numeric | string | Date, minus UUID keys
 _max?: MinMaxFields<Model>;
 ```
@@ -413,6 +413,14 @@ child table. Prisma cannot do it; Drizzle needs a subquery. |
   decodes by its carrier (a `CustomSql<Date>` is a `Date`, B244), and `orderBy`
   / `having` reach it as a `by` column. A live `groupBy` over it reads every
   column of the table (`custom-columns.md`).
+
+- **Aggregating an expression** (B349): the pickers take an argless `CustomSql`
+  too — `_avg` / `_sum` a `number` or `bigint` carrier (`AggNumericFields`),
+  `_min` / `_max` also `string` and `Date` (`MinMaxFields`) — and so do `having`
+  and `orderBy` over them. The aggregate wraps the parenthesised expression with
+  the carrier's rules (`avg`/`sum` of a `number` read as `float8`, a `bigint`
+  sum exact, `min`/`max` of a `Date` through its text), and the result is typed
+  like a real column of the carrier. Not in relation aggregates.
 
 - **Grouping by a column read through a cast** (B302): a date-family column and
   every `opaque` one (`citext`, `ltree`, `hstore`, `inet`, `money`, …) project

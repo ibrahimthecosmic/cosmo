@@ -77,6 +77,88 @@ test('verify: the artifact against the database it was generated from', async (t
         await client.$verify();
       });
 
+      await t.step(
+        'a FULL identity over an unpublished generated column: a difference, and a live start warns (B345)',
+        async () => {
+          const [{ version }] = await admin`
+            select current_setting('server_version_num')::int as version`;
+          // 13–17 have neither the option nor the rule.
+          if (version < 180000) return;
+          // What a database set up on 17 looks like once restored on 18: the
+          // publication's definition carries no publish_generated_columns.
+          await admin`create publication cosmo for table videos
+                      with (publish_generated_columns = none)`;
+          await admin`alter table videos replica identity full`;
+          try {
+            const error = await thrown(() => client.$verify());
+            assert(error instanceof SchemaMismatchError, String(error));
+            const found = one(
+              error.differences.find((difference: Loose) =>
+                difference.kind === 'replication'
+              ),
+              'a replication difference',
+            );
+            assertSame(found.model, 'video', 'the model');
+            assertSame(found.relation, 'public.videos', 'the table');
+            assert(
+              found.message.includes('generated columns (search)') &&
+                found.message.includes('cosmo subscription-setup'),
+              found.message,
+            );
+            assert(
+              error.message.includes('each line names the change'),
+              `a server-side fix, not pull + generate: ${error.message}`,
+            );
+            // The live engine says so at start, as a warning.
+            const warnings: Loose[] = [];
+            const live: Loose = createClient({
+              cache: CACHE_OPTIONS,
+              connection: url,
+              metadata,
+              defaultLang: 'en',
+              custom: CUSTOM as Loose,
+              onWarning: (warning: Loose) => warnings.push(warning),
+            });
+            try {
+              const sub = live.video.findMany({ subscribe: true });
+              sub.on('error', () => {});
+              for (let i = 0; i < 250 && warnings.length === 0; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 20));
+              }
+              sub.destroy();
+              assertSame(
+                warnings.map((warning) => warning.code),
+                ['unpublished-generated-columns'],
+                'one warning',
+              );
+              assert(
+                warnings[0].message.includes('public.videos'),
+                warnings[0].message,
+              );
+            } finally {
+              await live.$disconnect();
+            }
+            // A virtual column no publication can carry says so instead.
+            await admin`alter table videos add column title_length integer
+                        generated always as (length(title)) virtual`;
+            const virtual = await thrown(() => client.$verify());
+            assert(
+              virtual.differences.some((difference: Loose) =>
+                difference.message.includes(
+                  'virtual generated columns (title_length)',
+                )
+              ),
+              virtual.message,
+            );
+          } finally {
+            await admin`alter table videos drop column if exists title_length`;
+            await admin`alter table videos replica identity default`;
+            await admin`drop publication cosmo`;
+          }
+          await client.$verify();
+        },
+      );
+
       await t.step('$verify() reports every difference at once', async () => {
         await admin`alter table comments drop column parent_id`;
         await admin`alter table users alter column name type varchar(40)`;

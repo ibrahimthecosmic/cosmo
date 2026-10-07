@@ -2,6 +2,7 @@
 // specs/migrations.md "Files" / "Statement execution"): every quoting form
 // the splitter must respect, the directive rules, transaction-control and
 // COPY detection, and the CRLF-normalized checksum. No Postgres.
+import { createHash } from 'node:crypto';
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
 import {
@@ -10,6 +11,7 @@ import {
   identifiers,
   isCopyFromStdin,
   isTransactionControl,
+  legacyChecksum,
   parseDirectives,
   SplitError,
   splitStatements,
@@ -272,6 +274,14 @@ test('checksum: sha256 hex, CRLF-normalized', () => {
   assert(/^[0-9a-f]{64}$/.test(lf), 'hex sha256');
   assertEq(checksum('select 1;\r\nselect 2;\r\n'), lf, 'CRLF hashes like LF');
   assert(checksum('select 1;\nselect 3;\n') !== lf, 'content changes the hash');
+  // A leading BOM is an encoding marker, not content (B348).
+  assertEq(checksum('\ufeffselect 1;\r\nselect 2;\r\n'), lf, 'BOM ignored');
+  // What a row recorded before B348 holds for a file applied with its BOM:
+  // the text hashed with it, whether the file kept the BOM or lost it.
+  const legacy = createHash('sha256').update('\ufeffselect 1;\nselect 2;\n')
+    .digest('hex');
+  assertEq(legacyChecksum('\ufeffselect 1;\nselect 2;\n'), legacy, 'kept');
+  assertEq(legacyChecksum('select 1;\r\nselect 2;\r\n'), legacy, 'lost');
 });
 
 test('splitStatements: parentheses and BEGIN ATOMIC bodies hold their `;` (B125)', () => {

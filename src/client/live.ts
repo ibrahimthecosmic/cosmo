@@ -38,6 +38,7 @@ import {
 } from './snapshot.ts';
 import { parseLsn } from './replicas.ts';
 import type { Warn } from './warnings.ts';
+import { unpublishedGenerated } from './verify.ts';
 import { captureContext } from '../runtime/async-context.ts';
 import {
   clearInterval,
@@ -272,6 +273,7 @@ export class LiveEngine {
   private readonly drift = (text: string) =>
     this.options.warn('replica-identity-drift', text);
   private readonly infos: Map<string, TableInfo>;
+  private readonly schema: RuntimeSchema;
   private readonly byId = new Map<number, QueryState>();
   /** Per-table predicate tries (specs/subscription-index.md): routing
    * pre-filters, each holding its table's registrations. */
@@ -346,6 +348,7 @@ export class LiveEngine {
   constructor(sql: Sql, schema: RuntimeSchema, options: LiveOptions) {
     this.sql = sql;
     this.options = options;
+    this.schema = schema;
     this.infos = buildTableInfos(schema);
   }
 
@@ -1125,6 +1128,21 @@ export class LiveEngine {
       });
     }
     this.tableList = !rows[0].allTables;
+    // A table Postgres refuses UPDATE and DELETE on (B345): said once, at
+    // start, beside the stream — reads and inserts still work, and the
+    // check is a catalog read the stream need not wait for. A failed read
+    // is no verdict.
+    unpublishedGenerated(this.sql, this.schema, publication).then(
+      (found) => {
+        for (const difference of found) {
+          this.options.warn(
+            'unpublished-generated-columns',
+            difference.message,
+          );
+        }
+      },
+      () => {},
+    );
     if (this.tableList) {
       this.missing = await this.unpublished(
         [...this.infos].filter(([, info]) => info.publishable).map(([key]) =>

@@ -12,7 +12,7 @@ import { CliError, UsageError } from './config.ts';
 import { extractModels } from './extract.ts';
 import { renderClassesModule } from './classes.ts';
 import { ENTRY_IMPORTS, renderImport } from './emit.ts';
-import { renderJson } from './json.ts';
+import { asWritten, renderJson } from './json.ts';
 import { ARTIFACT_FORMAT } from '../client/schema.ts';
 import { VERSION } from '../version.ts';
 import { cachePathFor } from './pull.ts';
@@ -432,8 +432,10 @@ function sameButWriter(current: string | undefined, text: string): boolean {
     current.replace(GENERATED_BY, '') === text.replace(GENERATED_BY, '');
 }
 
+/** A written output's text, as cosmo would have written it (`asWritten`):
+ * a checkout's line endings or an editor's BOM are not a change. */
 function readCurrent(path: string): string | undefined {
-  return existsSync(path) ? readFileSync(path, 'utf8') : undefined;
+  return existsSync(path) ? asWritten(readFileSync(path, 'utf8')) : undefined;
 }
 
 /** An output that already reads `text` is left alone (B97): a rewrite of

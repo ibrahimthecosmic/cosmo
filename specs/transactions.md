@@ -193,23 +193,25 @@ overload.
   of 40 at N=40; ten immediate attempts half; five jittered attempts 8 of 20;
   ten jittered attempts none at either N. `delay: () => 0` restores immediate
   retries.
-- **`on(error, attempt)`** — the predicate, default: a `ConcurrencyError`
-  (exactly the two SQLSTATEs `errors.md` marks `retryable`) **or a stale cached
-  plan** — `0A000` raised by `RevalidateCachedQuery`, which is what Postgres
-  says when a prepared statement's result type changed under it
-  (`ALTER COLUMN … TYPE`, an ordinary migration). Outside a transaction the
-  driver re-prepares and retries that invisibly; inside one it cannot, because
-  the server aborts the transaction first, so the body has to run again — and it
-  is sound to: the statement never executed, nothing committed, and the stale
-  plan is gone from the connection by then. The driver's failed retry is what
-  reaches the caller, and it reports the error _it_ hit — `25P02`, the aborted
-  block — with the plan-cache error as `cause` (`../postgres/FORK.md`, fork
-  3.8.3). The predicate reads both spellings: at the top, which is what an
-  unprepared statement raises, and one level down under `cause`. `attempt` is
-  the 1-based number of the attempt that just failed, so a predicate can narrow
-  with the budget it has left. Without `retry`, a transaction is one attempt and
-  the error surfaces as the driver's — a deploy that alters a column's type
-  while instances are running is the case for turning `retry` on.
+- **`on(error, attempt)`** — the predicate, default: a `ConcurrencyError` (the
+  two SQLSTATEs `errors.md` marks `retryable`), a `ConnectionError` whose
+  `retryable` is true — the connection lost before `COMMIT`, so the server
+  rolled the transaction back (B343) — **or a stale cached plan** — `0A000`
+  raised by `RevalidateCachedQuery`, which is what Postgres says when a prepared
+  statement's result type changed under it (`ALTER COLUMN … TYPE`, an ordinary
+  migration). Outside a transaction the driver re-prepares and retries that
+  invisibly; inside one it cannot, because the server aborts the transaction
+  first, so the body has to run again — and it is sound to: the statement never
+  executed, nothing committed, and the stale plan is gone from the connection by
+  then. The driver's failed retry is what reaches the caller, and it reports the
+  error _it_ hit — `25P02`, the aborted block — with the plan-cache error as
+  `cause` (`../postgres/FORK.md`, fork 3.8.3). The predicate reads both
+  spellings: at the top, which is what an unprepared statement raises, and one
+  level down under `cause`. `attempt` is the 1-based number of the attempt that
+  just failed, so a predicate can narrow with the budget it has left. Without
+  `retry`, a transaction is one attempt and the error surfaces as the driver's —
+  a deploy that alters a column's type while instances are running is the case
+  for turning `retry` on.
 
 Every attempt is a whole transaction: its own `BEGIN` with the same options, its
 own `SET LOCAL` timeouts, a fresh `BaseClient` over the connection `sql.begin`
@@ -413,26 +415,26 @@ client.$transaction({ retry: true }); // …on the manual form too
 
 ## Decisions
 
-| Decision              | Choice                                                       | Why                                                                                                                                               |
-| --------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Isolation spellings   | Lowercase SQL strings, three levels                          | Postgres-native posture; `'read uncommitted'` excluded because Postgres itself doesn't honor it.                                                  |
-| `deferrable` typing   | Union branch pinning it to `serializable` + `readOnly: true` | House move (cursor modes, bulk `stream`): make invalid combinations unwritable instead of documented.                                             |
-| Batch element type    | New `QueryPromise<R>` brand on all query methods             | A bare `Promise` has already executed by construction; adopting one into a transaction would be a lie. Prisma's `PrismaPromise` is the precedent. |
-| Batch result          | Mapped tuple via `[...P]`                                    | Element-wise types are the entire value of a typed batch.                                                                                         |
-| Batch semantics       | Sequential, in order, all-or-nothing                         | Matches Prisma and the obvious mental model; parallel execution inside one connection is fiction anyway.                                          |
-| Options position      | Trailing optional argument on all three forms                | The common case (`$transaction(fn)`) stays pristine; options-first was rejected along with read-only client narrowing.                            |
-| Savepoint surface     | `$savepoint(name?) → { release, rollback }` handle           | A handle scopes the pair of legal follow-ups; string-keyed `ROLLBACK TO` on the client would allow rolling back to names never created.           |
-| Savepoint scope       | Manual client only                                           | The callback form's throw-to-rollback is its contract; mixing partial retreat into it blurs both forms.                                           |
-| Nested `$transaction` | Still absent from both transaction clients                   | `BaseClient` not having `$transaction` already prevents it at the type level; savepoints are the honest Postgres spelling of "nested" anyway.     |
-| `$refresh` & co.      | Stay plain `Promise`                                         | Commands, not queries: nothing to adopt into a batch; keeps the brand meaningful ("undispatched query").                                          |
-| Retry scope           | Callback form only, opt-in                                   | The only form with something to re-run. Opt-in because a retry is sound only when the callback is idempotent, which cosmo cannot know.            |
-| Retry default set     | `ConcurrencyError` (`40001` / `40P01`)                       | The two failures Postgres itself says to retry unchanged; `errors.md` already marks them `retryable`. Anything wider is the caller's `on`.        |
-| Retry default delay   | Full-jitter exponential, 10 ms base, 1 s cap (B210)          | "Nothing to wait for" holds for two transactions; N losers restarting together collide again. Measured: no delay lost 16 of 20 at N=20.           |
-| `attempts` counting   | Total attempts, not extra ones; default 10                   | "3 attempts" needs no arithmetic to read, and `attempts: 1` spells "no retry" without a second flag.                                              |
-| Timeout units         | Milliseconds, integers                                       | Every cosmo knob is ms, and both GUCs already take a bare integer as ms. `'5s'` strings would need a parser and a validation story.               |
-| Timeout emission      | `SET LOCAL` after `BEGIN`                                    | `SET LOCAL` reverts at COMMIT, so a pooled connection cannot inherit the knob; interpolated, since `SET` takes no parameters (validated integer). |
-| Timeout scope         | `TransactionOptions`, not per query                          | Outside a transaction there is no window Postgres reverts on its own; a per-query `SET` would mutate pooled connection state — `signal` is that.  |
-| `signal` scope        | All three forms, every statement inside                      | The transaction is the unit a caller abandons; threading one signal into every query of a callback by hand is exactly the noise it removes.       |
+| Decision              | Choice                                                                         | Why                                                                                                                                                                                                                                                   |
+| --------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Isolation spellings   | Lowercase SQL strings, three levels                                            | Postgres-native posture; `'read uncommitted'` excluded because Postgres itself doesn't honor it.                                                                                                                                                      |
+| `deferrable` typing   | Union branch pinning it to `serializable` + `readOnly: true`                   | House move (cursor modes, bulk `stream`): make invalid combinations unwritable instead of documented.                                                                                                                                                 |
+| Batch element type    | New `QueryPromise<R>` brand on all query methods                               | A bare `Promise` has already executed by construction; adopting one into a transaction would be a lie. Prisma's `PrismaPromise` is the precedent.                                                                                                     |
+| Batch result          | Mapped tuple via `[...P]`                                                      | Element-wise types are the entire value of a typed batch.                                                                                                                                                                                             |
+| Batch semantics       | Sequential, in order, all-or-nothing                                           | Matches Prisma and the obvious mental model; parallel execution inside one connection is fiction anyway.                                                                                                                                              |
+| Options position      | Trailing optional argument on all three forms                                  | The common case (`$transaction(fn)`) stays pristine; options-first was rejected along with read-only client narrowing.                                                                                                                                |
+| Savepoint surface     | `$savepoint(name?) → { release, rollback }` handle                             | A handle scopes the pair of legal follow-ups; string-keyed `ROLLBACK TO` on the client would allow rolling back to names never created.                                                                                                               |
+| Savepoint scope       | Manual client only                                                             | The callback form's throw-to-rollback is its contract; mixing partial retreat into it blurs both forms.                                                                                                                                               |
+| Nested `$transaction` | Still absent from both transaction clients                                     | `BaseClient` not having `$transaction` already prevents it at the type level; savepoints are the honest Postgres spelling of "nested" anyway.                                                                                                         |
+| `$refresh` & co.      | Stay plain `Promise`                                                           | Commands, not queries: nothing to adopt into a batch; keeps the brand meaningful ("undispatched query").                                                                                                                                              |
+| Retry scope           | Callback form only, opt-in                                                     | The only form with something to re-run. Opt-in because a retry is sound only when the callback is idempotent, which cosmo cannot know.                                                                                                                |
+| Retry default set     | `ConcurrencyError` (`40001` / `40P01`), a `retryable` `ConnectionError` (B343) | The failures a re-run is sound for: the two Postgres itself says to retry unchanged, and a connection lost before `COMMIT`, rolled back for certain — a failover mid-transaction is the case `retry` exists for. Anything wider is the caller's `on`. |
+| Retry default delay   | Full-jitter exponential, 10 ms base, 1 s cap (B210)                            | "Nothing to wait for" holds for two transactions; N losers restarting together collide again. Measured: no delay lost 16 of 20 at N=20.                                                                                                               |
+| `attempts` counting   | Total attempts, not extra ones; default 10                                     | "3 attempts" needs no arithmetic to read, and `attempts: 1` spells "no retry" without a second flag.                                                                                                                                                  |
+| Timeout units         | Milliseconds, integers                                                         | Every cosmo knob is ms, and both GUCs already take a bare integer as ms. `'5s'` strings would need a parser and a validation story.                                                                                                                   |
+| Timeout emission      | `SET LOCAL` after `BEGIN`                                                      | `SET LOCAL` reverts at COMMIT, so a pooled connection cannot inherit the knob; interpolated, since `SET` takes no parameters (validated integer).                                                                                                     |
+| Timeout scope         | `TransactionOptions`, not per query                                            | Outside a transaction there is no window Postgres reverts on its own; a per-query `SET` would mutate pooled connection state — `signal` is that.                                                                                                      |
+| `signal` scope        | All three forms, every statement inside                                        | The transaction is the unit a caller abandons; threading one signal into every query of a callback by hand is exactly the noise it removes.                                                                                                           |
 
 ## Edge cases
 
