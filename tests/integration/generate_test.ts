@@ -1137,7 +1137,7 @@ export type Models = { user: ModelEntry<User> };
       assert(result.code === 4, 'bad cacheVersion exit code');
       assertContains(
         result.err,
-        'cosmo: unsupported introspection cache version',
+        'is newer than this cosmo (cache version 4, written by a newer cosmo',
       );
       rmSync(orphanDir, { recursive: true });
     });

@@ -78,9 +78,17 @@ export type TsSourceKey<Model> = {
 }[keyof Model];
 export type TsVector<
   Model,
-  Weights extends Partial<Record<TsSourceKey<Model>, TsWeight>>,
+  Weights extends Partial<Record<TsSourceKey<Model>, TsWeight>> = never,
 > = TsVectorTag<keyof Weights & PropertyKey>;
 ```
+
+`TsVector<Model>`, with no weights, is what `pull` emits when it parses no
+sources — a plain column an app fills itself (a trigger, Django's
+`SearchVectorField`), or an expression it cannot read. `keyof never` is every
+key, so an entry can still narrow it to the sources it knows; the default reads
+nothing of the model (which holds this very column) and names no key, where the
+earlier `Record<PropertyKey, never>` met a column called `toString` as the
+inherited `Object` member and failed TS2344 (B355).
 
 The self-referential constraint (`TsVector<Article, …>` inside `Article`)
 resolves exactly as relations' `ScalarKey<Self>` constraints already do.
@@ -244,6 +252,14 @@ type Bad3 = TsVector<Video, { nope: 'A' }>; // unknown key
   full-body) and filter/rank independently.
 - **`UnwrapModel`'s `unwrapped` registration** carries the bare tag for a search
   column — harmless, that slot is never consumed.
+- **A plain (non-generated) search column** — filled by a trigger, Django's
+  `SearchVectorField`, an app's own `UPDATE … SET fts = to_tsvector(…)` — is
+  `TsVector<Model>` (no parsed sources) and works for filters and rank. cosmo
+  never writes one: a payload naming a search column is refused as
+  `invalid-query` before any SQL, on every write verb (B359; the types take
+  none). So a `NOT NULL` one with no default, no generated expression and no
+  `BEFORE INSERT` row trigger fails every `create` on its model; `pull` says so
+  at pull time, naming the generated-column and trigger ways out.
 - **Search inside nested relation reads**: `where` on a nested relation gets the
   same branch — searching a related model's column works wherever a `Where<Ref>`
   appears.

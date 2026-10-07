@@ -54,6 +54,7 @@ import {
   isGeoJson,
   type RawBuilder,
   rawColumnRef,
+  refuseCodecColumn,
   tsQuery,
   vectorDistance,
 } from './where.ts';
@@ -484,6 +485,52 @@ export function valueExpr(
 }
 
 export function valueDecoder(
+  ctx: Ctx,
+  column: ColumnMeta,
+  transport: Transport,
+  label: string,
+): Decoder | undefined {
+  const stored = storedDecoder(ctx, column, transport, label);
+  return column.codec === undefined
+    ? stored
+    : codecDecoder(ctx, column, stored, label);
+}
+
+/** A codec column (B358): the stored form as its family decodes it, then
+ * the codec's `parse`. A stored form handed through by reference (a json
+ * document) is copied first — the decoded value must be fresh, and a
+ * `parse` may return its argument or part of it. */
+function codecDecoder(
+  ctx: Ctx,
+  column: ColumnMeta,
+  stored: Decoder | undefined,
+  label: string,
+): Decoder {
+  const name = column.codec!;
+  const codec = ctx.schema.codecs.get(name)!;
+  const copy = stored === undefined && objectCarried(column.decode);
+  return nullSafe((value) => {
+    const raw = stored !== undefined
+      ? stored(value)
+      : copy
+      ? structuredClone(value)
+      : value;
+    try {
+      return codec.parse(raw);
+    } catch (cause) {
+      throw new CosmoError({
+        reason: 'unexpected-value',
+        message:
+          `cosmo: ${label}: codecs['${name}'].parse threw on the stored value — ${
+            cause instanceof Error ? cause.message : String(cause)
+          }`,
+        cause,
+      });
+    }
+  });
+}
+
+function storedDecoder(
   ctx: Ctx,
   column: ColumnMeta,
   transport: Transport,
@@ -1677,6 +1724,12 @@ export function refuseUnorderable(
   at: Path,
   what: 'order' | 'group',
 ): void {
+  refuseCodecColumn(
+    scope.model.key,
+    at,
+    column,
+    what === 'order' ? 'ordered' : 'grouped',
+  );
   if (!unorderable(column)) return;
   const pgType = column.pgType.replace(/\[\]$/, '');
   throw new CosmoError({
@@ -1927,6 +1980,7 @@ export function buildOrder(
       continue;
     }
     const column = columnOf(scope.model, prop);
+    refuseCodecColumn(scope.model.key, [...at, prop], column, 'ordered');
     const family = column.decode;
     if (family === 'geometry' || family === 'geography') {
       const { distanceFrom, dir } = value as {

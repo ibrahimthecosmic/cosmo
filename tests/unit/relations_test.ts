@@ -105,6 +105,41 @@ test('relations: the fallback name is singular, whatever the column', () => {
   assertEq(props.Labels, ['Warehouse'], 'a column that strips to nothing');
 });
 
+test('relations: a leading `id_` / `fk_` marks a key like a trailing `_id` (B362)', () => {
+  const props = propsOf([
+    { name: 'categories', columns: ['id', 'name'] },
+    {
+      name: 'category_closure',
+      columns: ['id_ancestor', 'id_descendant'],
+      primaryKey: ['id_ancestor', 'id_descendant'],
+      foreignKeys: [
+        { table: 'categories', columns: { id_ancestor: 'id' } },
+        { table: 'categories', columns: { id_descendant: 'id' } },
+      ],
+    },
+    {
+      name: 'orders',
+      columns: ['id', 'fk_customer', 'fk_seller_id', 'buyer_fk', 'identity_id'],
+      foreignKeys: [
+        { table: 'categories', columns: { fk_customer: 'id' } },
+        { table: 'categories', columns: { fk_seller_id: 'id' } },
+        { table: 'categories', columns: { buyer_fk: 'id' } },
+        { table: 'categories', columns: { identity_id: 'id' } },
+      ],
+    },
+  ]);
+  assertEq(
+    props.CategoryClosure,
+    ['Ancestor', 'Descendant'],
+    'a closure table names its two ends',
+  );
+  assertEq(
+    props.Orders,
+    ['Buyer', 'Customer', 'Seller', 'Identity'],
+    'either end, or both; `identity` keeps its word',
+  );
+});
+
 test('relations: a self FK never names its inverse after the model', () => {
   const props = propsOf([
     {

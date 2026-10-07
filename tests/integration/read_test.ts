@@ -6,7 +6,7 @@
 import { test } from '../runtime.ts';
 import { rmSync } from 'node:fs';
 import postgres from 'postgres';
-import { createClient } from '../../src/mod.ts';
+import { createClient, JsonNull } from '../../src/mod.ts';
 import { ARTIFACT_FORMAT } from '../../src/client/schema.ts';
 import {
   assert,
@@ -3118,6 +3118,64 @@ test('M2 read path', async (t) => {
               for (const row of before) {
                 await sql`update users set plain_json = ${row.v}::json where id = ${row.id}`;
               }
+            }
+          },
+        );
+
+        await t.step(
+          'JsonNull writes the JSON null document (B360)',
+          async () => {
+            const [{ id: bob }] =
+              await sql`select id from users where name = 'Bob'`;
+            const [{ v: before }] =
+              await sql`select plain_json::text as v from users where id = ${bob}`;
+            const typeOf = async (id: number) =>
+              (await sql`select json_typeof(plain_json) as t, plain_json is null as n
+              from users where id = ${id}`)[0];
+            try {
+              await client.user.update({
+                where: { id: bob },
+                data: { plainJson: JsonNull },
+              });
+              assertSame(
+                await typeOf(bob),
+                { t: 'null', n: false },
+                'the document null, not SQL NULL',
+              );
+              const read = await client.user.findOne({
+                where: { id: bob },
+                withDeleted: true,
+                select: { plainJson: true },
+              });
+              assertSame(read.plainJson, null, 'reads as null');
+              await client.user.updateMany({
+                where: { id: bob },
+                data: { plainJson: null },
+              });
+              assertSame(
+                await typeOf(bob),
+                { t: null, n: true },
+                'null is SQL NULL',
+              );
+              // The batch path: a NOT NULL jsonb column holds the document.
+              await client.user.createMany({
+                data: ['jn1', 'jn2'].map((name, index) => ({
+                  name,
+                  email: `${name}@x.com`,
+                  tags: [],
+                  settings: index === 0 ? JsonNull : { theme: 'x' },
+                })),
+              });
+              const made = await sql`select name, jsonb_typeof(settings) as t
+              from users where name in ('jn1', 'jn2') order by name`;
+              assertSame(
+                made.map((row) => [row.name, row.t]),
+                [['jn1', 'null'], ['jn2', 'object']],
+                'createMany',
+              );
+            } finally {
+              await sql`delete from users where name in ('jn1', 'jn2')`;
+              await sql`update users set plain_json = ${before}::json where id = ${bob}`;
             }
           },
         );

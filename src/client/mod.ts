@@ -6,6 +6,7 @@ import postgres from 'postgres';
 import type { Sql } from 'postgres';
 import type {
   Client,
+  CodecsOption,
   CosmoMetadata,
   CustomOption,
   IfStrictNullChecks,
@@ -18,6 +19,7 @@ import type {
 } from '../types/mod.ts';
 import {
   buildSchema,
+  type RuntimeCodecsConfig,
   type RuntimeCustomConfig,
   type RuntimeScalarsConfig,
 } from './schema.ts';
@@ -99,6 +101,7 @@ export { customFrom, defineCustom } from './custom.ts';
 export { defineSeed } from './seed.ts';
 export type { SeedClientOptions, SeedModule } from './seed.ts';
 export { createValidators } from './validate.ts';
+export { JsonNull } from './json-null.ts';
 
 /** Statement-cache knobs (specs/statement-cache.md). */
 export interface CacheClientOptions {
@@ -135,7 +138,11 @@ export interface CacheClientOptions {
 export type ClientOptions<
   M extends ModelsCombined = ModelsCombined,
   L extends LangConfig = LangConfig,
-> = ClientOptionsBase<M, L> & ScalarsOption<M> & CustomOption<M>;
+> =
+  & ClientOptionsBase<M, L>
+  & ScalarsOption<M>
+  & CodecsOption<M>
+  & CustomOption<M>;
 
 export interface ClientOptionsBase<
   M extends ModelsCombined = ModelsCombined,
@@ -525,6 +532,7 @@ export function createClient<
     options.metadata,
     (options.custom ?? {}) as unknown as RuntimeCustomConfig,
     (options.scalars ?? {}) as unknown as RuntimeScalarsConfig,
+    (options.codecs ?? {}) as unknown as RuntimeCodecsConfig,
   );
   const defaultLang = options.defaultLang;
   // The one check, started here and awaited by every statement

@@ -10,12 +10,14 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import { assertSame } from './asserts.ts';
 import {
   assert,
   assertContains,
+  clientSourceFor,
   denoTool,
   importSourceFor,
   makeProjectDir,
@@ -757,6 +759,175 @@ test('pull: a vector column is scaffolded Hidden, and a new one is named (B241)'
       );
     } finally {
       await admin.end();
+      rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+// B354/B355: names `Object.prototype` declares. A table named `constructor`
+// crashed `pull`; a column named after a member broke every literal on its
+// model at compile time (the checker compares an optional key with the
+// literal's inherited member); a sourceless tsvector beside it failed TS2344.
+test('pull: tables and columns named after Object members (B354, B355, B359)', async () => {
+  const sql = `
+    CREATE TABLE "constructor" (id serial PRIMARY KEY, name text NOT NULL);
+    CREATE TABLE cars (
+      id serial PRIMARY KEY,
+      model text NOT NULL,
+      "constructor" text,
+      "toString" text,
+      "valueOf" integer,
+      fts tsvector,
+      maker_id integer REFERENCES "constructor" (id)
+    );
+    -- B359: a NOT NULL search column no insert can fill, and one a trigger
+    -- fills.
+    CREATE TABLE notes (id serial PRIMARY KEY, fts tsvector NOT NULL);
+    CREATE TABLE memos (id serial PRIMARY KEY, body text, fts tsvector NOT NULL);
+    CREATE FUNCTION memos_fts() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN NEW.fts := to_tsvector('simple', coalesce(NEW.body, '')); RETURN NEW; END $$;
+    CREATE TRIGGER memos_fts BEFORE INSERT OR UPDATE ON memos
+      FOR EACH ROW EXECUTE FUNCTION memos_fts();
+  `;
+  await withDatabase('pull_proto', sql, async (url) => {
+    const dir = makeProjectDir();
+    const flags = [
+      '--url',
+      url,
+      '--base',
+      join(dir, 'models.base.ts'),
+      '--entry',
+      join(dir, 'models.ts'),
+      '--import',
+      importSourceFor(dir),
+    ];
+    try {
+      const pulled = await runCli(['pull', ...flags]);
+      assert(pulled.code === 0, `pull failed: ${pulled.err}`);
+      assertContains(
+        pulled.err,
+        'cosmo pull: public.notes.fts is a NOT NULL tsvector with no default, generated expression or insert trigger — cosmo never writes a search column, so every create on this table fails',
+      );
+      assert(
+        !pulled.err.includes('memos'),
+        `a trigger fills it: ${pulled.err}`,
+      );
+      const base = readFileSync(join(dir, 'models.base.ts'), 'utf8');
+      for (
+        const line of [
+          '  constructor_: Nullable<string>;',
+          '  toString_: Nullable<string>;',
+          '  valueOf_: Nullable<Numeric<number>>;',
+          '  fts: TsVector<CarsBase>;',
+        ]
+      ) assertContains(base, line);
+      const generated = await runCli([
+        'generate',
+        ...flags,
+        '--metadata',
+        join(dir, 'cosmo.metadata.ts'),
+      ]);
+      assert(generated.code === 0, `generate failed: ${generated.err}`);
+      // Literals that name none of those keys compile, nested ones too.
+      const use = join(dir, 'use.ts');
+      writeFileSync(
+        use,
+        `import { createClient } from '${clientSourceFor(dir)}';
+import { metadata, type Models } from './cosmo.metadata.ts';
+const db = createClient<Models>({ connection: 'postgres://u@h/d', metadata });
+export const reads = () => [
+  db.car.findMany({ where: { id: 1 }, orderBy: { model: 'asc' } }),
+  db.car.findMany({ select: { model: true, constructor_: true } }),
+  db.constructor.findMany({ where: { Cars: { some: {} } } }),
+];
+`,
+      );
+      const check = await denoTool(['check', use]);
+      assert(check.ok, `deno check failed:\n${check.output}`);
+      // The DB spelling stays in the mapping.
+      const { metadata } = await import(
+        pathToFileURL(join(dir, 'cosmo.metadata.ts')).href
+      );
+      const client = createClient(
+        { connection: url, metadata } as never,
+      ) as unknown as {
+        car: {
+          create(q: unknown): Promise<Record<string, unknown>>;
+        };
+        $disconnect(): Promise<void>;
+      };
+      const raw = postgres(url, { max: 1 });
+      try {
+        const car = await client.car.create({
+          data: { model: 'W1', constructor_: 'Benz', toString_: 's' },
+        });
+        assertSame(
+          [car.constructor_, car.toString_],
+          ['Benz', 's'],
+          'the row reads back under the suffixed keys',
+        );
+        const [stored] = await raw`select "constructor", "toString" from cars`;
+        assertSame(
+          [stored.constructor, stored.toString],
+          ['Benz', 's'],
+          'stored under the DB spelling',
+        );
+      } finally {
+        await client.$disconnect();
+        await raw.end();
+      }
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+// B357: mid-upgrade, a cache from a newer cosmo meets an older one. `generate`
+// names both versions, and `pull` does not write it back down unasked.
+test('pull: a cache from a newer cosmo is not downgraded (B357)', async () => {
+  const sql =
+    'CREATE TABLE gadgets (id serial PRIMARY KEY, name text NOT NULL);';
+  await withDatabase('pull_newer', sql, async (url) => {
+    const dir = makeProjectDir();
+    const cachePath = join(dir, 'models.base.meta.json');
+    const flags = [
+      '--url',
+      url,
+      '--base',
+      join(dir, 'models.base.ts'),
+      '--entry',
+      join(dir, 'models.ts'),
+      '--import',
+      importSourceFor(dir),
+    ];
+    try {
+      const first = await runCli(['pull', ...flags]);
+      assert(first.code === 0, `pull failed: ${first.err}`);
+      const future = readFileSync(cachePath, 'utf8')
+        .replace('"cacheVersion": 3', '"cacheVersion": 4')
+        .replace(/"generatedBy": "[^"]*"/, '"generatedBy": "9.0.0"');
+      writeFileSync(cachePath, future);
+      const generate = await runCli(['generate', ...flags]);
+      assert(generate.code !== 0, 'generate refuses it');
+      assertContains(
+        generate.err,
+        'is newer than this cosmo (cache version 4, written by cosmo 9.0.0;',
+      );
+      assertContains(
+        generate.err,
+        'upgrade cosmo to the release that wrote it',
+      );
+      const refused = await runCli(['pull', ...flags]);
+      assert(refused.code !== 0, 'pull refuses to replace it');
+      assertContains(
+        refused.err,
+        'rewriting it would drop what that release recorded; upgrade cosmo, or pass --force to replace it',
+      );
+      assertSame(readFileSync(cachePath, 'utf8'), future, 'left as it was');
+      const forced = await runCli(['pull', ...flags, '--force']);
+      assert(forced.code === 0, `pull --force: ${forced.err}`);
+      assertContains(readFileSync(cachePath, 'utf8'), '"cacheVersion": 3');
+    } finally {
       rmSync(dir, { recursive: true });
     }
   });

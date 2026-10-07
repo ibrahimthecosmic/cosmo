@@ -71,6 +71,9 @@ import {
   type RefSite,
   refusedRef,
 } from './refs.ts';
+import { lookup } from './lookup.ts';
+import { JsonNull } from './json-null.ts';
+import { codecOperand } from './payload.ts';
 
 interface OpEnv {
   ctx: Ctx;
@@ -696,12 +699,12 @@ export function vectorLiteral(column: ColumnMeta): (value: unknown) => unknown {
 
 /** Distance operator per metric (pgvector's own definitions — `<#>` is the
  * NEGATIVE inner product). */
-const VECTOR_OPERATORS: Record<string, string> = {
+const VECTOR_OPERATORS: Record<string, string> = lookup({
   l2: '<->',
   cosine: '<=>',
   innerProduct: '<#>',
   l1: '<+>',
-};
+});
 
 /** `column <op> $from::vector` for a metric (default l2) — or, when `from`
  * names a column (`operand`), `column <op> other`, uncast. */
@@ -782,6 +785,56 @@ function opaqueList(negate: boolean): OpBuilder {
     return build(env, value, at);
   };
 }
+
+/** Identity ops on a codec column (B358): each operand is a carrier,
+ * serialized and encoded as a write of the column encodes it, on every
+ * bind. A list is one operand per element (`in (…)`, not `= any(…)`): the
+ * stored family decides the encoding, a json document or an array
+ * included. A `json` column has no `=` of its own; it compares as `jsonb`.
+ * No reference: a carrier is no other column's. */
+function codecSide(env: OpEnv, operand: Fragment): Fragment {
+  return env.column.pgType === 'json'
+    ? env.ctx.sql`(${operand})::jsonb`
+    : operand;
+}
+
+function codecArg(env: OpEnv, value: unknown, at: Path): Fragment {
+  return codecSide(
+    env,
+    codecOperand(env.ctx, env.column, value, at, env.model),
+  );
+}
+
+function codecEquality(negate: boolean): OpBuilder {
+  return (env, value, at) =>
+    env.ctx.sql`${codecSide(env, env.expr)} ${
+      env.ctx.sql.unsafe(equalityOperator(env.column, negate ? '<>' : '='))
+    } ${codecArg(env, value, at)}`;
+}
+
+function codecList(negate: boolean): OpBuilder {
+  return (env, value, at) => {
+    if (!isArray(value)) refuse(env, at, 'an array', value);
+    const values = value as unknown[];
+    if (values.length === 0) return negate ? undefined : FALSE;
+    const { sql } = env.ctx;
+    const items = joinFragments(
+      env.ctx,
+      values.map((item, index) => codecArg(env, item, [...at, index])),
+      ', ',
+    );
+    return sql`${codecSide(env, env.expr)} ${
+      negate ? sql`not in` : sql`in`
+    } (${items})`;
+  };
+}
+
+const codecOps: Roster = {
+  eq: codecEquality(false),
+  neq: codecEquality(true),
+  in: codecList(false),
+  notIn: codecList(true),
+};
 
 /** A distance operand: a number, or a numeric column. */
 function distanceOf(env: OpEnv, distance: unknown, at: Path): Fragment {
@@ -996,35 +1049,35 @@ function rangeEq(negate: boolean): OpBuilder {
   };
 }
 
-const RANGE_ELEMENT_TYPES: Record<string, string> = {
+const RANGE_ELEMENT_TYPES: Record<string, string> = lookup({
   int4: 'int4',
   int8: 'int8',
   num: 'numeric',
   ts: 'timestamp',
   tstz: 'timestamptz',
   date: 'date',
-};
+});
 
 /** The decode family of a range's elements, which its value is checked
  * and bound as. */
-const RANGE_ELEMENT_FAMILIES: Record<string, DecodeFamily> = {
+const RANGE_ELEMENT_FAMILIES: Record<string, DecodeFamily> = lookup({
   int4: 'number',
   int8: 'bigint',
   num: 'decimal',
   ts: 'date',
   tstz: 'date',
   date: 'date',
-};
+});
 
 /** The class of a range's elements: what `containsElement` takes. */
-const RANGE_ELEMENT_CLASSES: Record<string, string> = {
+const RANGE_ELEMENT_CLASSES: Record<string, string> = lookup({
   int4: 'numeric',
   int8: 'numeric',
   num: 'numeric',
   ts: 'date',
   tstz: 'date',
   date: 'date',
-};
+});
 
 const rangeOps: Roster = {
   eq: rangeEq(false),
@@ -1218,7 +1271,18 @@ export function jsonParam(
   at: Path = [],
 ): (value: unknown) => unknown {
   return (value) => {
+    // The document `null` (B360): the text `null`, which the column's cast
+    // reads as JSON — the driver sends a JS `null` as SQL NULL, json or not.
+    if (value === JsonNull) return ctx.sql.typed('null', UNKNOWN_OID);
     const found = jsonUnserializable(value);
+    if (found !== undefined && found.value === JsonNull) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath([...at, ...found.at])
+        }\`: JsonNull is a whole document — inside one, the JSON null is a plain null`,
+      });
+    }
     if (found !== undefined) {
       throw new CosmoError({
         reason: 'invalid-query',
@@ -1643,7 +1707,7 @@ function logicalParts<T>(
   return [compile(value, [...at, key])];
 }
 
-const FAMILY_ROSTERS: Record<string, Roster> = {
+const FAMILY_ROSTERS: Record<string, Roster> = lookup({
   string: stringOps,
   number: compareOps,
   bigint: compareOps,
@@ -1659,9 +1723,10 @@ const FAMILY_ROSTERS: Record<string, Roster> = {
   tsvector: tsVectorOps,
   opaque: opaqueOps,
   vector: vectorOps,
-};
+});
 
 function rosterFor(column: ColumnMeta): Roster {
+  if (column.codec !== undefined) return codecOps;
   const family = column.decode;
   if (family.startsWith('scalarList:')) return scalarListOps;
   if (family.startsWith('range:')) return rangeOps;
@@ -1817,7 +1882,10 @@ function valueConditionTerm(
     model,
     refs,
   };
-  if (Array.isArray(condition) && column.decode !== 'json') {
+  if (
+    Array.isArray(condition) &&
+    (column.decode !== 'json' || column.codec !== undefined)
+  ) {
     // Read as an operator object, `[1, 2]` was "unknown operator '0'" (B136).
     throw new CosmoError({
       reason: 'invalid-query',
@@ -1830,7 +1898,9 @@ function valueConditionTerm(
     typeof condition !== 'object' || condition instanceof Date ||
     condition instanceof Uint8Array
   ) {
-    // The plain-value shorthand: equality, through the codec for Opaque.
+    // The plain-value shorthand: equality, through the codec for Opaque and
+    // for a codec column (B358).
+    if (column.codec !== undefined) return codecOps.eq!(env, condition, at);
     if (column.decode === 'json') jsonEquality(env, at);
     return (column.decode === 'opaque' ? opaqueOps : identityOps).eq(
       env,
@@ -1838,7 +1908,7 @@ function valueConditionTerm(
       at,
     );
   }
-  if (column.decode === 'json') {
+  if (column.decode === 'json' && column.codec === undefined) {
     // A document's keys are its own: no reference is read inside JSON.
     return jsonOpsTerm(
       { ...env, refs: undefined },
@@ -1945,11 +2015,34 @@ const MIN_MAX_AGG: ReadonlySet<string> = new Set([
   'opaque',
 ]);
 
+/** A codec column has no aggregate, nor sort, nor group (B358): its stored
+ * form orders, sums and groups by an encoding. */
+export function refuseCodecColumn(
+  model: string,
+  at: Path,
+  column: ColumnMeta,
+  what: string,
+): void {
+  if (column.codec === undefined) return;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model}: \`${
+      showPath(at)
+    }\` is a codec column (codecs['${column.codec}']) — it filters by identity and is never ${what} (specs/extensible-scalars.md)`,
+  });
+}
+
 function numericOnly(
   scope: Scope,
   block: ColumnAggregate,
   column: ColumnMeta,
 ): void {
+  refuseCodecColumn(
+    scope.model.key,
+    [block, column.column],
+    column,
+    'aggregated',
+  );
   if (NUMERIC_AGG.has(column.decode)) return;
   throw new CosmoError({
     reason: 'invalid-query',
@@ -1963,6 +2056,12 @@ function minMaxOnly(
   block: ColumnAggregate,
   column: ColumnMeta,
 ): void {
+  refuseCodecColumn(
+    scope.model.key,
+    [block, column.column],
+    column,
+    'aggregated',
+  );
   // An opaque column is the database's judgement, except the built-in
   // types known to have no ordering (min(xml) is a raw 42883, B135).
   if (

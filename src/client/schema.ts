@@ -52,6 +52,14 @@ export interface RuntimeScalarCodec {
 }
 export type RuntimeScalarsConfig = Readonly<Record<string, RuntimeScalarCodec>>;
 
+/** One `codecs` entry as the runtime sees it (B358; the typed surface is
+ * `ColumnCodec<T, Raw>` on `CodecsConfig<M>`). */
+export interface RuntimeColumnCodec {
+  parse(raw: unknown): unknown;
+  serialize(value: unknown): unknown;
+}
+export type RuntimeCodecsConfig = Readonly<Record<string, RuntimeColumnCodec>>;
+
 /** A model's artifact facts, its relations carrying the arms intake derived
  * (arms.ts, B105). */
 export type RuntimeModelMeta = Omit<ModelMeta, 'relations'> & {
@@ -77,6 +85,8 @@ export interface RuntimeSchema {
   /** Opaque-column codecs by the column's `pgType`
    * (specs/extensible-scalars.md); a type with no entry passes as text. */
   scalars: ReadonlyMap<string, RuntimeScalarCodec>;
+  /** Column codecs by name (B358): every name a column's `codec` carries. */
+  codecs: ReadonlyMap<string, RuntimeColumnCodec>;
 }
 
 function fail(message: string): never {
@@ -209,6 +219,7 @@ const COLUMN_MEMBERS: Members = [
   ['generated', 'flag'],
   ['cast', 'name', true],
   ['eqSchema', 'name', true],
+  ['codec', 'name', true],
 ];
 
 const RELATION_MEMBERS: Members = [
@@ -549,6 +560,7 @@ export function buildSchema(
   metadata: CosmoMetadata,
   custom: RuntimeCustomConfig,
   scalars: RuntimeScalarsConfig = {},
+  codecs: RuntimeCodecsConfig = {},
 ): RuntimeSchema {
   const problem = artifactFormatProblem(metadata);
   if (problem !== undefined) {
@@ -615,7 +627,56 @@ export function buildSchema(
     custom,
     tables,
     scalars: validateScalars(metadata, scalars),
+    codecs: validateCodecs(metadata, codecs),
   };
+}
+
+/** Index the column codecs by name (B358): each a `{ parse, serialize }`,
+ * every name a column carries present — the types require it, a JS caller
+ * or a stale artifact can still miss one, and a column read without its
+ * codec hands the stored form to code typed for the carrier — and no name
+ * no column carries (typo defense, the `scalars` rule). */
+function validateCodecs(
+  metadata: CosmoMetadata,
+  codecs: RuntimeCodecsConfig,
+): ReadonlyMap<string, RuntimeColumnCodec> {
+  const used = new Map<string, string>();
+  for (const [key, model] of Object.entries(metadata.models)) {
+    for (const [prop, column] of Object.entries(model.columns)) {
+      if (column.codec !== undefined && !used.has(column.codec)) {
+        used.set(column.codec, `${key}.${prop}`);
+      }
+    }
+  }
+  const option = (message: string): never => {
+    throw new CosmoError({ reason: 'invalid-option', message });
+  };
+  if (typeof codecs !== 'object' || codecs === null) {
+    option('cosmo: `codecs` is an object of { parse, serialize } by name');
+  }
+  const index = new Map<string, RuntimeColumnCodec>();
+  for (const [name, codec] of Object.entries(codecs)) {
+    if (!used.has(name)) {
+      option(
+        `cosmo: codecs['${name}'] matches no Codec column in the metadata (keys are the name a column declares, Codec<'${name}', …>)`,
+      );
+    }
+    if (
+      typeof codec?.parse !== 'function' ||
+      typeof codec?.serialize !== 'function'
+    ) {
+      option(`cosmo: codecs['${name}'] needs parse and serialize functions`);
+    }
+    index.set(name, codec);
+  }
+  for (const [name, column] of used) {
+    if (!index.has(name)) {
+      option(
+        `cosmo: codecs['${name}'] is missing — ${column} is declared Codec<'${name}', …>, and reads and writes through it (specs/extensible-scalars.md)`,
+      );
+    }
+  }
+  return index;
 }
 
 /** Index the codecs by pgType, rejecting a key no Opaque column carries

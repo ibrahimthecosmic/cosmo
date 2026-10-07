@@ -10,6 +10,7 @@ import type {
 import { CliError } from './config.ts';
 import type { FkAction } from './introspect.ts';
 import { renderJson, withoutBom } from './json.ts';
+import { VERSION } from '../version.ts';
 
 export interface CacheColumn {
   column: string;
@@ -80,11 +81,18 @@ export interface CacheModel {
   relations: Record<string, CacheRelation>;
 }
 
+/** The cache version this cosmo writes, and the oldest it reads. */
+export const CACHE_VERSION = 3;
+export const OLDEST_CACHE_VERSION = 1;
+
 export interface PullCache {
   /** 2 leaves a column's unset flags out of the file; 1 wrote all three.
    * Both parse to the same value. 3 records foreign-key actions (B320): an
    * older cache cannot tell a key without one from a key it never read. */
   cacheVersion: 1 | 2 | 3;
+  /** The cosmo release that wrote it (B357), so a refusal can name it.
+   * Absent before 0.17. */
+  generatedBy?: string;
   /** Keyed by emitted enum type name. */
   enums: Record<string, EnumMeta>;
   /** Keyed by base interface name (`XBase`). */
@@ -112,7 +120,44 @@ export function renderCache(cache: PullCache): string {
       ),
     }]),
   );
-  return renderJson({ ...cache, cacheVersion: 3, models });
+  const { cacheVersion: _, generatedBy: __, ...rest } = cache;
+  return renderJson({
+    cacheVersion: CACHE_VERSION,
+    generatedBy: VERSION,
+    ...rest,
+    models,
+  });
+}
+
+/** A cache a newer cosmo wrote (B357): its version, and the release when it
+ * says. Undefined for anything this cosmo writes or reads, and for a file
+ * that is not JSON (parseCache's to report). */
+export function newerCache(
+  text: string,
+): { version: number; by: string | undefined } | undefined {
+  let parsed: { cacheVersion?: unknown; generatedBy?: unknown } | null;
+  try {
+    parsed = JSON.parse(withoutBom(text));
+  } catch {
+    return undefined;
+  }
+  const version = parsed?.cacheVersion;
+  if (typeof version !== 'number' || version <= CACHE_VERSION) return undefined;
+  return {
+    version,
+    by: typeof parsed?.generatedBy === 'string'
+      ? parsed.generatedBy
+      : undefined,
+  };
+}
+
+/** `cache version 4, written by cosmo 0.18.0` — what a refusal names. */
+export function describeNewer(
+  newer: { version: number; by: string | undefined },
+): string {
+  return `cache version ${newer.version}, written by ${
+    newer.by === undefined ? 'a newer cosmo' : `cosmo ${newer.by}`
+  }; cosmo ${VERSION} reads versions ${OLDEST_CACHE_VERSION}–${CACHE_VERSION}`;
 }
 
 /** Parse a cache file `path` holds. Every object is prototype-less, because
@@ -128,10 +173,21 @@ export function parseCache(text: string, path: string): PullCache {
         ? Object.assign(Object.create(null), value)
         : value,
   ) as PullCache;
+  const newer = newerCache(text);
+  if (newer !== undefined) {
+    // Re-running this cosmo's `pull` would write the cache back down,
+    // dropping what the newer one recorded (B357).
+    throw new CliError(
+      `cosmo: ${path} is newer than this cosmo (${
+        describeNewer(newer)
+      }) — upgrade cosmo to the release that wrote it`,
+    );
+  }
   if (![1, 2, 3].includes(parsed.cacheVersion)) {
     throw new CliError(
-      `cosmo: unsupported introspection cache version in ${path} — ` +
-        `re-run \`cosmo pull\``,
+      `cosmo: unsupported introspection cache version ${
+        JSON.stringify(parsed.cacheVersion ?? null)
+      } in ${path} (cosmo ${VERSION} reads versions ${OLDEST_CACHE_VERSION}–${CACHE_VERSION}) — re-run \`cosmo pull\``,
     );
   }
   for (const model of Object.values(parsed.models)) {

@@ -101,6 +101,19 @@ export const ENTRY_IMPORTS: ReadonlySet<string> = new Set([
   'View',
 ]);
 
+/** The members TypeScript's `Object` interface declares: a property of
+ * that name on a model meets the inherited member in every object literal
+ * checked against it (B354). */
+export const INHERITED_MEMBERS: readonly string[] = [
+  'constructor',
+  'hasOwnProperty',
+  'isPrototypeOf',
+  'propertyIsEnumerable',
+  'toLocaleString',
+  'toString',
+  'valueOf',
+];
+
 export function emitPull(
   tables: IntrospectedTable[],
   types: IntrospectedType[],
@@ -148,7 +161,12 @@ export function emitPull(
   const propMaps = new Map<IntrospectedTable, Map<string, string>>();
   for (const table of sortedTables) {
     const props = new Map<string, string>();
-    const used = new Set<string>();
+    // The members of TypeScript's `Object` count as taken (B354): a model
+    // with an optional `constructor` key fails every literal that leaves it
+    // out, because the checker compares the target's optional property with
+    // the literal's inherited member. The column keeps its DB spelling in
+    // the mapping; the property gains the `_`.
+    const used = new Set<string>(INHERITED_MEMBERS);
     for (const column of table.columns) {
       // `camelCase` drops every separator, so a column named `"_"` would
       // leave nothing; an empty property is a legal TS key but not a legal
@@ -674,11 +692,12 @@ function renderColumn(
     const entries = Object.entries(weights)
       .map(([col, weight]) => `${propertyName(col)}: ${stringLiteral(weight)}`)
       .join('; ');
-    // `{}` is lint-banned (ban-types); the empty-weights spelling must pass
-    // the user's own lint untouched.
+    // No sources parsed: the default weights (every source key), which an
+    // entry can narrow. `Record<PropertyKey, never>` met a column named
+    // `toString` as the inherited member and failed TS2344 (B355).
     source = entries.length > 0
       ? `TsVector<${model}Base, { ${entries} }>`
-      : `TsVector<${model}Base, Record<PropertyKey, never>>`;
+      : `TsVector<${model}Base>`;
     imports.push('TsVector');
   } else {
     imports.push(...mapped.imports);

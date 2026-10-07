@@ -88,7 +88,9 @@ from you:
   the relation fields' names, so read one row to see which is `following`.
 - **JSON nulls**: Prisma's `DbNull` is cosmo's `isNull: true` (SQL NULL), its
   `JsonNull` is `isJsonNull: true` (the JSON value `null`); `AnyNull` is an `OR`
-  of the two. Neither test needs `as`.
+  of the two. Neither test needs `as`. Writing is the same split: `null` is SQL
+  NULL (Prisma's `Prisma.DbNull`), and cosmo's exported `JsonNull` writes the
+  JSON value `null` (Prisma's `Prisma.JsonNull`).
 
   ```ts
   await client.post.findMany({ where: { meta: { isJsonNull: true } } });

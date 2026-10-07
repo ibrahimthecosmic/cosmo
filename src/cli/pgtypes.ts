@@ -4,6 +4,7 @@
 import type { DecodeFamily } from '../types/metadata.ts';
 import type { IntrospectedType } from './introspect.ts';
 import { stringLiteral } from './naming.ts';
+import { lookup } from '../client/lookup.ts';
 
 /** A mapped column type: the TS source spelling, the cosmo type-layer names
  * it needs imported, and the runtime decode family. Every type maps: one
@@ -88,29 +89,30 @@ const BIGINT = { source: 'Numeric<bigint>', imports: ['Numeric'] };
 
 /** Scalar element mapping for array columns — `ScalarList` is bounded by
  * `PGScalar` (string | number | bigint | boolean). */
-const ARRAY_ELEMENTS: Record<string, { source: string; decode: string }> = {
-  'text': { source: 'string', decode: 'string' },
-  'character varying': { source: 'string', decode: 'string' },
-  'character': { source: 'string', decode: 'string' },
-  'smallint': { source: 'number', decode: 'number' },
-  'integer': { source: 'number', decode: 'number' },
-  'real': { source: 'number', decode: 'number' },
-  'double precision': { source: 'number', decode: 'number' },
-  'bigint': { source: 'bigint', decode: 'bigint' },
-  'boolean': { source: 'boolean', decode: 'boolean' },
-  // The driver hands uuids back as strings, which is what `ScalarList`'s
-  // `PGScalar` bound takes; the `UUID` brand has no list form (B57).
-  'uuid': { source: 'string', decode: 'string' },
-};
+const ARRAY_ELEMENTS: Record<string, { source: string; decode: string }> =
+  lookup({
+    'text': { source: 'string', decode: 'string' },
+    'character varying': { source: 'string', decode: 'string' },
+    'character': { source: 'string', decode: 'string' },
+    'smallint': { source: 'number', decode: 'number' },
+    'integer': { source: 'number', decode: 'number' },
+    'real': { source: 'number', decode: 'number' },
+    'double precision': { source: 'number', decode: 'number' },
+    'bigint': { source: 'bigint', decode: 'bigint' },
+    'boolean': { source: 'boolean', decode: 'boolean' },
+    // The driver hands uuids back as strings, which is what `ScalarList`'s
+    // `PGScalar` bound takes; the `UUID` brand has no list form (B57).
+    'uuid': { source: 'string', decode: 'string' },
+  });
 
-const RANGES: Record<string, { source: string; flavor: string }> = {
+const RANGES: Record<string, { source: string; flavor: string }> = lookup({
   int4range: { source: 'Int4Range', flavor: 'int4' },
   int8range: { source: 'Int8Range', flavor: 'int8' },
   numrange: { source: 'NumRange', flavor: 'num' },
   tsrange: { source: 'TsRange', flavor: 'ts' },
   tstzrange: { source: 'TstzRange', flavor: 'tstz' },
   daterange: { source: 'DateRange', flavor: 'date' },
-};
+});
 
 /** Strip a `(typmod)` suffix and an interval's field qualifier:
  * `numeric(12,2)` → `numeric`, `character varying(255)` →

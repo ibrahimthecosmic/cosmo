@@ -392,7 +392,7 @@ by declaration position, and comparison filters would be implementable, but
 
 `Json<Shape>` (`src/types/operators.ts`, the `Json` filter/update section)
 drives a structure-aware filter and update tree off the shape you declare,
-rather than an opaque `JsonObject`. `pull` emits an unnarrowed `Json<unknown>`
+rather than an opaque `JsonObject`. `pull` emits an unnarrowed `Json<JsonPure>`
 for a `jsonb` column — the entry file narrows it to a real `Shape` (see the
 blog's `Post.meta`, which does exactly this). The decode family is `json`.
 
@@ -528,6 +528,31 @@ await app.account.update({
   },
 });
 ```
+
+**JSON `null` and SQL `NULL`.** In a payload, `null` is SQL `NULL`, which only a
+`Nullable<Json<…>>` column takes. To store the JSON document `null` — on a
+column whose shape admits it, such as the `Json<JsonPure>` that `pull` emits —
+write `JsonNull`:
+
+<!-- docs-check: no-run -->
+
+```ts
+import { JsonNull } from 'cosmo';
+import type { JsonPure } from 'cosmo';
+
+interface Event {
+  id: PKey<Auto<Numeric<number>>>;
+  payload: Json<JsonPure>; // NOT NULL
+}
+declare const events: Client<{ event: ModelEntry<Event> }>;
+
+// The document null: 'null'::jsonb.
+await events.event.update({ where: { id: 1 }, data: { payload: JsonNull } });
+// @ts-expect-error null is SQL NULL, and the column is NOT NULL
+await events.event.update({ where: { id: 1 }, data: { payload: null } });
+```
+
+It reads back as `null`, and `isJsonNull: true` finds it.
 
 One sharp edge: `Json<T>` itself refuses a `Shape` with a top-level `patch` key
 — it collides with the update op's own discriminant (`{ patch: […] }}` vs.

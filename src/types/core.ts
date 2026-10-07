@@ -1,6 +1,7 @@
 // Foundational type algebra: column tags, scalars, taggers, relations, key
 // selectors, and the tag-stripping Unwrap. Depended on by every other module.
 import type { UnionToIntersection } from 'utility-types';
+import type { JsonNull } from '../client/json-null.ts';
 
 // ---------------- Data Types -----------------
 
@@ -13,6 +14,11 @@ export type NumericTag = { __numeric: true };
 export type AutoTag = { __auto: true };
 /** @internal */
 export type JsonTag = { __json: true };
+/** The JSON document `null` as a member of a `Json` shape (B360). Not in
+ * `Tag`: it is a whole member, not a brand on one, and `Unwrap` reads it
+ * as `null`.
+ * @internal */
+export type JsonNullTag = { __jsonNull: true };
 /** @internal */
 export type PKeyTag = { __pKey: true };
 /** @internal */
@@ -161,6 +167,26 @@ export type OpaqueTag<PgType extends string = string, Carrier = unknown> = {
  * Postgres text form when none was declared. */
 export type OpaqueCarrier<Carrier> = [unknown] extends [Carrier] ? string
   : Carrier;
+// Per-column codecs (specs/extensible-scalars.md "Codec", B358). A column
+// whose stored value is an encoding of something else — TypeORM's
+// `simple-array` / `simple-json`, any `ValueTransformer`, Prisma's
+// string-encoded fields — keeps its pulled type as the raw form and carries
+// the codec's NAME and CARRIER as phantoms (Opaque's maneuver), so an entry
+// narrows `tags: string` to `tags: Codec<'tagList', string[]>` through plain
+// `extends`. `Raw` is what the codec's `parse` receives and `serialize`
+// returns: the column's own unwrapped type. Wide defaults so concrete tags
+// match the bare name in membership checks.
+/** @internal */
+export type CodecTag<
+  Name extends string = string,
+  Carrier = unknown,
+  Raw = unknown,
+> = {
+  __codec: true;
+  __codecName: Name;
+  __codecCarrier?: Carrier;
+  __codecRaw?: Raw;
+};
 /** @internal */
 export type VectorTag<Dims extends number = number> = {
   __vector: true;
@@ -312,7 +338,8 @@ export type Tag =
   | RangeTag
   | TsVectorTag
   | OpaqueTag
-  | VectorTag;
+  | VectorTag
+  | CodecTag;
 
 // Scalars
 /** @internal */
@@ -398,8 +425,17 @@ export type Numeric<
 // declares its own top-level `patch` key would collide with it, so it's
 // rejected here rather than left ambiguous at the update call site (audit
 // 2026-07 §4 point 4, specs/mutation-payloads.md Edge cases).
+//
+// The shape's own `null` — the JSON document `null` — is the tagged member
+// `JsonNullTag & JsonTag`, never a bare `null` (B360): a bare `null` is the
+// column's SQL NULL, which only `Nullable<…>` adds. `Json<JsonPure>` on a NOT
+// NULL column used to carry a bare `null` and read as nullable, so a payload
+// offered `null` and the database refused it. Reads unwrap the member to
+// `null` (a JSON null document reads as `null`); payloads take the `JsonNull`
+// sentinel for it.
 export type Json<T extends JsonPure> = T extends { patch: unknown } ? never
-  : Tagged<T, JsonTag>;
+  : T extends null ? JsonNullTag & JsonTag
+  : T & JsonTag;
 export type PKey<Type> = Tagged<Type, PKeyTag>;
 export type FKey<Type> = Tagged<Type, FKeyTag>;
 // Custom columns (specs/custom-columns.md): Args declared at the column ride
@@ -453,6 +489,15 @@ export type Opaque<PgType extends string = string, Type = unknown> = OpaqueTag<
   Type
 >;
 export type Vector<Dims extends number = number> = number[] & VectorTag<Dims>;
+/** A column read and written through the `codecs` entry `Name` of
+ * `createClient` (B358): the database holds `Raw` (the pulled type, `string`
+ * by default), the application sees `Carrier`. Filters are identity only
+ * (`eq` / `neq` / `in` / `notIn` / `isNull`), through `serialize`; no sort,
+ * no aggregate, no group. */
+export type Codec<Name extends string, Carrier, Raw = string> = Tagged<
+  Raw,
+  CodecTag<Name, Carrier, Unwrap<Raw>>
+>;
 export type PartitionKey<Type> = Tagged<Type, PartitionKeyTag>;
 export type Unique<Type, Group extends string = ''> = Tagged<
   Type,
@@ -502,9 +547,16 @@ export type TsSourceKey<Model> = {
     : NonNullable<Model[K]> extends JsonTag ? K
     : never;
 }[keyof Model];
+// Without `Weights` (what `pull` emits when it parses no sources: a plain
+// column an app fills itself, or an expression it cannot read) the sources
+// are unknown: `keyof never` is every key, wide enough that an entry can
+// narrow it to the sources it knows. `never` meets the constraint without
+// naming a key, where `Record<PropertyKey, never>` met a column called
+// `toString` as the inherited member (TS2344, B355), and without reading the
+// model, which holds this very column (TS2502).
 export type TsVector<
   Model,
-  Weights extends Partial<Record<TsSourceKey<Model>, TsWeight>>,
+  Weights extends Partial<Record<TsSourceKey<Model>, TsWeight>> = never,
 > = TsVectorTag<keyof Weights & PropertyKey>;
 
 export type View<Model> = Model & ViewTag;
@@ -688,6 +740,10 @@ export type UnorderableKey<Model> = KeyOfType<
   OpaqueTag<UnorderablePgType | `${UnorderablePgType}[]`>
 >;
 
+/** Codec columns (B358): identity filters only.
+ * @internal */
+export type CodecKey<Model> = KeyOfType<Model, CodecTag>;
+
 // Search columns (specs/full-text-search.md): filter/order-only — excluded
 // from selection, results, and payloads alike.
 /** @internal */
@@ -826,7 +882,12 @@ export type I18nTable<
 
 export type Unwrap<Wrapped, Till = never> = [Wrapped] extends [Till] ? Wrapped
   : Wrapped extends infer _Wrapped | null
-    ? _Wrapped extends BelongsToTag<infer Ref> ? Ref
+  // A codec column reads as its carrier (B358), whatever it is stored as —
+  // before the document-null branch, since a Json column can be a codec's.
+    ? _Wrapped extends CodecTag<string, infer C> ? C
+      // A Json shape's document `null` (B360): read as `null`.
+    : _Wrapped extends JsonNullTag ? null
+    : _Wrapped extends BelongsToTag<infer Ref> ? Ref
     : _Wrapped extends HasOneTag<infer Ref> ? Ref
     : _Wrapped extends HasManyTag<infer Ref> ? Ref[]
     : _Wrapped extends HasOneThroughTag<infer Ref> ? Ref
@@ -889,6 +950,20 @@ export type Unwrap<Wrapped, Till = never> = [Wrapped] extends [Till] ? Wrapped
 export type JsonShape<Shape extends JsonPure> = Unwrap<Shape> extends
   infer Stripped extends JsonPure ? Stripped
   : Shape;
+
+/** A column's value in a write payload: `Unwrap`'s, but a Json shape's
+ * document `null` is the `JsonNull` sentinel (B360) — a bare `null` writes
+ * SQL NULL, which only a `Nullable` column takes.
+ * @internal */
+export type WriteValue<T> = T extends CodecTag ? Unwrap<T>
+  : T extends JsonNullTag ? typeof JsonNull
+  : Unwrap<T>;
+
+/** `UnwrapModel` for a payload's scalar part (`WriteValue` per key).
+ * @internal */
+export type WriteModel<Model> = {
+  [Key in keyof Model]: WriteValue<Model[Key]>;
+};
 
 export type UnwrapModel<Model, Nested = false> = {
   [Key in keyof Model]: Key extends ScalarKey<Model> ? Unwrap<Model[Key]>

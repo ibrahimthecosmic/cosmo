@@ -486,10 +486,10 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
     await t.step('--classes quotes its fields too', async () => {
       const classes = readFileSync(classesPath, 'utf8');
       assertContains(classes, "  declare '2faEnabled': boolean;");
-      assertContains(classes, '  declare _: string | null;');
-      // A class may not have a field called `constructor`; the computed
-      // form is the one TypeScript takes.
-      assertContains(classes, "  declare ['constructor']: string | null;");
+      assertContains(classes, '  declare _: string | null;'); // `pull` suffixes a column named after an Object member (B354), so
+      // the class field is a plain one (naming_test pins the computed
+      // `['constructor']` form an entry-declared key still gets).
+      assertContains(classes, '  declare constructor_: string | null;');
       const check = await denoTool(['check', classesPath]);
       assert(check.ok, `deno check failed:\n${check.output}`);
       // The class module is imported at runtime, so it must parse with a
@@ -705,15 +705,15 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
 
       await t.step('columns named after prototype members', async () => {
         const row = await client.oddProp.create({
-          data: { constructor: 'ctor', toString: 'str' },
+          data: { constructor_: 'ctor', toString_: 'str' },
         });
-        assert(row.toString === 'str', `written: ${JSON.stringify(row)}`);
-        assert(row.constructor === 'ctor', 'and the other one');
+        assert(row.toString_ === 'str', `written: ${JSON.stringify(row)}`);
+        assert(row.constructor_ === 'ctor', 'and the other one');
         const found = await client.oddProp.findMany({
-          where: { toString: 'str' },
-          select: { constructor: true },
+          where: { toString_: 'str' },
+          select: { constructor_: true },
         });
-        assert(found[0].constructor === 'ctor', 'filtered and projected');
+        assert(found[0].constructor_ === 'ctor', 'filtered and projected');
         // On a model without them, such a key is an unknown column, not a
         // crash — the plain-JS path the types never see (B50).
         let message = '';

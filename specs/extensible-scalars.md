@@ -21,6 +21,15 @@ recipe:
   `number[]` carrier, distance-bounded filtering, distance ordering under the
   four pgvector metrics, and a runtime dimension check from the recorded `Dims`.
 
+A third addition (B358) covers the columns whose Postgres type is mapped but
+whose value is an encoding of the application's — a comma list in `text`, JSON
+in `text`, cents in an `integer` behind a money class:
+
+- **`Codec<Name, Carrier, Raw = string>`** — a per-column codec over any pulled
+  column, keyed by a name the entry chooses rather than by Postgres type, read
+  and written through the `codecs` option of `createClient`
+  ([below](#codec--per-column-encodings-b358)).
+
 ## Goals
 
 - No column type makes `generate` fail. A freshly pulled schema is usable
@@ -297,6 +306,81 @@ createClient<Models>({ connection, metadata }); // scalars.ltree is required
 - **`scalars` intake**: `buildSchema` indexes codecs by `pgType`, fails on a key
   matching no column, and hands the map to the compiler through `RuntimeSchema`.
 
+## `Codec` — per-column encodings (B358)
+
+`scalars` is keyed by Postgres type, so a codec for `text` would hit every text
+column, and an entry cannot re-type a pulled `string` as `Opaque<'text', …>`
+(TS2430). TypeORM's `simple-array` / `simple-json` / `ValueTransformer`,
+Drizzle's `customType` and Prisma's string-encoded fields all store such
+columns; a port read the raw string or migrated the column under the ORM still
+writing it.
+
+### Types (`core.ts`, `client.ts`)
+
+- `CodecTag<Name, Carrier, Raw>` joins `Tag`, with the carrier and the stored
+  form as phantom properties (`__codecCarrier?`, `__codecRaw?`).
+  `Codec<Name extends string, Carrier, Raw = string>` is
+  `Tagged<Raw, CodecTag<Name, Carrier, Unwrap<Raw>>>`: the value is still the
+  pulled type, so an entry narrows `labels: string` to
+  `labels: Codec<'simpleArray', string[]>` with no TS2430, and `Raw` restates a
+  non-text family (`Codec<'money', Money, Numeric<number>>`). The regular tag
+  stack wraps it (`Nullable<Unique<Codec<…>>>`).
+- `Unwrap` reads the carrier first (before every family branch), so results,
+  payloads and filters all see `Carrier`.
+- `CodecKey<Model>` selects the columns. `WhereCondition` gives them
+  `OpaqueOperators<Carrier>` plus the shorthand when the carrier is a
+  `PGScalar`; `orderBy`, `_min`/`_max`/`_sum`/`_avg`, `groupBy.by`, cursors and
+  update ops exclude them; a column reference (`RefClassOf`) is `never`. The
+  update branch takes the carrier whole.
+- `ColumnCodec<T, Raw>` is `{ parse(raw: Raw): T; serialize(value: T): Raw }`,
+  with `serialize` widened to `typeof JsonNull` when `Raw` admits `null` (a json
+  column's document). `CodecsConfig<M>` maps every name the models declare to
+  its codec, `T` / `Raw` the union over the name's columns; `CodecsOption<M>`
+  makes `codecs` required exactly when some column declares a name, and it
+  composes into `ClientOptions` and `SeedClientOptions`.
+
+### `generate` (`extract.ts`)
+
+- `ColumnMeta.codec?: string` records the name; the column keeps its stored
+  family's `decode`, `pgType` and every other field, so the artifact describes
+  the column the database has.
+- The name must be a string literal. `generate` refuses a codec on a primary
+  key, a tenant column, the columns cosmo maintains (`DeletedAt`, `UpdatedAt`,
+  `Version`), a geometry and a Custom column — places where cosmo writes, keys
+  or computes the stored value itself.
+- `--classes` emits `unknown` (the carrier is not in the artifact; the `Opaque`
+  precedent).
+
+### The client
+
+- **Intake** (`schema.ts#validateCodecs`): every name a column declares must be
+  present
+  (`codecs['box'] is missing — user.profile is declared Codec<'box',
+  …>`), a
+  name no column declares is rejected, and each entry needs both functions.
+  `RuntimeSchema.codecs` carries the map.
+- **Decode** (`compile.ts#codecDecoder`): the stored family decodes first, then
+  `parse` runs on the result — on both transports, never on SQL `NULL`. An
+  object-shaped stored value is copied (`structuredClone`) before `parse` sees
+  it. A throw becomes `unexpected-value` naming the column and the codec.
+- **Encode** (`payload.ts#codecWrite`, `codecOperand`): `null` stays SQL `NULL`;
+  anything else goes through `serialize`, whose result is judged as a write to
+  the stored family (shape check, the family's cast) — a carrier is never an op
+  object, and `undefined` from `serialize` is refused. A throw becomes
+  `invalid-query` naming the path. The batch path (`createMany`) serializes per
+  row into the stored family's array text. Serialization happens in the
+  parameter transform, so a cached statement re-serializes per execution.
+- **Filters** (`where.ts#codecOps`): `eq` / `neq` / `in` / `notIn` / `isNull`
+  over serialized operands; `in` renders one operand per element (`in ($1, $2)`,
+  `in: []` is `false`), a json stored form compares `::jsonb`. Any other
+  operator, an `orderBy`, an aggregate or a `groupBy` key on the column is
+  refused at compile: "is a codec column (codecs['money']) — it filters by
+  identity and is never ordered/aggregated/grouped".
+- **Live queries**: `normalizeEq` returns no key for a codec column — the
+  replicated value is the stored form, the operand a carrier — so equality on
+  one registers at levels 1 and 2 only. `share.ts` treats class instances as
+  uncanonical, so a query holding a carrier object is not shared by hash.
+
 ## Decisions
 
 | Decision                         | Choice                                       | Why                                                                                                                                                    |
@@ -315,6 +399,10 @@ createClient<Models>({ connection, metadata }); // scalars.ltree is required
 | Dimension check                  | Runtime, from `dims`, in the transform       | Types cannot count array length; the transform is the one place every value (fresh compile or cached execution) passes through.                        |
 | Projection cast                  | `::text` on both transports                  | One wire shape regardless of json casts or driver-side type parsers.                                                                                   |
 | `--classes` carrier for `Opaque` | `unknown`                                    | The artifact does not carry the codec's type; `json` set the precedent.                                                                                |
+| Column codec registry key        | A name the entry chooses (`Codec<Name, …>`)  | One stored type holds many encodings; a name shared by columns is one codec, so their carriers must agree.                                             |
+| Column codec base                | Any pulled column, `Raw` its stored form     | `simple-array` is text, a money transformer integer, a boxed document jsonb; `parse` gets what the family already decodes.                             |
+| Column codec operators           | Identity only, no sort/aggregate/group/ops   | The stored form orders and sums by its encoding, not by the carrier; an object carrier would read as an op object.                                     |
+| Column codec live key            | None                                         | WAL carries the stored form and the operand is a carrier; comparing them would need `serialize` to be canonical, which nothing guarantees.             |
 
 ## Edge cases
 
@@ -339,6 +427,15 @@ createClient<Models>({ connection, metadata }); // scalars.ltree is required
 - **`null` writes and filters**: `null` bypasses the codec and the dimension
   check (a cast null parameter), as for every family.
 - **`in: []`**: `false` (`notIn: []` is `true`), the `anyList` rule.
+- **A codec over a json column whose document may be `null`**: `serialize`
+  returns `JsonNull` for the JSON `null` document and `null` for SQL `NULL`
+  (B360's split). Reading never calls `parse` with `null`: the JSON `null`
+  document decodes to `null` as SQL `NULL` does, so the carrier reads `null`.
+- **A codec column in a unique selector** (`where: { slug: … }` on a `Unique`
+  codec column): the operand goes through `serialize`, like a filter.
+- **A codec that is not deterministic** (`serialize` of equal carriers giving
+  different stored forms): filters compare stored forms, so `eq` misses — the
+  codec's contract, not cosmo's.
 
 ## Interactions
 
@@ -350,4 +447,5 @@ createClient<Models>({ connection, metadata }); // scalars.ltree is required
 - **`custom-columns.md`**: computed distances are `CustomSql`.
 - **`subscriptions.md`**: no level-3 keys for either family (canonical-form
   rule).
-- **`decorated-classes.md`**: `unknown` / `number[]` carriers.
+- **`decorated-classes.md`**: `unknown` / `number[]` carriers (and `unknown` for
+  a `Codec` column).

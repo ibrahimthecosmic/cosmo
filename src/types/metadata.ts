@@ -67,6 +67,10 @@ export type ColumnMeta = {
   /** Declared `Hidden<T>` (specs/hidden-columns.md): out of every default
    * projection; an explicit `select` still reaches it. */
   hidden?: boolean;
+  /** Declared `Codec<Name, …>` (specs/extensible-scalars.md "Codec", B358):
+   * the `codecs` entry of `createClient` that reads and writes the column.
+   * `decode` stays the stored form's family. */
+  codec?: string;
   /** TsVector source property keys (specs/full-text-search.md). */
   sources?: readonly string[];
   /** TsVector per-source weights, keyed by source property. */

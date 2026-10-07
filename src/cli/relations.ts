@@ -438,7 +438,8 @@ function throughPart(unique: boolean, targetModel: string): string {
 
 /** `user_id` → `User`, and `warehouse_code` → `warehouses(code)` → also
  * `Warehouse`: the referenced column is the suffix to drop, which is `id`
- * only when the FK points at a surrogate key. A compound or unsuffixed FK
+ * only when the FK points at a surrogate key. A leading `id_` / `fk_` drops
+ * too (`id_ancestor` → `Ancestor`). A compound or unsuffixed FK
  * falls back to the target model's name, singularized — the relation holds
  * one row, so a plural there reads as a list that isn't (B56). */
 function belongsToName(
@@ -462,16 +463,21 @@ function belongsToName(
   }
   if (pairs.length === 1) {
     const [local, foreign] = pairs[0];
-    const stripped = /^(.+?)(?:_id|Id|_fk)$/.exec(local);
-    // `||`: a column named exactly `_id` strips to nothing.
-    if (stripped !== null) {
-      return pascalCase(stripped[1]) || singularize(targetModel);
-    }
     const suffix = `_${foreign}`;
-    if (local.length > suffix.length && local.endsWith(suffix)) {
-      return pascalCase(local.slice(0, -suffix.length));
-    }
-    return singularize(targetModel);
+    const trailing = /^(.+?)(?:_id|Id|_fk)$/.exec(local)?.[1] ??
+      (local.length > suffix.length && local.endsWith(suffix)
+        ? local.slice(0, -suffix.length)
+        : local);
+    // A leading `id_` / `fk_` marks a key as plainly as a trailing `_id`
+    // (B362): TypeORM's closure tables (`id_ancestor`, `id_descendant`),
+    // `id_cliente`, `fk_customer`. Left on, both of a closure's keys fell
+    // back to the target's name, `Category` and `CategoryRef`.
+    const name = /^(?:id|fk)_(.+)$/.exec(trailing)?.[1] ??
+      (trailing === local ? undefined : trailing);
+    // `||`: a column named exactly `__id` strips to nothing.
+    return name === undefined
+      ? singularize(targetModel)
+      : pascalCase(name) || singularize(targetModel);
   }
   // Every column the referenced one under one prefix:
   // `(auto_canceled_by_partition_id, auto_canceled_by_id) → (partition_id,

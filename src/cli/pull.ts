@@ -6,10 +6,17 @@ import { dirname, join, relative, resolve } from 'node:path';
 import postgres from 'postgres';
 import { nearestName } from '../client/context.ts';
 import { MARKS_TABLE } from '../client/wire.ts';
-import { parseCache, type PullCache, renderCache } from './cache.ts';
-import { UsageError } from './config.ts';
+import {
+  describeNewer,
+  newerCache,
+  parseCache,
+  type PullCache,
+  renderCache,
+} from './cache.ts';
+import { CliError, UsageError } from './config.ts';
 import {
   introspectCasts,
+  type IntrospectedTable,
   introspectExtensions,
   introspectInherited,
   introspectSchemas,
@@ -51,6 +58,8 @@ export interface PullOptions {
   /** `cosmo.json#tenantKey` (specs/tenant-scopes.md): the column `pull`
    * tags `Tenant<…>`. */
   tenantKey?: string;
+  /** `--force`: replace a cache a newer cosmo wrote (B357). */
+  force?: boolean;
   log: (line: string) => void;
   warn: (line: string) => void;
 }
@@ -135,7 +144,7 @@ export async function pull(options: PullOptions): Promise<void> {
       : cachePathFor(options.basePath, options.split);
     const previous = cachePath === undefined
       ? undefined
-      : previousCache(cachePath);
+      : previousCache(cachePath, options.force === true);
     const emitted = emitPull(
       tables,
       types,
@@ -147,6 +156,9 @@ export async function pull(options: PullOptions): Promise<void> {
       options.warn(`cosmo pull: ${line}`);
     }
     for (const line of emitted.nameNotes) {
+      options.warn(`cosmo pull: ${line}`);
+    }
+    for (const line of unwritableSearch(tables)) {
       options.warn(`cosmo pull: ${line}`);
     }
     if (Object.keys(extensions).length > 0) {
@@ -311,12 +323,56 @@ function checkSchemas(
 /** The previous pull's cache, or undefined when there is none to read
  * (absent, from a newer cosmo, edited by hand): pull goes on without the
  * names it held (B318) and without the notes. */
-function previousCache(cachePath: string): PullCache | undefined {
+function previousCache(
+  cachePath: string,
+  force: boolean,
+): PullCache | undefined {
+  let text: string;
   try {
-    return parseCache(readFileSync(cachePath, 'utf8'), cachePath);
+    text = readFileSync(cachePath, 'utf8');
   } catch {
     return undefined;
   }
+  // A newer cosmo's cache is not replaced by an older one's (B357): mid
+  // upgrade, the rewrite drops what the newer one recorded, and the next
+  // `generate` on the newer cosmo finds it missing.
+  const newer = newerCache(text);
+  if (newer !== undefined) {
+    if (!force) {
+      throw new CliError(
+        `cosmo pull: ${cachePath} is newer than this cosmo (${
+          describeNewer(newer)
+        }) — rewriting it would drop what that release recorded; upgrade cosmo, or pass --force to replace it`,
+      );
+    }
+    return undefined;
+  }
+  try {
+    return parseCache(text, cachePath);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A search column no insert can fill (B359): a payload never takes one
+ * (specs/full-text-search.md), so a plain `NOT NULL` tsvector with no
+ * default and no BEFORE INSERT trigger fails every `create` on its model. */
+function unwritableSearch(tables: IntrospectedTable[]): string[] {
+  const lines: string[] = [];
+  for (const table of tables) {
+    if (table.type !== 'table' && table.type !== 'partitionedTable') continue;
+    if (table.insertTrigger === true) continue;
+    for (const column of table.columns) {
+      if (
+        column.type !== 'tsvector' || column.nullable === true ||
+        column.generated === true || column.default !== undefined
+      ) continue;
+      lines.push(
+        `${table.schema}.${table.name}.${column.name} is a NOT NULL tsvector with no default, generated expression or insert trigger — cosmo never writes a search column, so every create on this table fails; make it GENERATED ALWAYS AS (to_tsvector(…)) STORED, or fill it from a BEFORE INSERT trigger (specs/full-text-search.md)`,
+      );
+    }
+  }
+  return lines;
 }
 
 /** What changed since the previous pull, against its cache: each relation

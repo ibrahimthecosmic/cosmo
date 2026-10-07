@@ -7,6 +7,7 @@ import { assert, assertEq, assertThrowsMessage, METADATA } from './util.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 import { createValidators } from '../../src/client/validate.ts';
 import { ValidationError } from '../../src/client/errors.ts';
+import { JsonNull } from '../../src/client/json-null.ts';
 import type {
   ParseResult,
   ValidationIssue,
@@ -664,6 +665,33 @@ test('validators: scalar families', async (t) => {
       'nested',
     );
     assertEq(good(V.user.create, { ...USER, profile: 3 }).profile, 3, 'scalar');
+    // The document null (B360): a json or jsonb column's whole value, not a
+    // member of one, and not a domain's.
+    assertEq(
+      good(V.user.create, { ...USER, profile: JsonNull }).profile,
+      JsonNull,
+      'JsonNull on jsonb',
+    );
+    const typed = (pgType: string) => {
+      const meta = structuredClone(METADATA) as CosmoMetadata;
+      (meta.models.user.columns.profile as { pgType: string }).pgType = pgType;
+      return createValidators<Loose>(meta) as Loose;
+    };
+    assertEq(
+      good(typed('json').user.create, { ...USER, profile: JsonNull }).profile,
+      JsonNull,
+      'JsonNull on json',
+    );
+    assertEq(
+      bad(typed('doc').user.create, { ...USER, profile: JsonNull }),
+      ['type profile'],
+      'a domain over jsonb takes no JsonNull',
+    );
+    assertEq(
+      bad(V.user.create, { ...USER, profile: { a: JsonNull } }),
+      ['type profile.a'],
+      'JsonNull inside a document',
+    );
     assertEq(bad(V.user.create, { ...USER, profile: { a: () => 1 } }), [
       'type profile.a',
     ], 'function');

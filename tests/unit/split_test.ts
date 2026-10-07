@@ -16,6 +16,11 @@ import {
   SplitError,
   splitStatements,
 } from '../../src/cli/migrate/split.ts';
+import {
+  type MigrationFile,
+  planMigrations,
+} from '../../src/cli/migrate/mod.ts';
+import type { LedgerRow } from '../../src/cli/migrate/ledger.ts';
 
 const texts = (source: string): string[] =>
   splitStatements(source).map((s) => s.text);
@@ -282,6 +287,40 @@ test('checksum: sha256 hex, CRLF-normalized', () => {
     .digest('hex');
   assertEq(legacyChecksum('\ufeffselect 1;\nselect 2;\n'), legacy, 'kept');
   assertEq(legacyChecksum('select 1;\r\nselect 2;\r\n'), legacy, 'lost');
+});
+
+test('planMigrations: a BOM-hashed row is applied as written, and a rename finds it (B356)', () => {
+  const text = 'create table t (id int);\n';
+  const file = (name: string): MigrationFile => ({
+    name,
+    path: name,
+    checksum: checksum(text),
+    legacyChecksum: legacyChecksum(text),
+    noTransaction: false,
+    statements: [],
+  });
+  const row = (name: string): LedgerRow => ({
+    name,
+    checksum: legacyChecksum(text),
+    appliedAt: new Date(0),
+    durationMs: 0,
+    project: null,
+  });
+  const kept = planMigrations([file('1_a.sql')], [row('1_a.sql')]);
+  assertEq(
+    [kept.applied.length, kept.modified.length, kept.pending.length],
+    [1, 0, 0],
+    'applied, not modified',
+  );
+  // Nothing in the plan re-records it: the row stays the older cosmo's.
+  assert(!('rechecked' in kept), 'no re-record step');
+  const moved = planMigrations([file('2_a.sql')], [row('1_a.sql')]);
+  assertEq(
+    moved.renamed.map(({ file, row }) => [row.name, file.name]),
+    [['1_a.sql', '2_a.sql']],
+    'renamed by its legacy hash',
+  );
+  assertEq(moved.missing.length + moved.pending.length, 0, 'not missing');
 });
 
 test('splitStatements: parentheses and BEGIN ATOMIC bodies hold their `;` (B125)', () => {

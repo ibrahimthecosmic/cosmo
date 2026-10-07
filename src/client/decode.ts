@@ -5,6 +5,7 @@
 // metadata decode families.
 import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
 import { CosmoError } from './errors.ts';
+import { lookup } from './lookup.ts';
 
 export type Transport = 'native' | 'json';
 
@@ -306,14 +307,14 @@ export function anyDate(raw: string): Date {
   return stamp(raw, true) ?? wide(raw, 'zoned') ?? naiveTimestamp(raw);
 }
 
-const RANGE_ELEMENTS: Record<string, RangeElement> = {
+const RANGE_ELEMENTS: Record<string, RangeElement> = lookup({
   int4: (raw) => Number(raw),
   int8: (raw) => BigInt(raw),
   num: (raw) => raw,
   ts: naiveTimestamp,
   tstz: timestampText,
   date: dayText,
-};
+});
 
 function rangeBound(
   raw: string,

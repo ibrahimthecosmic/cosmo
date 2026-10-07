@@ -74,7 +74,7 @@ then `cosmo pull` and `cosmo generate`.
 - Line endings and a leading byte-order mark are not content: a file checked out
   CRLF, or saved with a BOM by an editor on Windows, keeps the checksum it
   applied with. A ledger row an older cosmo recorded over a BOM is matched too,
-  and re-recorded quietly.
+  and left as written, so that older cosmo keeps reading its own hash.
 - The directory and the ledger table name come from `cosmo.json`:
 
 ```jsonc

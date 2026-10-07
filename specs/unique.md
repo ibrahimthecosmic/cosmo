@@ -41,7 +41,11 @@ their own surfaces.
   forms) takes `UniqueWhere<Ref>` instead of `Where<Ref>`. To-many `connect`
   takes an array (one unique selector per row to attach).
 - Nullable unique columns are valid selectors with `null` stripped from their
-  value type — `{ handle: null }` never identifies one row.
+  value type — `{ handle: null }` never identifies one row. The runtime refuses
+  one that reaches it anyway (a JS caller, an `as any`, a selector built from
+  request input) as `invalid-query` naming the column, on every verb that takes
+  a unique selector, before any SQL (B353): compiled as `is null` it picked one
+  of several NULL rows.
 - The brand is invisible everywhere else: results, payloads, `orderBy`, and
   operators see the plain unwrapped type, exactly as with `PKey`/`FKey`.
 
@@ -56,6 +60,9 @@ their own surfaces.
   The group label never appears in the query surface.
 - No DDL/index concerns (`NULLS NOT DISTINCT`, partial/functional unique
   indexes, `citext` case-insensitivity) — runtime/introspection scope.
+  `NULLS NOT DISTINCT` (PG 15+) in particular is not introspected, so `null`
+  stays refused even in a group where Postgres treats NULL as a key (_decided
+  2026-10-07_, B353).
 
 ## Approach
 

@@ -17,8 +17,8 @@ export they have. `tests/unit/surface_test.ts` reads these lists and fails on
 any difference from the code, so adding, removing or renaming an export means
 editing this page, in the same change, where a reviewer sees it.
 
-Runtime exports of `cosmo`: the client factory, the helpers, and the error
-classes.
+Runtime exports of `cosmo`: the client factory, the helpers, the `JsonNull`
+sentinel, and the error classes.
 
 <!-- surface: cosmo values -->
 
@@ -36,6 +36,7 @@ defineCustom
 defineSeed
 ExclusionViolationError
 ForeignKeyError
+JsonNull
 LockTimeoutError
 NotFoundError
 NotNullViolationError
@@ -79,6 +80,10 @@ BytesOperators
 Client
 ClientModel
 ClientOptions
+Codec
+CodecsConfig
+CodecsOption
+ColumnCodec
 ColumnMeta
 CompiledSql
 CosmoErrorOptions
@@ -259,7 +264,7 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (164)</summary>
+<summary>The machinery type exports (169)</summary>
 
 <!-- surface: cosmo machinery -->
 
@@ -280,6 +285,8 @@ BulkClaim
 BulkMutationMode
 BytesTag
 Cancellable
+CodecKey
+CodecTag
 ColumnRef
 ConflictMode
 CountArg
@@ -323,6 +330,7 @@ I18nLang
 IfStrictNullChecks
 IntervalTag
 JsonPathSegment
+JsonNullTag
 JsonShape
 JsonTag
 JsonUpdate
@@ -428,6 +436,8 @@ ViewTag
 WhereCondition
 WhereIn
 WritableModelKey
+WriteModel
+WriteValue
 ```
 
 </details>

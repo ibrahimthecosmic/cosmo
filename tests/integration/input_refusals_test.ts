@@ -137,6 +137,49 @@ test('wrong input is refused by name', async (t) => {
         );
 
         await t.step(
+          'null in a unique selector writes nothing (B353)',
+          async () => {
+            const NULLS =
+              'is null — a unique selector names one row by value, and a unique column holds any number of NULLs';
+            const users = await client.user.count();
+            await assertThrows(
+              () =>
+                client.user.upsert({
+                  where: { email: null },
+                  create: { name: 'n', email: 'null@x.com' },
+                  update: { name: 'upserted' },
+                }),
+              `cosmo: user: \`where.email\` ${NULLS}`,
+              'upsert',
+            );
+            await assertThrows(
+              () =>
+                client.user.update({
+                  where: { email: null },
+                  data: { name: 'upserted' },
+                }),
+              `cosmo: user: \`where.email\` ${NULLS}`,
+              'update',
+            );
+            await assertThrows(
+              () =>
+                client.user.update({
+                  where: { id: 1 },
+                  data: { Articles: { connect: { where: [{ slug: null }] } } },
+                }),
+              `\`data.Articles.connect.where[0].slug\` (on article) ${NULLS}`,
+              'connect',
+            );
+            assertSame(await client.user.count(), users, 'no user created');
+            assertSame(
+              await client.user.count({ where: { name: 'upserted' } }),
+              0,
+              'no user updated',
+            );
+          },
+        );
+
+        await t.step(
           'a warm `{}` entry does not answer it (B132)',
           async () => {
             await client.comment.count({ where: {} });
@@ -357,8 +400,34 @@ test('wrong input is refused by name', async (t) => {
                 () => client.video.findMany({ omit: { search: true } }),
                 '`omit.search` is a search column',
               ],
+              // Nor written (B359): a plain one an app fills by trigger
+              // took a JS caller's text as lexemes.
+              [
+                () =>
+                  client.place.updateMany({
+                    where: {},
+                    data: { plainSearch: 'a b' },
+                  }),
+                'cosmo: place: `data.plainSearch` is a search column — it filters (`where`) and orders (`orderBy: { rank }`), and is filled by the database: a generated column or a trigger (specs/full-text-search.md)',
+              ],
+              [
+                () =>
+                  client.place.create({
+                    data: {
+                      name: 'p',
+                      location: POINT,
+                      plainSearch: 'a b',
+                    },
+                  }),
+                '`data.plainSearch` is a search column',
+              ],
             ] as [() => Promise<unknown>, string][]
           ) await assertThrows(run, fragment, fragment);
+          assertSame(
+            await client.place.count({ where: { name: 'p' } }),
+            0,
+            'nothing written',
+          );
         });
 
         await t.step(

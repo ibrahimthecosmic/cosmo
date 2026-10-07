@@ -14,6 +14,7 @@ import type { Ctx } from '../../src/client/context.ts';
 import { render as cacheRender } from '../../src/client/cache.ts';
 import {
   buildSchema,
+  type RuntimeCodecsConfig,
   type RuntimeCustomConfig,
   type RuntimeModel,
   type RuntimeScalarsConfig,
@@ -520,8 +521,9 @@ export function schemaFor(
   scalars: RuntimeScalarsConfig = metadata === METADATA
     ? { ltree: LTREE_CODEC }
     : {},
+  codecs: RuntimeCodecsConfig = {},
 ): RuntimeSchema {
-  return buildSchema(metadata, custom, scalars);
+  return buildSchema(metadata, custom, scalars, codecs);
 }
 
 export const SCHEMA: RuntimeSchema = schemaFor();

@@ -275,6 +275,18 @@ client.job.update({
 
 ## Edge cases
 
+- **The JSON document `null`** (B360): a payload's bare `null` is SQL NULL, and
+  only a `Nullable` column takes it (types and database agree). The document
+  `null` is the exported sentinel `JsonNull`, written as the text `null` cast to
+  the column's type (`'null'::jsonb`), in a plain write, a `createMany` batch
+  and a `$validate`d payload alike. The types offer it exactly where the shape
+  admits `null` (`Json<JsonPure>`, `Json<Shape | null>`): `Json<T>` keeps the
+  shape's own `null` as a tagged member (`JsonNullTag`) instead of a bare
+  `null`, so a NOT NULL `Json<JsonPure>` is no longer read as a nullable column
+  — it is required in a create, as any NOT NULL column is. Reads are unchanged:
+  a JSON null document reads as `null`, and `isJsonNull` finds it. `JsonNull` on
+  a column that is not json/jsonb, or inside a document (where the JSON null is
+  a plain `null`), is refused as `invalid-query` by its path.
 - **`push` on a NULL list column**: `array_cat(NULL, …)` is NULL in Postgres;
   the runtime coalesces (`COALESCE(col, '{}')`) before appending, so `push` on
   NULL yields a one-element list. `remove` on NULL stays NULL.

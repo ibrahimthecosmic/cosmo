@@ -84,6 +84,7 @@ import {
   isSubscribeQuery,
   type LiveContext,
 } from './subscription.ts';
+import { lookup } from './lookup.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -371,14 +372,14 @@ const INTAKE: ReadonlyMap<string, VerbIntake> = new Map([
 /** Why a missing member is fatal, where a spec sentence already decided it.
  * `where` on the bulk verbs is the one that matters: the runtime treated an
  * omitted key exactly like `where: {}` and rewrote the table (B64). */
-const REQUIRED_WHY: Readonly<Record<string, string>> = {
+const REQUIRED_WHY: Readonly<Record<string, string>> = lookup({
   updateMany:
     ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
   deleteMany:
     ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
   restoreMany:
     ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
-};
+});
 
 function isRecord(value: unknown): boolean {
   return typeof value === 'object' && value !== null && !Array.isArray(value) &&
@@ -434,12 +435,12 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
 const CLAIM_VERBS = new Set(['updateMany', 'deleteMany', 'restoreMany']);
 
 /** What an `onConflict` from another ORM meant, for the refusal (B319). */
-const CONFLICT_HINTS: Readonly<Record<string, string>> = {
+const CONFLICT_HINTS: Readonly<Record<string, string>> = lookup({
   where:
     ' — a bulk upsert has no condition: filter the rows before the call, or upsert one row at a time (`upsert({ where, create, update })`)',
   set:
     " — `onConflict.update` names what to set: 'all', or a list of the columns",
-};
+});
 
 /** The option objects nested in a query, closed like its top level (B319):
  * an unknown key there was ignored, so `subscribe: { throtle: 100 }` ran

@@ -8445,3 +8445,166 @@ void (async () => {
   type _g9 = Expect<Eq<typeof counted, number>>;
   void (await client.comment.aggregate(anyQuery));
 })();
+
+// ---------------------------------------------------------------------------
+// JSON null (B360): a Json shape's own `null` is the document `null`, written
+// with the `JsonNull` sentinel; a bare `null` is SQL NULL, which only a
+// Nullable column takes. `Json<JsonPure>` on a NOT NULL column used to carry
+// a bare `null`, so a payload took it and the database refused it.
+import { JsonNull } from '../src/mod.ts';
+
+interface JnDoc {
+  id: PKey<Auto<Numeric<number>>>;
+  any: Json<JsonPure>;
+  maybe: Nullable<Json<JsonPure>>;
+  shaped: Json<{ a: number }>;
+  shapedOrNull: Json<{ a: number } | null>;
+}
+declare const jn: Client<{ doc: ModelEntry<JnDoc> }>;
+void (async () => {
+  await jn.doc.create({
+    data: { any: JsonNull, shaped: { a: 1 }, shapedOrNull: JsonNull },
+  });
+  await jn.doc.create({
+    data: { any: 1, maybe: JsonNull, shaped: { a: 1 }, shapedOrNull: null! },
+  });
+  await jn.doc.create({
+    data: { any: [], maybe: null, shaped: { a: 1 }, shapedOrNull: { a: 2 } },
+  });
+  await jn.doc.create({
+    // @ts-expect-error null is SQL NULL, and the column is NOT NULL
+    data: { any: null, shaped: { a: 1 }, shapedOrNull: JsonNull },
+  });
+  await jn.doc.create({
+    // @ts-expect-error a NOT NULL json column is required, as any other
+    data: { shaped: { a: 1 }, shapedOrNull: JsonNull },
+  });
+  await jn.doc.create({
+    // @ts-expect-error the shape has no document null
+    data: { any: 1, shaped: JsonNull, shapedOrNull: JsonNull },
+  });
+  await jn.doc.update({
+    where: { id: 1 },
+    data: { any: JsonNull, maybe: null },
+  });
+  await jn.doc.update({ where: { id: 1 }, data: { maybe: JsonNull } });
+  // @ts-expect-error null on a NOT NULL json column, in an update too
+  await jn.doc.update({ where: { id: 1 }, data: { any: null } });
+  // @ts-expect-error and JsonNull where the shape has none
+  await jn.doc.update({ where: { id: 1 }, data: { shaped: JsonNull } });
+  // Reads: a JSON null document reads as null, whatever the column.
+  const row = (await jn.doc.findOne({ where: { id: 1 } }))!;
+  type _jn1 = Expect<Eq<typeof row.any, JsonPure>>;
+  type _jn2 = Expect<Eq<typeof row.maybe, JsonPure>>;
+  type _jn3 = Expect<Eq<typeof row.shaped, { a: number }>>;
+  type _jn4 = Expect<Eq<typeof row.shapedOrNull, { a: number } | null>>;
+  await jn.doc.findMany({ where: { any: { isJsonNull: true } } });
+})();
+
+// ---------------------------------------------------------------------------
+// Per-column codecs (B358, specs/extensible-scalars.md "Codec"). An entry
+// narrows a pulled column to `Codec<Name, Carrier, Raw>` through plain
+// `extends`; reads and writes speak the carrier, filters are identity only,
+// and `createClient` requires a `codecs` entry per name, typed over the
+// carrier and the stored form.
+import type { Codec, CodecsConfig, ColumnCodec } from '../src/mod.ts';
+
+interface CdPostBase {
+  id: PKey<Auto<Numeric<number>>>;
+  title: string;
+  tags: string;
+  meta: Nullable<string>;
+  cents: Numeric<number>;
+  doc: Json<JsonPure>;
+}
+class CdMoney {
+  readonly cents: number;
+  constructor(cents: number) {
+    this.cents = cents;
+  }
+}
+interface CdPost extends CdPostBase {
+  tags: Codec<'tagList', string[]>;
+  meta: Nullable<Codec<'simpleJson', { a: number }>>;
+  cents: Codec<'money', CdMoney, Numeric<number>>;
+  doc: Codec<'docBox', { box: JsonPure }, Json<JsonPure>>;
+}
+type CdModels = { post: ModelEntry<CdPost> };
+declare const cd: Client<CdModels>;
+void (async () => {
+  const row = (await cd.post.findOne({ where: { id: 1 } }))!;
+  type _cd1 = Expect<Eq<typeof row.tags, string[]>>;
+  type _cd2 = Expect<Eq<typeof row.meta, { a: number } | null>>;
+  type _cd3 = Expect<Eq<typeof row.cents, CdMoney>>;
+  type _cd4 = Expect<Eq<typeof row.doc, { box: JsonPure }>>;
+  await cd.post.create({
+    data: { title: 'x', tags: ['a'], cents: new CdMoney(5), doc: { box: 1 } },
+  });
+  await cd.post.update({
+    where: { id: 1 },
+    data: { tags: ['b'], meta: null, cents: new CdMoney(1) },
+  });
+  await cd.post.findMany({
+    where: {
+      tags: { eq: ['a'] },
+      meta: { isNull: true },
+      cents: { in: [new CdMoney(1)] },
+    },
+  });
+  // @ts-expect-error identity only: no string operator on the stored text
+  await cd.post.findMany({ where: { tags: { contains: 'a' } } });
+  // @ts-expect-error no sort
+  await cd.post.findMany({ orderBy: { tags: 'asc' } });
+  // @ts-expect-error no numeric op on the stored integer
+  await cd.post.update({ where: { id: 1 }, data: { cents: { increment: 1 } } });
+  // @ts-expect-error no patch on the stored document
+  await cd.post.update({ where: { id: 1 }, data: { doc: { patch: [] } } });
+  // @ts-expect-error no sum
+  await cd.post.aggregate({ _sum: { cents: true } });
+  // @ts-expect-error no min
+  await cd.post.aggregate({ _min: { tags: true } });
+  // @ts-expect-error no group
+  await cd.post.groupBy({ by: ['tags'] });
+  await cd.post.create({
+    // @ts-expect-error the carrier, not the stored form
+    data: { title: 'x', tags: 'a,b', cents: new CdMoney(5), doc: { box: 1 } },
+  });
+})();
+declare const cdMetadata: never;
+const cdCodecs = {
+  tagList: {
+    parse: (text: string) => text.split(','),
+    serialize: (tags: string[]) => tags.join(','),
+  },
+  simpleJson: {
+    parse: (text: string) => JSON.parse(text) as { a: number },
+    serialize: (value: { a: number }) => JSON.stringify(value),
+  },
+  money: {
+    parse: (cents: number) => new CdMoney(cents),
+    serialize: (money: CdMoney) => money.cents,
+  },
+  docBox: {
+    parse: (box: JsonPure) => ({ box }),
+    serialize: (value: { box: JsonPure }) => value.box,
+  },
+};
+type _cd5 = Expect<
+  Eq<CodecsConfig<CdModels>['money'], ColumnCodec<CdMoney, number>>
+>;
+createClient<CdModels>({
+  connection: '',
+  metadata: cdMetadata,
+  codecs: cdCodecs,
+});
+// @ts-expect-error a model with a Codec column needs `codecs`
+createClient<CdModels>({ connection: '', metadata: cdMetadata });
+createClient<CdModels>({
+  connection: '',
+  metadata: cdMetadata,
+  codecs: {
+    ...cdCodecs,
+    // @ts-expect-error parse takes the stored form, a string here
+    tagList: { parse: (n: number) => [String(n)], serialize: () => '' },
+  },
+});

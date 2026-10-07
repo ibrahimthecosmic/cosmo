@@ -354,6 +354,8 @@ class Extractor {
       }
 
       const column = this.extractColumn(handle, name, type, nonNull, i18n);
+      const codec = this.codecOf(handle, name, nonNull, column.meta);
+      if (codec !== undefined) column.meta = { ...column.meta, codec };
       columns[name] = column.meta;
 
       if (hasProp(nonNull, '__pKey')) primaryKey.push(name);
@@ -635,7 +637,11 @@ class Extractor {
   ): Record<string, 'A' | 'B' | 'C' | 'D'> | undefined {
     const declared = this.typeOfSymbol(prop);
     const args = declared.aliasTypeArguments;
-    if (declared.aliasSymbol?.getName() !== 'TsVector' || args === undefined) {
+    // `TsVector<Model>` names no weights (B355): pull's parse, if any.
+    if (
+      declared.aliasSymbol?.getName() !== 'TsVector' || args === undefined ||
+      args.length < 2 || (args[1].flags & ts.TypeFlags.Never) !== 0
+    ) {
       return undefined;
     }
     const weights: Record<string, 'A' | 'B' | 'C' | 'D'> = {};
@@ -687,6 +693,43 @@ class Extractor {
       if (type !== undefined && type.isNumberLiteral()) return type.value;
     }
     return undefined;
+  }
+
+  /** `Codec<'tagList', …>`'s name (B358), or undefined on a column without
+   * one. Refused where the stored value is what cosmo itself reads: row
+   * identity, a value cosmo maintains, a geometry it builds, a Custom
+   * column that has no stored value. */
+  private codecOf(
+    handle: ModelHandle,
+    name: string,
+    nonNull: ts.Type,
+    meta: ColumnMeta,
+  ): string | undefined {
+    if (!hasProp(nonNull, '__codec')) return undefined;
+    const at = `cosmo: ${handle.key}.${name}`;
+    const type = this.propType(nonNull, '__codecName');
+    if (type === undefined || !type.isStringLiteral() || type.value === '') {
+      throw new CliError(
+        `${at}: a Codec is named by a string literal — Codec<'tagList', string[]> (specs/extensible-scalars.md)`,
+      );
+    }
+    const refused = meta.custom !== undefined
+      ? 'a Custom / CustomSql column has no stored value to decode'
+      : meta.decode === 'geometry' || meta.decode === 'geography'
+      ? 'a geometry is built from GeoJSON by cosmo itself'
+      : hasProp(nonNull, '__pKey')
+      ? 'a primary key is row identity, compared as stored'
+      : ['__tenant', '__deletedAt', '__updatedAt', '__version'].some((tag) =>
+          hasProp(nonNull, tag)
+        )
+      ? 'cosmo maintains this column and reads it as stored'
+      : undefined;
+    if (refused !== undefined) {
+      throw new CliError(
+        `${at}: cannot be a Codec column — ${refused} (specs/extensible-scalars.md)`,
+      );
+    }
+    return type.value;
   }
 
   /** `Vector<3>`'s dimensions off the tag, when literal. */

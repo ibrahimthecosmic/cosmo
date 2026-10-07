@@ -4,6 +4,7 @@
 // exists so `run`'s client parameter is inferred instead of annotated.
 import type {
   Client,
+  CodecsOption,
   CustomOption,
   LangConfig,
   ModelsCombined,
@@ -22,6 +23,7 @@ export type SeedClientOptions<
 > =
   & Omit<ClientOptionsBase<M, L>, 'connection' | 'metadata'>
   & ScalarsOption<M>
+  & CodecsOption<M>
   & CustomOption<M>;
 
 /** A seed module's default export, object form. */

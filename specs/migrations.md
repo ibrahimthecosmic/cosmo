@@ -112,10 +112,12 @@ no config and no flags the defaults above apply against `$DATABASE_URL`.
   a leading U+FEFF dropped (git's autocrlf and an editor's BOM must not flip a
   checksum — B348), hex-encoded. A ledger row recorded before B348 over a file
   with a BOM holds the hash with it (`split.ts#legacyChecksum`); it counts as
-  applied — whether the file kept the BOM or lost it — and the row is
-  re-recorded under the current checksum without a message (not on `--dry-run`).
-  `cosmo.json`, the introspection cache and the artifact are read past a BOM as
-  well.
+  applied — whether the file kept the BOM or lost it — and the row stays as
+  written: rewritten under the current checksum, it read as a modification to
+  every older cosmo still migrating the database (a rolled-back deploy, a second
+  service; B356). A rename (B293) matches either hash. Only `--repair`
+  re-records a checksum. `cosmo.json`, the introspection cache and the artifact
+  are read past a BOM as well.
 
 ### Ledger
 
