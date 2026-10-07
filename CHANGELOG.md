@@ -160,6 +160,13 @@ refused (B359). `pull` refuses to replace a cache a newer cosmo wrote unless
 
 ### Fixed
 
+- **`patch` on an unnarrowed json column was TS2589** (B364): on
+  `Json<JsonPure>`, what `pull` emits for every json column, any `update` with
+  `{ patch: [...] }` failed to compile. Under an unnarrowed document (or a
+  `JsonPure` key inside a narrowed shape) a patch takes any dotted path or
+  non-empty segment list and any JSON value. Such a column's whole-document
+  write no longer accepts a top-level `patch` key, which the runtime reads as
+  the op (and `create` refuses).
 - **`null` in a unique selector** (B353): `update` / `delete` blamed a dropped
   constraint, `upsert` updated one of the NULL rows, and `connect` leaked the
   driver's "more than one row returned by a subquery" or connected to the one

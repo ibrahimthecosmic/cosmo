@@ -32,6 +32,8 @@
 //     an `_avg` with an owner `$ref` and a `_max` with a rows clause.
 //   - **B103** (their projection): "an include with relation aggregates" —
 //     an `_avg` and a `_max` with a rows clause, one value read back.
+//   - **B364** (patching an unnarrowed document): "a patch on an open
+//     document" — `pull`'s `Json<JsonPure>`, which was TS2589.
 //
 // Run it with `deno task bench:types`. `--tables=N --translated=T
 // [--enums=E]` measures
@@ -92,6 +94,7 @@ const STEPS = [
   'a where with list references',
   'a where with relation aggregates',
   'an include with relation aggregates',
+  'a patch on an open document',
 ] as const;
 type Step = typeof STEPS[number];
 
@@ -339,6 +342,14 @@ function consumerFile(step: Step, source = COSMO): string {
       'export const latest = projected.then((rows) => rows[0]._max.Children.createdAt);',
     );
   }
+  if (at >= 12) {
+    out.push(
+      `export const patched = client.${key(4)}.update({`,
+      '  where: { id: 1 },',
+      "  data: { meta: { patch: [{ path: '.a.b', value: 1 }, { path: ['c', 0], value: { d: null } }] } },",
+      '});',
+    );
+  }
   return out.join('\n') + '\n';
 }
 
@@ -506,6 +517,11 @@ const GATES: {
       // reading a field of the intersection an include result was cost the
       // rest.
       'an include with relation aggregates': 10_000,
+      // B364 — two patches on a `Json<JsonPure>` column, which was TS2589:
+      // 15.2K at its first measurement (2026-10-07). The update payload over
+      // the column is most of it — a whole-document write in its place is
+      // 10.5K — and the patch list ~4.7K.
+      'a patch on an open document': 16_800,
     },
   },
   {

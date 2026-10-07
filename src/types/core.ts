@@ -951,12 +951,24 @@ export type JsonShape<Shape extends JsonPure> = Unwrap<Shape> extends
   infer Stripped extends JsonPure ? Stripped
   : Shape;
 
+/** A Json column's whole document in a write payload. A top-level `patch`
+ * key is the update op form at run time (`Json<T>` refuses a shape that
+ * declares one), so an open object — a string index: `JsonPure`'s own, a
+ * `Record` — cannot take it either: `{ patch: [...] }` on a `Json<JsonPure>`
+ * column was a whole document to the types and an op to the runtime (B364).
+ * @internal */
+export type JsonDocument<Shape> = Shape extends unknown
+  ? string extends keyof Shape ? Shape & { patch?: never } : Shape
+  : never;
+
 /** A column's value in a write payload: `Unwrap`'s, but a Json shape's
  * document `null` is the `JsonNull` sentinel (B360) — a bare `null` writes
- * SQL NULL, which only a `Nullable` column takes.
+ * SQL NULL, which only a `Nullable` column takes — and its document is a
+ * `JsonDocument`.
  * @internal */
 export type WriteValue<T> = T extends CodecTag ? Unwrap<T>
   : T extends JsonNullTag ? typeof JsonNull
+  : T extends JsonTag ? JsonDocument<Unwrap<T>>
   : Unwrap<T>;
 
 /** `UnwrapModel` for a payload's scalar part (`WriteValue` per key).
