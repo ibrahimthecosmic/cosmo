@@ -135,15 +135,18 @@ const total = await client.$transaction(async (tx) => {
 ```
 
 `retry: true` means ten attempts (the first plus nine more), retried on a
-`ConcurrencyError` and nothing else, waiting a random time before each retry
-that grows with the attempt: anywhere up to `min(1000, 10 · 2^attempt)` ms — 20
-ms after the first failure, 40 ms after the second, up to a second. The wait
-matters once more than two transactions compete: the losers of one round would
-otherwise restart together and collide again. Twenty serializable transactions
-counting and then inserting on one hot spot lost 16 of 20 with three immediate
-attempts, half with ten immediate ones, and none with the default; forty lost
-none either. The object form sets any of the three, and takes the defaults for
-the rest:
+`ConcurrencyError` — or on a `ConnectionError` whose `retryable` is true: the
+connection was lost (a failover, a terminated backend, an idle-transaction
+timeout) before `COMMIT` was sent, so the server rolled the transaction back for
+certain ([errors](errors.md#when-the-connection-fails)) — waiting a random time
+before each retry that grows with the attempt: anywhere up to
+`min(1000, 10 · 2^attempt)` ms — 20 ms after the first failure, 40 ms after the
+second, up to a second. The wait matters once more than two transactions
+compete: the losers of one round would otherwise restart together and collide
+again. Twenty serializable transactions counting and then inserting on one hot
+spot lost 16 of 20 with three immediate attempts, half with ten immediate ones,
+and none with the default; forty lost none either. The object form sets any of
+the three, and takes the defaults for the rest:
 
 ```ts
 await client.$transaction(async (tx) => {

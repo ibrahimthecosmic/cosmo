@@ -1,0 +1,90 @@
+{
+  "cacheVersion": 3,
+  "enums": {},
+  "models": {
+    "AuthorsBase": {
+      "name": "Authors",
+      "table": "authors",
+      "schema": "public",
+      "kind": "table",
+      "replicaIdentity": "default",
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "auto": true
+        },
+        "name": {
+          "column": "name",
+          "pgType": "text",
+          "decode": "string"
+        },
+        "email": {
+          "column": "email",
+          "pgType": "text",
+          "decode": "string"
+        }
+      },
+      "primaryKey": ["id"],
+      "uniques": {
+        "email": ["email"]
+      },
+      "relations": {
+        "Posts": {
+          "kind": "hasMany",
+          "target": "PostsBase",
+          "pairs": [["id", "authorId"]]
+        }
+      }
+    },
+    "PostsBase": {
+      "name": "Posts",
+      "table": "posts",
+      "schema": "public",
+      "kind": "table",
+      "replicaIdentity": "default",
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "auto": true
+        },
+        "authorId": {
+          "column": "author_id",
+          "pgType": "integer",
+          "decode": "number"
+        },
+        "title": {
+          "column": "title",
+          "pgType": "text",
+          "decode": "string"
+        },
+        "body": {
+          "column": "body",
+          "pgType": "text",
+          "decode": "string"
+        },
+        "titleLength": {
+          "column": "title_length",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": true,
+          "auto": true,
+          "generated": true
+        }
+      },
+      "primaryKey": ["id"],
+      "uniques": {},
+      "relations": {
+        "Author": {
+          "kind": "belongsTo",
+          "target": "AuthorsBase",
+          "pairs": [["authorId", "id"]],
+          "onDelete": "cascade"
+        }
+      }
+    }
+  }
+}

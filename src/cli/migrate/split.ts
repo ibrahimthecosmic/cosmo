@@ -7,6 +7,7 @@
 // always names the statement and the splitter is exercised by every
 // migration a project ever writes.
 import { createHash } from 'node:crypto';
+import { withoutBom } from '../json.ts';
 
 export interface Statement {
   /** The statement text, trimmed, without its terminating `;`. */
@@ -360,10 +361,21 @@ export function isCopyFromStdin(text: string): boolean {
   return /^\s*copy\b[\s\S]*\bfrom\s+stdin\b/i.test(stripLeadingComments(text));
 }
 
-/** sha256 hex over the text with `\r\n` normalized to `\n`, so git's autocrlf
- * cannot flip an applied file's checksum (specs/migrations.md "Files"). */
+/** sha256 hex over the text with `\r\n` normalized to `\n` and a leading
+ * byte-order mark dropped, so neither git's autocrlf nor an editor's BOM
+ * can flip an applied file's checksum (specs/migrations.md "Files", B348). */
 export function checksum(source: string): string {
-  return createHash('sha256').update(source.replaceAll('\r\n', '\n')).digest(
-    'hex',
-  );
+  return sha256(withoutBom(source).replaceAll('\r\n', '\n'));
+}
+
+/** The checksum a ledger row recorded before B348 holds for the same file
+ * when it applied with a BOM: the text hashed with it — whether the file
+ * still has the BOM or has since lost it. A row matching only this is the
+ * same file, re-recorded under `checksum`. */
+export function legacyChecksum(source: string): string {
+  return sha256(`\ufeff${withoutBom(source).replaceAll('\r\n', '\n')}`);
+}
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
 }

@@ -230,6 +230,7 @@ const named = createClient({
     // code: 'read-cache-disabled' | 'replica-identity-drift' | 'membership-cap'
     //     | 'unheard-live-error' | 'open-transactions' | 'relay-matching-declined'
     //     | 'replica-diverged' | 'missing-translation'
+    //     | 'unpublished-generated-columns'
     // message: the line the default prints; client: 'orders'; error, when one caused it
     console.warn(
       JSON.stringify({ code: warning.code, client: warning.client }),

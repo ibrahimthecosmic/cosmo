@@ -493,15 +493,19 @@ export function colRef(
     // read set is already every column (above).
     const bound = expressionArgs(ctx, expression.pure === true, args, argsAt);
     try {
-      return userFragment(
-        ctx.sql,
-        expression.sql(
+      // Parenthesised (B341): a cast or operator after the expression
+      // bound to its last operand — `a + b * c::text`.
+      return ctx.sql`(${
+        userFragment(
           ctx.sql,
-          bound,
-          (column: string) => colRef(ctx, scope, column),
-        ),
-        `CustomSql column ${scope.model.key}.${prop}`,
-      );
+          expression.sql(
+            ctx.sql,
+            bound,
+            (column: string) => colRef(ctx, scope, column),
+          ),
+          `CustomSql column ${scope.model.key}.${prop}`,
+        )
+      })`;
     } catch (error) {
       if (args !== undefined || error instanceof CosmoError) throw error;
       // A column declared with arguments, read where none can be passed

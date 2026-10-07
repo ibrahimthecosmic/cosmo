@@ -176,6 +176,7 @@ export async function runStatement<T extends unknown[]>(
     error = connectionLost(
       remap?.(raised) ?? mapError(core.schema, raised, op.model),
       op,
+      core.ended !== undefined,
     );
     if (core.ended !== undefined) {
       error = aborted(core.ended, error);
@@ -215,8 +216,14 @@ export async function runStatement<T extends unknown[]>(
 
 /** A connection failure in cosmo's words (B298, specs/errors.md
  * "Connection failures"): built here, inside the caller's await, so its
- * stack carries the call site, and named for the statement it cost. */
-function connectionLost(error: unknown, op: Op): unknown {
+ * stack carries the call site, and named for the statement it cost. Inside
+ * a transaction (`inTransaction`) the server rolled it back, certainly —
+ * nothing reached COMMIT through a statement — so it is retryable (B343). */
+function connectionLost(
+  error: unknown,
+  op: Op,
+  inTransaction: boolean,
+): unknown {
   if (error instanceof CosmoError || !isConnectionError(error)) return error;
   const raised = error as Error & { code?: unknown };
   // Every shape isConnectionError admits carries a string code: Node stamps
@@ -227,8 +234,9 @@ function connectionLost(error: unknown, op: Op): unknown {
     model: op.model,
     message: `cosmo: ${op.model}.${op.verb}: the connection failed — ${
       raised.message || code
-    } (${code})`,
+    } (${code})${inTransaction ? ' — the transaction rolled back' : ''}`,
     cause: raised,
+    retryable: inTransaction,
   });
 }
 
@@ -257,6 +265,9 @@ export interface Ended {
    * first — after a savepoint rolled back past one failure, the next abort
    * is the next failure's. */
   failure?: { error: unknown; op: Op };
+  /** The connection loss that ended the transaction before COMMIT (B343),
+   * for the refusal a statement still in its callback meets. */
+  lost?: ConnectionError;
 }
 
 /** A 25P02 in cosmo's words (B224): which statement aborted the
@@ -299,6 +310,17 @@ export function endedAs(ended: Ended | undefined): string | undefined {
 function refuseEnded(core: ClientCore): void {
   const reason = endedAs(core.ended);
   if (reason === undefined) return;
+  const lost = core.ended!.lost;
+  if (lost !== undefined) {
+    // The server ended it while the callback still ran (B343): the query
+    // was awaited inside, and "await it inside" would be the wrong advice.
+    throw new CosmoError({
+      reason: 'invalid-state',
+      message:
+        `cosmo: this query's $transaction lost its connection (${lost.code}) — the transaction rolled back; \`retry: true\` runs the callback again (specs/transactions.md)`,
+      cause: lost,
+    });
+  }
   throw new CosmoError({
     reason: 'invalid-state',
     message:

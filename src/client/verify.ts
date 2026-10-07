@@ -311,23 +311,99 @@ async function readCatalog(
 export async function verifySchema(
   sql: Sql,
   schema: RuntimeSchema,
+  publication: string,
 ): Promise<void> {
   const expectations = expectationsOf(schema);
   const casts = castsOf(expectations);
   const enums = enumsOf(schema);
-  const [rows, settings, unresolved, labels] = await Promise.all([
+  const [rows, settings, unresolved, labels, unwritable] = await Promise.all([
     readCatalog(sql, expectations),
     readSettings(sql),
     readUnresolved(sql, [...casts.keys()]),
     readEnums(sql, enums),
+    unpublishedGenerated(sql, schema, publication),
   ]);
   const differences = [
     ...diff(expectations, rows),
     ...enumDiff(enums, labels),
     ...unresolved.map((cast) => unresolvedDifference(cast, casts.get(cast)!)),
     ...settingsDifferences(settings),
+    ...unwritable,
   ];
   if (differences.length > 0) throw new SchemaMismatchError({ differences });
+}
+
+/** The model tables Postgres refuses every UPDATE and DELETE on (B345), as
+ * `replication` differences: REPLICA IDENTITY FULL holds every column, and
+ * from 18 a table whose identity holds a generated column a publication
+ * covering it does not publish is refused (`42P10`) — a stored one under
+ * `publish_generated_columns = none`, a virtual one always. A database
+ * `subscription-setup` set up on 17 or older and then moved to 18 by dump and
+ * restore or `pg_upgrade` lands exactly there: its publication's definition
+ * has no `publish_generated_columns`, so it is `none`. Asked of `publication`
+ * alone, the one `subscription-setup` manages; on 17 and older the catalog
+ * has neither the option nor a virtual column, and nothing is reported. */
+export async function unpublishedGenerated(
+  sql: Sql,
+  schema: RuntimeSchema,
+  publication: string,
+): Promise<SchemaDifference[]> {
+  const models = Object.values(schema.models);
+  const rows = await sql<
+    { schema: string; table: string; stored: string[]; virtual: string[] }[]
+  >`
+    select n.nspname as "schema", c.relname as "table",
+      array(
+        select a.attname::text from pg_catalog.pg_attribute a
+        where a.attrelid = c.oid and a.attgenerated = 's'
+          and not a.attisdropped
+          and to_jsonb(p) ->> 'pubgencols' = 'n'
+        order by a.attnum
+      ) as "stored",
+      array(
+        select a.attname::text from pg_catalog.pg_attribute a
+        where a.attrelid = c.oid and a.attgenerated = 'v'
+          and not a.attisdropped
+        order by a.attnum
+      ) as "virtual"
+    from pg_catalog.pg_publication p
+      cross join unnest(
+        ${models.map((model) => model.meta.schema)}::text[],
+        ${models.map((model) => model.meta.table)}::text[]
+      ) as k(s, t)
+      join pg_catalog.pg_class c
+        on c.oid = to_regclass(format('%I.%I', k.s, k.t))
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+    where p.pubname = ${publication}
+      and c.relreplident = 'f'
+      and (p.pubupdate or p.pubdelete)
+      and (p.puballtables or exists (
+        select from pg_catalog.pg_get_publication_tables(p.pubname::text) g
+        where g.relid = c.oid
+          or g.relid in (select relid from pg_partition_ancestors(c.oid))
+      ))
+  `;
+  const byTable = new Map(
+    models.map((model) => [`${model.meta.schema}.${model.meta.table}`, model]),
+  );
+  return rows.filter((row) => row.stored.length + row.virtual.length > 0)
+    .map((row) => {
+      const relation = `${row.schema}.${row.table}`;
+      const fix = row.virtual.length > 0
+        ? `virtual generated columns (${
+          row.virtual.join(', ')
+        }), which no publication can carry — give it the default replica identity`
+        : `generated columns (${
+          row.stored.join(', ')
+        }) publication "${publication}" does not publish — run \`cosmo subscription-setup\`, which sets publish_generated_columns = stored`;
+      return {
+        kind: 'replication' as const,
+        model: byTable.get(relation)!.key,
+        relation,
+        message:
+          `${relation}: Postgres refuses every UPDATE and DELETE on it — its REPLICA IDENTITY FULL holds ${fix} (docs/deployment.md "Moving to a new Postgres major")`,
+      };
+    });
 }
 
 /** One enum the artifact decodes a column through, with the first column
@@ -532,10 +608,11 @@ export interface Verification {
 export function startVerification(
   sql: Sql,
   schema: RuntimeSchema,
+  publication: string,
 ): Verification {
   const verification: Verification = {
     open: false,
-    ready: verifySchema(sql, schema).catch((error: unknown) => {
+    ready: verifySchema(sql, schema, publication).catch((error: unknown) => {
       if (error instanceof SchemaMismatchError) throw error;
     }).then(() => {
       verification.open = true;

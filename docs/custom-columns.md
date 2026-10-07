@@ -223,8 +223,18 @@ Rules for writing the fragment:
 - Interpolated values are parameters, never string concatenation. Give a
   parameter a type when Postgres cannot infer one (`${asOf}::timestamptz`).
 - Filtering uses the operators of the value type (`NumberOperators` for a
-  `number`, `StringOperators` for a `string`, and so on). An argless expression
-  orders with a plain `'asc'`/`'desc'`.
+  `number`, `StringOperators` for a `string`, and so on), `in` / `notIn`
+  included. An argless expression also takes the plain-value shorthand a column
+  does (`year: 2012` for `{ eq: 2012 }`), and orders with a plain
+  `'asc'`/`'desc'`.
+- The expression is parenthesised wherever cosmo uses it, so an operator
+  expression (`starttime + slots * interval '30 minutes'`) projects, compares
+  and groups as a whole. A filter value is cast to the carrier's type (`text`,
+  `float8`, `int8`, `bool`); a `Date` value is not cast at all: Postgres reads
+  it as the expression's own type, so a `Date` compares as its instant against a
+  `timestamptz`, its UTC wall clock against a naive `timestamp` and its UTC day
+  against a `date` — the way each reads back. A date string is the expression's
+  own parse.
 
 An expression that yields a date is declared `CustomSql<Date>` and reads as a
 `Date` — over a `timestamptz`, a naive `timestamp` (its UTC wall clock, as the
@@ -245,6 +255,29 @@ perDay[0]?.day; // Date
 
 An expression with arguments cannot group (`by` has nowhere to pass them), nor
 can an app resolver's column, which never reaches SQL.
+
+An argless expression aggregates, too: `_sum` and `_avg` take one whose carrier
+is a `number` or a `bigint`, `_min` and `_max` also a `string` or a `Date`, and
+the result is typed like a real column of that carrier — in `aggregate()`,
+`groupBy`, its `having` and its `orderBy`. Revenue per facility, with
+`revenue: CustomSql<number>` configured as `slots * price`:
+
+<!-- docs-check: skip -->
+
+```ts
+const revenue = await client.booking.groupBy({
+  by: ['facilityId'],
+  _sum: { revenue: true },
+  having: { _sum: { revenue: { gt: 1000 } } },
+  orderBy: { _sum: { revenue: 'desc' } },
+});
+revenue[0]?._sum.revenue; // number
+```
+
+A relation aggregate (`_sum` inside an `include`) still takes real columns only.
+An exact sum over a `numeric` expression wants a
+[generated column](generated-columns.md): an expression's carrier is a plain
+`number`, summed as `float8`.
 
 Two costs to know about. A statement that uses a `CustomSql` column **bypasses
 the statement cache** unless the expression is `pure` (below): the fragment is

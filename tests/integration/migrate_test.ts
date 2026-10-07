@@ -5,6 +5,7 @@
 // through a second connection, the pull hand-off (and `--no-pull`), the
 // ledger's exclusion from `pull`, and the config surface.
 import { test } from '../runtime.ts';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -334,6 +335,46 @@ INSERT INTO posts (user_id) SELECT id FROM users;`,
       assert(nothing.code === 0, 'repair with nothing modified');
       assertContains(nothing.out, 'cosmo migrate --repair: no modified files');
     });
+
+    await t.step(
+      'a BOM gained after apply, or a pre-B348 ledger row hashed over one, is not a modification (B348)',
+      async () => {
+        const text = readFileSync(join(migrations, SEED), 'utf8');
+        write(SEED, `\ufeff${text}`);
+        const gained = await runCli([...base, 'status']);
+        assert(gained.code === 0, `a BOM is no modification: ${gained.out}`);
+        // A row an older cosmo recorded while the file had its BOM.
+        const sql = postgres(url, { prepare: false });
+        try {
+          const legacy = createHash('sha256').update(`\ufeff${text}`).digest(
+            'hex',
+          );
+          await sql.unsafe(
+            `UPDATE ${LEDGER} SET checksum = $1 WHERE name = $2`,
+            [legacy, SEED],
+          );
+          const status = await runCli([...base, 'status']);
+          assert(status.code === 0, `the legacy row matches: ${status.out}`);
+          const applied = await runCli([...base, '--no-pull']);
+          assert(applied.code === 0, `migrate: ${applied.err}`);
+          assert(!applied.out.includes(SEED), 'nothing said about it');
+          const [row] = await sql.unsafe(
+            `SELECT checksum FROM ${LEDGER} WHERE name = $1`,
+            [SEED],
+          );
+          assertSame(
+            row.checksum,
+            createHash('sha256').update(text).digest('hex'),
+            're-recorded under the current checksum',
+          );
+        } finally {
+          await sql.end();
+        }
+        write(SEED, text);
+        const lost = await runCli([...base, 'status']);
+        assert(lost.code === 0, `nor is losing it: ${lost.out}`);
+      },
+    );
 
     await t.step(
       'out-of-order pending file: error, status, --allow-out-of-order',

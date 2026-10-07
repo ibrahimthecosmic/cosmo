@@ -119,6 +119,11 @@ bySlug?.title;
 newest?.slug;
 ```
 
+Prisma batches the `findUnique` calls of one tick into one query; cosmo does
+not, so a resolver that calls `findOne` per row is one statement per row. The
+batch is a `findMany` with `in`, usually behind DataLoader
+([Batching point reads](querying.md#batching-point-reads-n1)).
+
 ### Null tests are `isNull`
 
 `where: { publishedAt: null }` and `{ not: null }` are rejected; a null test is
@@ -534,6 +539,7 @@ therefore never executes.
 - Relation mode / emulated foreign keys; cosmo derives relations from real
   foreign keys.
 - Array `orderBy`, `take`/`skip` without a cursor, `cursor` as a filter.
+- Implicit batching of same-tick `findUnique` calls (see above).
 
 ## Not in Prisma
 

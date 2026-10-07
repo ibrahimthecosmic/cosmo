@@ -558,6 +558,33 @@ test('M1 acceptance: fixture round-trip', async (t) => {
       );
     });
 
+    await t.step(
+      'an entry checked out CRLF gets CRLF stubs (B352)',
+      async () => {
+        const db = postgres(url, { prepare: false });
+        try {
+          await db.unsafe(
+            'CREATE TABLE stamps (id serial PRIMARY KEY, label text NOT NULL)',
+          );
+        } finally {
+          await db.end();
+        }
+        writeFileSync(
+          entry,
+          readFileSync(entry, 'utf8').replaceAll('\n', '\r\n'),
+        );
+        const result = await runCli(['pull', ...flags]);
+        assert(result.code === 0, `re-pull failed: ${result.err}`);
+        assertContains(result.out, 'appended 1 entry stub(s)');
+        const text = readFileSync(entry, 'utf8');
+        assertContains(
+          text,
+          'export interface Stamp extends StampsBase {}\r\n',
+        );
+        assert(!/[^\r]\n/.test(text), 'no LF-only line in the file');
+      },
+    );
+
     rmSync(dir, { recursive: true });
   });
 });

@@ -1,0 +1,10 @@
+{
+  "url": "env:COSMO_SMOKE_URL",
+  "models": {
+    "base": "src/models.base.ts",
+    "entry": "src/models.ts"
+  },
+  "metadata": "src/cosmo.metadata.ts",
+  "seed": "src/seed.ts",
+  "import": "../../../../src/mod.ts"
+}

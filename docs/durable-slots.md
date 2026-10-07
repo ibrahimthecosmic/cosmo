@@ -49,7 +49,17 @@ would add nothing) and reused on every later connect and every later process.
 | Stream lost, then reconnected           | Every subscription refreshes    | Only subscriptions the missed transactions affect refresh                   |
 | Process restarts                        | Subscriptions start fresh       | Same, plus a replay of everything committed since the last confirmed commit |
 | Slot dropped or invalidated while away  | n/a (recreated silently)        | Recreated; every subscription refreshes once (history is gone)              |
+| Slot resumed behind what was applied    | n/a                             | Every subscription refreshes once (history was rewound)                     |
 | Client crashes after receiving a commit | Change lost if not yet acted on | Redelivered on the next connect                                             |
+
+A slot can come back **behind** what the client already applied: the database
+was restored from a disk snapshot, or a standby that lagged was promoted with
+its slot. Its history was rewound, and resuming there would freeze every live
+query on rows that no longer exist (the new transactions reuse ids the client
+has already seen). The client compares the slot's position with the last commit
+it applied at every reconnect and resets instead. A reconnect that lands just
+after an acknowledgement the server never received reads the same way and costs
+one refresh.
 
 Delivery becomes **at-least-once**. A transaction is acknowledged to the server
 only after its stale marks are placed, in commit order, so a crash between

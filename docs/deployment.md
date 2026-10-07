@@ -71,7 +71,7 @@ spelling. `pnpm add postgres` installs upstream instead, which `createClient`
 refuses by name:
 
 ```sh
-pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.14'
+pnpm add 'postgres@github:ibrahimthecosmic/postgres#v3.8.15'
 ```
 
 <!-- docs-check: no-run -->
@@ -144,6 +144,25 @@ fix, and counts in `$metrics().live.setupFailures`; once the setting or grant is
 fixed, the stream comes up and the live queries catch up without a restart. A
 live query with no `error` listener prints its first error, so a missing
 listener does not hide a broken stream ([Live queries](live-queries.md)).
+
+## Moving to a new Postgres major
+
+A dump and restore, or `pg_upgrade`, carries the database's tables, its
+publication and — `pg_upgrade` from 17 on only — its logical replication slots.
+Two things then need a hand:
+
+- **Re-run `cosmo subscription-setup` on the new server.** A publication made on
+  17 or older has no `publish_generated_columns` in its definition, so on 18 it
+  is `none` — and from 18 Postgres refuses every `UPDATE` and `DELETE` on a
+  table whose `REPLICA IDENTITY FULL` holds a generated column the publication
+  does not publish (`42P10`). `subscription-setup` sets it to `stored`.
+  `$verify()` reports such a table as a `replication` difference, and the live
+  engine warns about it at start (`unpublished-generated-columns`), each naming
+  the command.
+- **Expect durable slots to start over** when they did not survive: a dump never
+  carries them, `pg_upgrade` only from 17. The client recreates its slot, and
+  every live query refreshes once, as after any lost slot
+  ([Durable slots](durable-slots.md)).
 
 ## Two apps, one database
 

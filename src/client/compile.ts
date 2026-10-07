@@ -40,6 +40,7 @@ import {
   defaultProjected,
   relationOf,
   type RuntimeModel,
+  type RuntimeSchema,
 } from './schema.ts';
 import {
   aggregateExpr,
@@ -136,10 +137,11 @@ function plainObject(value: unknown): boolean {
     !(value instanceof Date) && !(value instanceof Uint8Array);
 }
 
-/** Every value in `select` / `include` is `true` or an argument object —
- * nothing else. `select: { id: false }` is Prisma's own idiom for "leave
- * this out" and used to *select* the column, as did `5`, `'yes'` and `{}`;
- * `include: { posts: false }` embedded the relation. */
+/** Every value in `select` / `include` is `true` or an argument object by
+ * the time it is compiled — `false` was dropped at intake
+ * (`withoutUnselected`). `select: { id: false }`, Prisma's own idiom for
+ * "leave this out", used to *select* the column, as did `5`, `'yes'` and
+ * `{}`; `include: { posts: false }` embedded the relation. */
 function selectionValue(
   model: RuntimeModel,
   value: unknown,
@@ -150,10 +152,62 @@ function selectionValue(
     reason: 'invalid-query',
     message: `cosmo: ${model.key}: \`${
       showPath(at)
-    }\` must be true or an argument object, got ${
+    }\` must be true, false or an argument object, got ${
       showValue(value)
-    } — a selection picks, it does not toggle (specs/query-compilation.md)`,
+    } (specs/query-compilation.md)`,
   });
+}
+
+/** A query with every `false` in its `select` / `include` dropped, down
+ * every relation level (B342): `false` leaves the key out, so
+ * `select: { body: wantBody }` is the conditional pick the types offer —
+ * `boolean` there types the key optional in the row. Run once at intake,
+ * so nothing past it (the compile, the share scope, the footprint, a
+ * read-back) sees one; a misspelt key is still refused. A query with none
+ * comes back as it was. */
+export function withoutUnselected(
+  schema: RuntimeSchema,
+  model: RuntimeModel,
+  query: Rec,
+): Rec {
+  let out: Rec | undefined;
+  for (const key of ['select', 'include']) {
+    const projection = query[key];
+    if (!plainObject(projection)) continue;
+    const pruned = unselected(schema, model, projection as Rec, key);
+    if (pruned !== projection) (out ??= { ...query })[key] = pruned;
+  }
+  return out ?? query;
+}
+
+function unselected(
+  schema: RuntimeSchema,
+  model: RuntimeModel,
+  projection: Rec,
+  key: string,
+): Rec {
+  let out: Rec | undefined;
+  for (const [prop, value] of Object.entries(projection)) {
+    const relation = model.meta.relations[prop];
+    if (value === false) {
+      if (
+        relation === undefined && prop !== '_count' &&
+        !PROJECTION_AGGREGATES.has(prop)
+      ) {
+        (key === 'include' ? relationOf : columnOf)(model, prop);
+      }
+      out ??= { ...projection };
+      delete out[prop];
+    } else if (relation !== undefined && plainObject(value)) {
+      const nested = withoutUnselected(
+        schema,
+        schema.models[relation.target],
+        value as Rec,
+      );
+      if (nested !== value) (out ??= { ...projection })[prop] = nested;
+    }
+  }
+  return out ?? projection;
 }
 
 /** A relation argument's keys, against the fixed set its kind takes. An

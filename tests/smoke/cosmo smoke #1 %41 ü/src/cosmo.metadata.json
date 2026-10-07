@@ -1,0 +1,109 @@
+{
+  "version": 4,
+  "generatedBy": "0.16.0",
+  "sourceHash": "ec6b868de7a29710e54fd1c20a8029564aecb564fbba0ea39ab8b88023f40ba6",
+  "models": {
+    "author": {
+      "table": "authors",
+      "schema": "public",
+      "kind": "table",
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "name": {
+          "column": "name",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "email": {
+          "column": "email",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        }
+      },
+      "primaryKey": ["id"],
+      "uniques": {
+        "email": ["email"]
+      },
+      "relations": {
+        "Posts": {
+          "kind": "hasMany",
+          "target": "post",
+          "pairs": [["id", "authorId"]]
+        }
+      },
+      "replicaIdentity": "default"
+    },
+    "post": {
+      "table": "posts",
+      "schema": "public",
+      "kind": "table",
+      "columns": {
+        "id": {
+          "column": "id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": true,
+          "generated": false
+        },
+        "authorId": {
+          "column": "author_id",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "title": {
+          "column": "title",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "body": {
+          "column": "body",
+          "pgType": "text",
+          "decode": "string",
+          "nullable": false,
+          "auto": false,
+          "generated": false
+        },
+        "titleLength": {
+          "column": "title_length",
+          "pgType": "integer",
+          "decode": "number",
+          "nullable": true,
+          "auto": true,
+          "generated": true
+        }
+      },
+      "primaryKey": ["id"],
+      "uniques": {},
+      "relations": {
+        "Author": {
+          "kind": "belongsTo",
+          "target": "author",
+          "pairs": [["authorId", "id"]],
+          "onDelete": "cascade"
+        }
+      },
+      "replicaIdentity": "default"
+    }
+  },
+  "enums": {}
+}

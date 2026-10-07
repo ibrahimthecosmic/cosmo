@@ -9,7 +9,7 @@ import type {
 } from '../types/metadata.ts';
 import { CliError } from './config.ts';
 import type { FkAction } from './introspect.ts';
-import { renderJson } from './json.ts';
+import { renderJson, withoutBom } from './json.ts';
 
 export interface CacheColumn {
   column: string;
@@ -122,7 +122,7 @@ export function renderCache(cache: PullCache): string {
  * flags come back `false`, so no reader sees the difference. */
 export function parseCache(text: string, path: string): PullCache {
   const parsed = JSON.parse(
-    text,
+    withoutBom(text),
     (_key, value) =>
       typeof value === 'object' && value !== null && !Array.isArray(value)
         ? Object.assign(Object.create(null), value)

@@ -55,17 +55,17 @@ import type {
 } from './query.ts';
 import type {
   Having,
-  Include,
   OrderByGroupBy,
   PrimaryKeyWhere,
   RawColumnProp,
   Select,
-  SelectScalarFields,
   UniqueWhere,
 } from './inputs.ts';
 import type {
   AggregateResult,
   CursorPaginatedResult,
+  FindManyRow,
+  FindOneRow,
   GroupByResult,
   MutationStream,
   PaginatedResult,
@@ -84,12 +84,21 @@ import type {
 // accepted a non-`by` reference and lost the result type
 // (specs/column-refs.md "Aggregates and counts"). A conditional on `Q` is
 // deferred during inference and resolves after it.
-type HavingByCheck<Model, Q> = Q extends { having: infer H; by: infer By }
-  ? By extends readonly (infer Key)[]
-    ? [H] extends [Having<Model, Key & keyof Model>] ? unknown
-    : { having?: Having<Model, Key & keyof Model> }
-  : unknown
+// An `any` query (B347) is not checked: `any` has every key, and the check
+// over it recursed past TypeScript's depth limit (TS2589).
+type HavingByCheck<Model, Q> = 0 extends 1 & Q ? unknown
+  : Q extends { having: infer H; by: infer By }
+    ? By extends readonly (infer Key)[]
+      ? [H] extends [Having<Model, Key & keyof Model>] ? unknown
+      : { having?: Having<Model, Key & keyof Model> }
+    : unknown
   : unknown;
+
+// A groupBy's `orderBy` against the query's actual `by` columns; none for an
+// `any` query (HavingByCheck).
+type GroupOrderCheck<Model, Q extends { by: readonly unknown[] }> = 0 extends
+  1 & Q ? unknown
+  : { orderBy?: OrderByGroupBy<Model, Q['by'][number] & keyof Model> };
 
 // An aggregate() names at least one block (B338): one with none has no
 // result to return, and the runtime always refused it — `aggregate({})` and
@@ -367,21 +376,15 @@ export type ModelClient<
       (): QueryPromise<Result<Model> | null>;
       <
         Q extends FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>,
-        R =
-          | Result<
-            Model,
-            Q['select'] extends Select<Model> ? Q['select'] : undefined,
-            Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-            Q['include'] extends Include<Model> ? Q['include'] : undefined
-          >
-          | null,
+        R = FindOneRow<Model, Q>,
       >(
         query:
           & Q
           & Strict<Q, FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>>
           & NoInfer<FindOneQuery<Model, Lang, HasI18n> & Lockable<InTx>>,
-      ): Q['subscribe'] extends SubscribeKnob
-        ? Subscription<FindOneQuery<Model, Lang, HasI18n>, R>
+      ): 0 extends 1 & Q ? QueryPromise<R>
+        : Q['subscribe'] extends SubscribeKnob
+          ? Subscription<FindOneQuery<Model, Lang, HasI18n>, R>
         : QueryPromise<R>;
     };
 
@@ -394,19 +397,15 @@ export type ModelClient<
       (): QueryPromise<Result<Model>[]>;
       <
         Q extends FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>,
-        R = Result<
-          Model,
-          Q['select'] extends Select<Model> ? Q['select'] : undefined,
-          Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-          Q['include'] extends Include<Model> ? Q['include'] : undefined
-        >,
+        R = FindManyRow<Model, Q>,
       >(
         query:
           & Q
           & Strict<Q, FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
           & NoInfer<FindManyArgs<Model, Lang, HasI18n> & Lockable<InTx>>
           & CursorlessPaging<Q>,
-      ): Q['stream'] extends StreamKnob ? RowStream<R>
+      ): 0 extends 1 & Q ? QueryPromise<R[]>
+        : Q['stream'] extends StreamKnob ? RowStream<R>
         // The list knob: `{ count: false }` alone shares no key with the
         // plain knob's weak `{ throttle? }`, so it would not match that.
         : Q['subscribe'] extends ListSubscribeKnob ? (
@@ -439,19 +438,16 @@ export type ModelClient<
       (source: RawSource): QueryPromise<Result<Model>[]>;
       <
         Q extends RawQuery<Model, Lang, HasI18n>,
-        R = Result<
-          Model,
-          Q['select'] extends Select<Model> ? Q['select'] : undefined,
-          Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-          Q['include'] extends Include<Model> ? Q['include'] : undefined
-        >,
+        R = FindManyRow<Model, Q>,
       >(
         source: RawSource,
         query:
           & Q
           & Strict<Q, RawQuery<Model, Lang, HasI18n>>
           & NoInfer<RawQuery<Model, Lang, HasI18n>>,
-      ): Q['stream'] extends StreamKnob ? RowStream<R> : QueryPromise<R[]>;
+      ): 0 extends 1 & Q ? QueryPromise<R[]>
+        : Q['stream'] extends StreamKnob ? RowStream<R>
+        : QueryPromise<R[]>;
     };
 
     count: {
@@ -461,8 +457,9 @@ export type ModelClient<
           & Q
           & Strict<Q, CountQuery<Model, Lang, HasI18n>>
           & NoInfer<CountQuery<Model, Lang, HasI18n>>,
-      ): Q['subscribe'] extends SubscribeKnob
-        ? Subscription<CountQuery<Model, Lang, HasI18n>, number>
+      ): 0 extends 1 & Q ? QueryPromise<number>
+        : Q['subscribe'] extends SubscribeKnob
+          ? Subscription<CountQuery<Model, Lang, HasI18n>, number>
         : QueryPromise<number>;
     };
 
@@ -475,8 +472,10 @@ export type ModelClient<
         & AggregateBlockCheck<Q>
         & Strict<Q, AggregateQuery<Model, Lang, HasI18n>>
         & NoInfer<AggregateQuery<Model, Lang, HasI18n>>,
-    ) => Q['subscribe'] extends SubscribeKnob
-      ? Subscription<AggregateQuery<Model, Lang, HasI18n>, R>
+      // deno-lint-ignore no-explicit-any
+    ) => 0 extends 1 & Q ? QueryPromise<any>
+      : Q['subscribe'] extends SubscribeKnob
+        ? Subscription<AggregateQuery<Model, Lang, HasI18n>, R>
       : QueryPromise<R>;
 
     // `having` and `orderBy` are re-checked against the query's actual `by`
@@ -491,13 +490,15 @@ export type ModelClient<
       query:
         & Q
         & HavingByCheck<Model, Q>
-        & { orderBy?: OrderByGroupBy<Model, Q['by'][number]> }
+        & GroupOrderCheck<Model, Q>
         & Strict<Q, GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>>
         & NoInfer<GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>>,
-    ) => Q['subscribe'] extends SubscribeKnob ? PaginatedResult<
-        GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>,
-        GroupByResult<Model, Q>
-      >
+      // deno-lint-ignore no-explicit-any
+    ) => 0 extends 1 & Q ? QueryPromise<any[]>
+      : Q['subscribe'] extends SubscribeKnob ? PaginatedResult<
+          GroupByQuery<Model, GroupByKey<Model>, Lang, HasI18n>,
+          GroupByResult<Model, Q>
+        >
       : QueryPromise<GroupByResult<Model, Q>[]>;
 
     // Mutations (specs/mutations.md): singular forms resolve the projected row
@@ -516,12 +517,7 @@ export type ModelClient<
         & Strict<Q, CreateQuery<Model, Lang, HasI18n>>
         & NoInfer<CreateQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
-      Result<
-        Model,
-        Q['select'] extends Select<Model> ? Q['select'] : undefined,
-        Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-        Q['include'] extends Include<Model> ? Q['include'] : undefined
-      >
+      FindManyRow<Model, Q>
     >;
 
     createMany: <
@@ -537,12 +533,7 @@ export type ModelClient<
         & NoInfer<CreateManyQuery<Model, Lang, HasI18n>>
         & ConflictMode<Q>,
     ) => Q extends { stream: true } ? MutationStream<
-        Result<
-          Model,
-          Q['select'] extends Select<Model> ? Q['select'] : undefined,
-          Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-          Q['include'] extends Include<Model> ? Q['include'] : undefined
-        >
+        FindManyRow<Model, Q>
       >
       : QueryPromise<number>;
 
@@ -558,12 +549,7 @@ export type ModelClient<
         & Strict<Q, UpdateQuery<Model, Lang, HasI18n>>
         & NoInfer<UpdateQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
-      Result<
-        Model,
-        Q['select'] extends Select<Model> ? Q['select'] : undefined,
-        Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-        Q['include'] extends Include<Model> ? Q['include'] : undefined
-      >
+      FindManyRow<Model, Q>
     >;
 
     updateMany: <
@@ -578,12 +564,7 @@ export type ModelClient<
         & Strict<Q, UpdateManyQuery<Model, Lang, HasI18n>>
         & NoInfer<UpdateManyQuery<Model, Lang, HasI18n>>,
     ) => Q extends { stream: true } ? MutationStream<
-        Result<
-          Model,
-          Q['select'] extends Select<Model> ? Q['select'] : undefined,
-          Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-          Q['include'] extends Include<Model> ? Q['include'] : undefined
-        >
+        FindManyRow<Model, Q>
       >
       : QueryPromise<number>;
 
@@ -599,12 +580,7 @@ export type ModelClient<
         & Strict<Q, UpsertQuery<Model, Lang, HasI18n>>
         & NoInfer<UpsertQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
-      Result<
-        Model,
-        Q['select'] extends Select<Model> ? Q['select'] : undefined,
-        Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-        Q['include'] extends Include<Model> ? Q['include'] : undefined
-      >
+      FindManyRow<Model, Q>
     >;
 
     delete: <
@@ -619,12 +595,7 @@ export type ModelClient<
         & Strict<Q, DeleteQuery<Model, Lang, HasI18n>>
         & NoInfer<DeleteQuery<Model, Lang, HasI18n>>,
     ) => QueryPromise<
-      Result<
-        Model,
-        Q['select'] extends Select<Model> ? Q['select'] : undefined,
-        Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-        Q['include'] extends Include<Model> ? Q['include'] : undefined
-      >
+      FindManyRow<Model, Q>
     >;
 
     deleteMany: <
@@ -639,12 +610,7 @@ export type ModelClient<
         & Strict<Q, DeleteManyQuery<Model, Lang, HasI18n>>
         & NoInfer<DeleteManyQuery<Model, Lang, HasI18n>>,
     ) => Q extends { stream: true } ? MutationStream<
-        Result<
-          Model,
-          Q['select'] extends Select<Model> ? Q['select'] : undefined,
-          Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-          Q['include'] extends Include<Model> ? Q['include'] : undefined
-        >
+        FindManyRow<Model, Q>
       >
       : QueryPromise<number>;
   }
@@ -669,12 +635,7 @@ type SoftDeleteClient<Model, Lang extends string, HasI18n extends boolean> =
           & Strict<Q, RestoreQuery<Model, Lang, HasI18n>>
           & NoInfer<RestoreQuery<Model, Lang, HasI18n>>,
       ) => QueryPromise<
-        Result<
-          Model,
-          Q['select'] extends Select<Model> ? Q['select'] : undefined,
-          Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-          Q['include'] extends Include<Model> ? Q['include'] : undefined
-        >
+        FindManyRow<Model, Q>
       >;
 
       restoreMany: <
@@ -689,12 +650,7 @@ type SoftDeleteClient<Model, Lang extends string, HasI18n extends boolean> =
           & Strict<Q, RestoreManyQuery<Model, Lang, HasI18n>>
           & NoInfer<RestoreManyQuery<Model, Lang, HasI18n>>,
       ) => Q extends { stream: true } ? MutationStream<
-          Result<
-            Model,
-            Q['select'] extends Select<Model> ? Q['select'] : undefined,
-            Q['omit'] extends SelectScalarFields<Model> ? Q['omit'] : undefined,
-            Q['include'] extends Include<Model> ? Q['include'] : undefined
-          >
+          FindManyRow<Model, Q>
         >
         : QueryPromise<number>;
     };
@@ -1627,7 +1583,10 @@ export type SchemaDifference = {
    * decodes through differ — `expected` / `actual` list both sides, and
    * `prop` / `column` name the first column that uses it. `nullability`
    * (B215): the database allows NULL in a column the artifact says never
-   * holds one (`'not null'` expected, `'nullable'` actual). */
+   * holds one (`'not null'` expected, `'nullable'` actual). `replication`
+   * (B345): Postgres refuses every UPDATE and DELETE on the table — its
+   * REPLICA IDENTITY FULL holds a generated column the client's publication
+   * does not publish (18+; the message names `cosmo subscription-setup`). */
   kind:
     | 'relation'
     | 'column'
@@ -1635,7 +1594,8 @@ export type SchemaDifference = {
     | 'collation'
     | 'setting'
     | 'enum'
-    | 'nullability';
+    | 'nullability'
+    | 'replication';
   /** The model key whose declaration this is; empty on a `setting`. */
   model: string;
   /** `schema.table` the artifact declares it on — the i18n shadow table for

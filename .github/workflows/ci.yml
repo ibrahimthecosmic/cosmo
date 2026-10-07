@@ -108,6 +108,11 @@ jobs:
       - name: Guides run
         run: deno task check:docs --run
 
+      # The CLI smoke os-smoke.yml runs on macOS and Windows (B352), here
+      # on every push: it fails when its committed artifacts go stale.
+      - name: CLI smoke
+        run: COSMO_SMOKE_ADMIN_URL="$COSMO_TEST_ADMIN_URL" deno run --allow-all tests/smoke/run.ts
+
       - name: Postgres logs on failure
         if: failure() && env.PG_NAME != ''
         run: docker logs "$PG_NAME"

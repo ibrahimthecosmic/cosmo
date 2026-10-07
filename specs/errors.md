@@ -160,15 +160,31 @@ Field rules:
   connection did not: the socket or DNS failed (`ECONNREFUSED`, `ENOTFOUND`,
   `ECONNRESET`, `EPIPE`, …), the driver lost or ended its connection
   (`CONNECTION_CLOSED`, `CONNECTION_ENDED`, `CONNECT_TIMEOUT`), or the server
-  said the node is going (SQLSTATE class `08`, `57P01`–`57P03`) — the shapes
-  `read-replicas.md` fails over on. `code` is what the driver's error carried
-  (the errno, the driver's code or the SQLSTATE), `cause` is that error, and the
-  message names the model and verb:
+  said the node is going (SQLSTATE class `08`, `57P01`–`57P03`) or that it
+  closed the session (`57P05` idle-session timeout, `25P03` idle-in-transaction
+  timeout — B344) — the shapes `read-replicas.md` fails over on. `code` is what
+  the driver's error carried (the errno, the driver's code or the SQLSTATE),
+  `cause` is that error, and the message names the model and verb:
   `cosmo: post.findMany: the connection failed — connect ECONNREFUSED 127.0.0.1:5432 (ECONNREFUSED)`.
   It is built in `runStatement`, inside the caller's await, so its stack carries
   the call site; the driver's error has only `node:net` frames, and an error
-  tracker grouped every outage as one issue with no call site. It is not
-  `retryable`: whether a write that lost its connection committed is unknown.
+  tracker grouped every outage as one issue with no call site. `retryable`
+  (B343) is `false` outside a transaction — whether a write that lost its
+  connection committed is unknown — and `true` inside one whose `COMMIT` was
+  never sent, which the server rolled back for certain: a statement's loss in a
+  transaction, and the transaction's own (`sql.begin` rejecting when its
+  connection closed between statements, mapped in `transaction.ts` rather than
+  passed through raw; a manual transaction's `$rollback`). A loss during
+  `COMMIT` is `retryable: false`, except `25P03`, which the server sends only
+  before a `COMMIT` arrived. A statement the callback still runs after the loss
+  is refused naming it
+  (`lost its connection (57P01) — the transaction
+  rolled back`), not told to
+  "await it inside". A statement answered `57P05` never ran (the server sends it
+  only to an idle session): the driver fork (v3.8.15) sends it again once on a
+  fresh connection, outside a reserved scope, so a process thawed past
+  `idle_session_timeout` does not fail its first read. `25P03` is never re-sent:
+  the transaction it ended is gone.
 - `SchemaDriftError` (`42703`, `42P01`) is the artifact naming something the
   database does not have. So is a `22P02` "invalid input value for enum" whose
   label the artifact's enum lists (B215): renamed or dropped since `generate`,
@@ -328,10 +344,10 @@ Two rules decide which side a case lands on. A value cosmo would have to
 compilation depends on** belongs to cosmo, because compiling it is what breaks:
 `in: 5` never became SQL, it died in `values.map`. And a shape cosmo _can_
 compile into legal SQL that answers a different question than the one asked —
-`select: { id: false }` selecting the column, `updateMany` with no `where`
-rewriting the table, a cursor on a non-key column paging from an arbitrary row —
-is cosmo's to refuse however legal the SQL is, because the database has no way
-to know it was not what the caller meant.
+`select: { id: false }` selecting the column (it leaves it out now, B342),
+`updateMany` with no `where` rewriting the table, a cursor on a non-key column
+paging from an arbitrary row — is cosmo's to refuse however legal the SQL is,
+because the database has no way to know it was not what the caller meant.
 
 Every such message names the model, the path in the query object as the caller
 wrote it (`include.posts.where.title.contains`), and what arrived

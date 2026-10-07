@@ -159,6 +159,24 @@ no extra plumbing. The obligations:
 | Re-establish         | durable   | `true`    | **Nothing.** The gap replays as transactions.                                     |
 | Re-establish         | durable   | `false`   | Mark all stale — the slot was dropped or invalidated while away; history is gone. |
 
+**Rewound history (B340).** The fork's `resumed: true` means the slot existed,
+not that it holds this consumer's history. A database restored from a
+data-directory snapshot (an EBS / ZFS / volume snapshot, a VM image), or a
+failover onto a standby whose synced slot lagged, keeps its system identifier,
+its timeline and its slot — at the older position. Resumed there, every new
+transaction reuses an xid the subscriptions' snapshots already count as visible,
+so each is deduped and every live query freezes on rows that no longer exist
+(measured: an app showing 34 rows against the database's 7, no error, until 37
+more writes pushed xids past the old horizon). So the direct transport keeps the
+end LSN of the newest transaction the engine finished with, and at a resumed
+reconnect compares the slot's confirmed position the fork just read
+(`handle.position`): below it, the stream is reported **not resumed** — every
+registration is marked stale once and refreshes on snapshots of the restored
+database, after which xid dedup is sound again. An ack the server had not
+received when the stream dropped reads the same and costs one refresh: the check
+leans toward resetting, because a missed rewind is wrong data on screen with no
+error. The relay makes the same check on its own reconnect (relay.md).
+
 In-flight buffers are still discarded on stream loss (the iterators reject);
 with a durable slot those transactions were never acked and arrive again whole.
 

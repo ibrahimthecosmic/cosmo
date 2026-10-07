@@ -278,14 +278,15 @@ The client's own warnings (B269) go through one function (`client/warnings.ts`):
 each has a stable `code` (`CosmoWarningCode`: `read-cache-disabled`,
 `replica-identity-drift`, `membership-cap`, `unheard-live-error`,
 `open-transactions`, `relay-matching-declined`, `replica-diverged`,
-`missing-translation` — B339), a `message` — the line the default prints, headed
-`cosmo:` or, on a client created with `name`, `cosmo [<name>]:` — the client's
-`name`, and the `error` behind it when there is one. `onWarning` receives them;
-without it each is one line on stderr (`console.error` for the two that report a
-failure — `unheard-live-error`, `open-transactions` — `console.warn` for the
-rest). The default `onNotice` line carries the same head, and every `QueryEvent`
-carries the name as `client` (`undefined` on an unnamed client). A stream ending
-because `$disconnect` ended it is no fault and raises nothing (B270).
+`missing-translation` — B339, `unpublished-generated-columns` — B345), a
+`message` — the line the default prints, headed `cosmo:` or, on a client created
+with `name`, `cosmo [<name>]:` — the client's `name`, and the `error` behind it
+when there is one. `onWarning` receives them; without it each is one line on
+stderr (`console.error` for the two that report a failure —
+`unheard-live-error`, `open-transactions` — `console.warn` for the rest). The
+default `onNotice` line carries the same head, and every `QueryEvent` carries
+the name as `client` (`undefined` on an unnamed client). A stream ending because
+`$disconnect` ended it is no fault and raises nothing (B270).
 
 ### Implementation shape
 

@@ -233,18 +233,23 @@ export async function pull(options: PullOptions): Promise<void> {
       !new RegExp(`extends\\s+${name}Base\\b`).test(current)
     );
     if (missing.length === 0) return;
+    const appendix = renderEntryAppendix(
+      missing,
+      emitted.kinds,
+      importFrom,
+      names,
+      hiddenVectors(emitted.cache),
+      options.importSource,
+      current,
+    );
+    // In the file's own line ending (B352): an entry checked out CRLF kept
+    // its lines and got LF stubs, mixed endings in one file.
     writeFileSync(
       options.entryPath,
       current +
-        renderEntryAppendix(
-          missing,
-          emitted.kinds,
-          importFrom,
-          names,
-          hiddenVectors(emitted.cache),
-          options.importSource,
-          current,
-        ),
+        (current.includes('\r\n')
+          ? appendix.replaceAll('\n', '\r\n')
+          : appendix),
     );
     options.log(
       `cosmo pull: appended ${missing.length} entry stub(s) → ` +

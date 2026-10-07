@@ -18,6 +18,7 @@ import type { ColumnMeta } from '../types/metadata.ts';
 import type { Ctx } from './context.ts';
 import { INFINITY_TIME, microsOf } from './decode.ts';
 import { typesOf } from './footprint.ts';
+import { isCustomDate } from './qualify.ts';
 
 /** `a number value`, `an enum value`: the family as a message names it. */
 function named(family: string): string {
@@ -236,6 +237,8 @@ const LONE_SURROGATE =
 // ---------------------- zone-free dates (B138) ----------------------
 
 const TEXT_OID = 25;
+/** The pseudo-type `unknown`: Postgres resolves it from the context. */
+export const UNKNOWN_OID = 705;
 
 /** Whether a `date`-family column (or a list of one) stores a wall clock
  * (`date`, naive `timestamp`, a domain over either) rather than an
@@ -342,6 +345,19 @@ export function dateParam(
   ctx: Ctx,
   column: ColumnMeta,
 ): (value: unknown) => unknown {
+  if (isCustomDate(column)) {
+    // A CustomSql expression has no type cosmo knows (B341): `unknown`
+    // has Postgres read the text as the expression's own type, and the
+    // driver, which serializes by the type it was given, sends it as is.
+    // A `Date` is its exact instant — a naive expression takes its UTC
+    // wall clock, a `date` one its UTC day, the decode rule's reading —
+    // and a string is the expression's own parse.
+    return (value) =>
+      ctx.sql.typed(
+        typeof value === 'string' ? value : zonedText(value),
+        UNKNOWN_OID,
+      );
+  }
   if (!isWallClock(ctx, column)) {
     return (value) => ctx.sql.typed(zonedText(value), TEXT_OID);
   }

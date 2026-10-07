@@ -484,6 +484,23 @@ replication connection); on a caller's instance the server's reported values are
 checked around every statement (`settings.ts`), and a non-ISO `DateStyle` or a
 non-`postgres` `IntervalStyle` refuses it (`docs/deployment.md`).
 
+**Writable under the publication (B345, 2026-10-07).** From Postgres 18 a table
+whose replica identity holds a generated column a publication covering it does
+not publish refuses every `UPDATE` and `DELETE` (`42P10`), and
+`REPLICA IDENTITY FULL` holds every column. A database `subscription-setup` set
+up on 17 or older and then moved to 18 — dump and restore, or `pg_upgrade`,
+which carry the publication's definition without `publish_generated_columns` —
+lands there. The check reads the client's publication (`subscribe.publication`,
+else the artifact's) and reports each model table with FULL identity and a
+stored generated column it does not publish, or a virtual one no publication can
+carry, as a `kind: 'replication'` difference naming `cosmo subscription-setup`
+(`verify.ts#unpublishedGenerated`). Like a `setting`, it is a server-side fix: a
+mismatch made only of the two says so in its headline instead of sending the
+reader to pull + generate. The live engine runs the same read beside its stream
+at start and warns (`unpublished-generated-columns`) instead: reads and inserts
+still work. Not a mapping of `42P10`: that SQLSTATE is generic, and only its
+localised DETAIL names this case (message text is not a contract, `errors.md`).
+
 **Cost.** One statement per check, on the primary (a standby is a copy, and DDL
 reaches one through the same WAL): against the 23-relation e2e fixture it
 returns 124 rows, and the comparison is a walk of the artifact. The settings

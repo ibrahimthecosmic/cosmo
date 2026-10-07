@@ -8,6 +8,7 @@ import { getEnv } from '../runtime/env.ts';
 import { nearestName } from '../client/context.ts';
 import { connectionUrlMiss } from '../client/options.ts';
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
+import { withoutBom } from './json.ts';
 
 export interface CosmoConfig {
   /** Connection URL, or `env:<NAME>` indirection. */
@@ -166,7 +167,7 @@ export class UsageError extends CliError {}
 
 function readIfExists(path: string): string | undefined {
   try {
-    return readFileSync(path, 'utf8');
+    return withoutBom(readFileSync(path, 'utf8'));
   } catch {
     return undefined;
   }

@@ -50,6 +50,7 @@ import {
   equalityOperator,
   extensionOperator,
   filterCast,
+  isCustomDate,
   paramCast,
   postgis,
 } from './qualify.ts';
@@ -61,6 +62,7 @@ import {
   isIntegerColumn,
   jsonUnserializable,
   raggedAt,
+  UNKNOWN_OID,
 } from './intake.ts';
 import {
   classOf,
@@ -226,14 +228,22 @@ function anyList(
 ): Term {
   const { sql } = env.ctx;
   if (values.length === 0) return negate ? undefined : FALSE;
-  const cast = sql.unsafe(`::${filterCast(env.ctx, env.column)}[]`);
+  // A CustomSql `Date` list binds as `unknown`, read as an array of the
+  // expression's own type (qualify.ts#isCustomDate).
+  const untyped = isCustomDate(env.column);
+  const cast = untyped
+    ? sql``
+    : sql.unsafe(`::${filterCast(env.ctx, env.column)}[]`);
   const checked = checkedElements(env, env.column.decode, at);
-  const transform = element === undefined
+  const literal = element === undefined
     ? (value: unknown) => arrayLiteral(checked(value))
     : (value: unknown) =>
       arrayLiteral(
         checked(value).map((item, index) => element(item, [...at, index])),
       );
+  const transform = untyped
+    ? (value: unknown) => sql.typed(literal(value), UNKNOWN_OID)
+    : literal;
   const list = sql`${param(env.ctx, at, values, { transform })}${cast}`;
   const eq = sql.unsafe(equalityOperator(env.column, '='));
   return negate
@@ -385,7 +395,8 @@ export function columnValue(
   const column = columnOf(model, prop);
   const env: OpEnv = { ctx, expr: ctx.sql`null`, column, at, model: model.key };
   const operand = valueParam(env, value, at);
-  // A date binds cast already (intake.ts#dateParam).
+  // A date binds cast already (intake.ts#dateParam). A value cursor never
+  // reaches a custom column (compile.ts#valueCursorInput refuses it).
   return column.decode === 'date' && value !== null
     ? operand
     : ctx.sql`(${operand})::${ctx.sql.unsafe(filterCast(ctx, column))}`;
@@ -406,10 +417,15 @@ function valueParam(
   if (column.decode !== 'date') {
     // The fraction check runs on every execution: the statement cache keys
     // every number alike, so a hit binds one no compile has seen.
-    return whole
-      ? param(ctx, at, value, {
+    if (whole) {
+      return param(ctx, at, value, {
         transform: (value) => scalarValue(env, shape(value), at),
-      })
+      });
+    }
+    // A CustomSql number compares as `float8` (B341): left to infer, an
+    // integer expression took `2.5` as integer input and Postgres refused.
+    return column.custom === 'sql' && column.decode === 'number'
+      ? ctx.sql`${param(ctx, at, checked)}::float8`
       : param(ctx, at, checked);
   }
   // A date string's parse is re-checked on every execution, for the same
@@ -420,6 +436,7 @@ function valueParam(
     scalarValue(env, value, at);
     return date(value);
   };
+  if (isCustomDate(column)) return param(ctx, at, checked, { transform });
   return ctx.sql`${param(ctx, at, checked, { transform })}${
     ctx.sql.unsafe(`::${filterCast(ctx, column)}`)
   }`;

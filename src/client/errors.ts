@@ -269,7 +269,7 @@ function mismatchMessage(differences: readonly SchemaDifference[]): string {
   // each such line names its fix, and the headline only sends the reader
   // to pull + generate when something in the schema moved.
   const settingsOnly = differences.every((difference) =>
-    difference.kind === 'setting'
+    difference.kind === 'setting' || difference.kind === 'replication'
   );
   return `cosmo: the database does not match the metadata artifact (${differences.length} difference${
     differences.length === 1 ? '' : 's'
@@ -539,15 +539,24 @@ export class TransactionAbortedError extends DatabaseError {
  * the socket or DNS failed (`ECONNREFUSED`, `ENOTFOUND`, `ECONNRESET`, …),
  * the driver lost or ended its connection (`CONNECTION_CLOSED`,
  * `CONNECTION_ENDED`, `CONNECT_TIMEOUT`), or the server said the node is
- * going (SQLSTATE class 08, `57P01`–`57P03`). `code` is the errno, the
- * driver's code or the SQLSTATE the driver's error carried, and `cause` is
- * that error. Raised where the caller awaited the statement, so its stack
- * names the call site — the driver's own error has only socket frames — and
- * its message names the model and verb. Not retryable as such: whether a
- * write that lost its connection committed is unknown. */
+ * going or closed the session (SQLSTATE class 08, `57P01`–`57P03`, `57P05`
+ * idle-session timeout, `25P03` idle-in-transaction timeout — B344). `code`
+ * is the errno, the driver's code or the SQLSTATE the driver's error
+ * carried, and `cause` is that error. Raised where the caller awaited the
+ * statement, so its stack names the call site — the driver's own error has
+ * only socket frames — and its message names the model and verb.
+ *
+ * `retryable` (B343): whether a write that lost its connection committed is
+ * unknown, so outside a transaction it is `false`. Inside one whose
+ * `COMMIT` was never sent the server rolled it back — certainly — and it is
+ * `true`: the transaction can be run again, and `$transaction`'s `retry`
+ * does. A loss during or after `COMMIT` stays `false`. */
 export class ConnectionError extends DatabaseError {
   override name = 'ConnectionError';
-  constructor(options: DatabaseErrorOptions & { code: string }) {
+  readonly retryable: boolean;
+  constructor(
+    options: DatabaseErrorOptions & { code: string; retryable?: boolean },
+  ) {
     super({
       ...options,
       message: options.message ??
@@ -555,6 +564,7 @@ export class ConnectionError extends DatabaseError {
           options.model ?? 'the database'
         }: the connection failed (${options.code})`,
     });
+    this.retryable = options.retryable ?? false;
   }
 }
 

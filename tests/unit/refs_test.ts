@@ -635,7 +635,7 @@ test('refs: operator logic nests around references; values keep their slots', ()
 test('refs: a CustomSql subject compares its expression', () => {
   assertSql(
     whereSql('person', { rank: { gt: { $ref: 'score' } } }),
-    '"t0"."score" * 2 > "t0"."score"',
+    '("t0"."score" * 2) > "t0"."score"',
     [],
     'CustomSql subject',
   );

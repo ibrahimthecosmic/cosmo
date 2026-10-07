@@ -325,8 +325,20 @@ failed — connect ECONNREFUSED 127.0.0.1:5432 (ECONNREFUSED)`.
 Its stack names the code that awaited the query, which the driver's socket error
 never did, so an error tracker groups an outage by where it hurt.
 
-Whether a write that lost its connection committed is unknown; a
-`ConnectionError` is not `retryable`.
+The server closing a session counts too: `57P05` (`idle_session_timeout`) and
+`25P03` (`idle_in_transaction_session_timeout`) are `ConnectionError`s, and a
+replica that sends one is marked down. A statement answered `57P05` was written
+to a session the server had already ended — a process frozen past the timeout (a
+laptop's sleep, a serverless thaw) — so it never ran, and the driver sends it
+again once on a fresh connection; outside a transaction you never see that one.
+
+Whether a write that lost its connection committed is unknown, so outside a
+transaction a `ConnectionError` is not `retryable`. Inside one whose `COMMIT`
+was never sent it is: the server rolled the transaction back, for certain, and
+`retryable` is `true` — `$transaction`'s `retry` runs the callback again. A loss
+during `COMMIT` stays `retryable: false`. A statement still running in the
+callback after the server ended the transaction is told so: its query
+`lost its connection (57P01) — the transaction rolled back`.
 
 ## What passes through
 
@@ -360,10 +372,10 @@ await client.post.findMany(null);
 // @ts-expect-error
 await client.post.findMany({ wher: { id: 1 } });
 
-// `select: { id: false }` is Prisma's spelling for "leave this out". It used
-// to select the column.
+// A selection value is `true`, `false` or an argument object — `5` used to
+// select the column as `true` would.
 // @ts-expect-error
-await client.post.findMany({ select: { id: false } });
+await client.post.findMany({ select: { id: 5 } });
 
 // `in` takes a list — this died inside cosmo as `values.map is not a
 // function`.

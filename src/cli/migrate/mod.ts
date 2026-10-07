@@ -49,6 +49,7 @@ import {
   identifiers,
   isCopyFromStdin,
   isTransactionControl,
+  legacyChecksum,
   parseDirectives,
   type SplitError,
   splitStatements,
@@ -66,6 +67,9 @@ export interface MigrationFile {
   name: string;
   path: string;
   checksum: string;
+  /** The checksum a ledger row recorded before B348 holds for this file if
+   * it applied with a BOM (split.ts#legacyChecksum). */
+  legacyChecksum: string;
   noTransaction: boolean;
   statements: Statement[];
   /** `-- cosmo: squashes <first> .. <last>` (B216). */
@@ -192,6 +196,7 @@ export function loadMigrationFiles(dir: string): MigrationFile[] {
         name,
         path,
         checksum: checksum(source),
+        legacyChecksum: legacyChecksum(source),
         noTransaction: directives.noTransaction,
         statements,
         ...(directives.squashes === undefined
@@ -248,6 +253,10 @@ export interface Plan {
    * whose checksum is a missing row's, one to one — the usual re-timing of
    * a late-merged migration. Re-recorded under the new name, no SQL run. */
   renamed: { file: MigrationFile; row: LedgerRow }[];
+  /** Applied files whose ledger row holds the legacy checksum (B348): the
+   * same file, hashed with its BOM before a BOM stopped counting. Applied,
+   * and re-recorded under the current checksum without a word. */
+  rechecked: { file: MigrationFile; row: LedgerRow }[];
 }
 
 export function planMigrations(
@@ -271,6 +280,7 @@ export function planMigrations(
     squashed: [],
     partial: [],
     renamed: [],
+    rechecked: [],
   };
   // A checksum names a rename only when exactly one missing row and one
   // unrecorded file carry it: two files with one body (an empty migration)
@@ -318,10 +328,10 @@ export function planMigrations(
       continue;
     }
     if (row !== undefined) {
-      (row.checksum === file.checksum ? plan.applied : plan.modified).push({
-        file,
-        row,
-      });
+      const legacy = row.checksum === file.legacyChecksum;
+      if (legacy) plan.rechecked.push({ file, row });
+      (row.checksum === file.checksum || legacy ? plan.applied : plan.modified)
+        .push({ file, row });
     } else if (newest !== undefined && file.name < newest) {
       plan.outOfOrder.push(file);
     } else {
@@ -535,6 +545,11 @@ export async function applyMigrations(
     result.missing = plan.missing;
     if (plan.renamed.length > 0 && !options.dryRun) {
       await renameRows(session, plan.renamed);
+    }
+    if (!options.dryRun) {
+      for (const { file } of plan.rechecked) {
+        await updateChecksum(sql, ledger, file.name, file.checksum);
+      }
     }
     for (const { file, row } of plan.renamed) {
       result.renamed.push({ from: row.name, to: file.name });

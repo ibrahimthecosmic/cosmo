@@ -966,6 +966,16 @@ export type Models = { user: ModelEntry<User> };
       assertContains(written.out, `1 models → ${mdPath} + ${dataPath}`);
       const current = await runCli([...args, '--check']);
       assert(current.code === 0, `expected current: ${current.out}`);
+      // B346, B348: Git for Windows' CRLF checkout and an editor's BOM are
+      // no change — and a current file is not rewritten over them.
+      for (const path of [mdPath, dataPath]) {
+        writeFileSync(
+          path,
+          `\ufeff${readFileSync(path, 'utf8').replaceAll('\n', '\r\n')}`,
+        );
+      }
+      const crlf = await runCli([...args, '--check']);
+      assert(crlf.code === 0, `CRLF + BOM read as current: ${crlf.out}`);
       // The module only names the data: a current module does not vouch for
       // the file beside it.
       writeFileSync(dataPath, '{}\n');

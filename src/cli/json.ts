@@ -13,6 +13,22 @@
 
 const WIDTH = 80;
 
+/** `text` without a leading UTF-8 byte-order mark (B348): an encoding
+ * marker, not content — PowerShell 5's `Set-Content -Encoding UTF8` and
+ * older Notepad write one, and `JSON.parse` refuses it as an invisible
+ * "Unexpected token". */
+export function withoutBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+/** `text` as the bytes cosmo writes it (B346, B348): no byte-order mark, and
+ * `\n` line endings — Git for Windows checks text out CRLF by default, and a
+ * current artifact must not read as stale for it. The migration checksum
+ * made the same choice (migrate/split.ts#checksum). */
+export function asWritten(text: string): string {
+  return withoutBom(text).replaceAll('\r\n', '\n');
+}
+
 /** `value` as JSON, newline-terminated. Members that are `undefined` are
  * dropped, as `JSON.stringify` drops them. */
 export function renderJson(value: unknown): string {

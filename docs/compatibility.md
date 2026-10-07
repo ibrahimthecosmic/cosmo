@@ -60,6 +60,9 @@ are covered; how the compiler prints it in a hover or an error is not. What a
 row type produces includes its nullability: a to-one relation in a `Result` is
 `| null` exactly where the runtime can return `null` — an optional foreign key,
 a `HasOne`, and a soft-deletable target read without `withDeleted: true` (B332).
+And its optionality: a key the query may leave out — a `boolean` pick, a key a
+conditional spread may drop, every key of a wide `Select<Model>` or
+`Include<Model>` — is optional in the row (B342).
 
 <!-- surface: cosmo types -->
 
@@ -110,9 +113,12 @@ DeltaEvents
 Enum
 EnumMeta
 EnumOperators
+Exact
 FindManyArgs
 FindManyQuery
+FindManyRow
 FindOneQuery
+FindOneRow
 FKey
 Generated
 Geography
@@ -253,12 +259,14 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (161)</summary>
+<summary>The machinery type exports (164)</summary>
 
 <!-- surface: cosmo machinery -->
 
 ```text
 AggArg
+AggCustomSqlKey
+AggNumericFields
 AggSelect
 ArgsCustomSqlKey
 ArmValues
@@ -332,6 +340,7 @@ NoRefs
 NullableKey
 NumericPure
 NumericTag
+OmitFields
 OpaqueCarrier
 OpaqueTag
 OrderByGroupBy
@@ -523,6 +532,11 @@ release of the fork that changes them is a major release of cosmo.
 ### Where it runs
 
 - Node.js ≥ 26, Deno ≥ 2.9; the client on Bun and on workerd.
+- Linux, macOS and Windows, for the CLI and the client. Linux is where the full
+  suite runs; macOS and Windows run the unit suite and a CLI smoke (migrate,
+  pull, generate, `generate --check`, seed, from a path with a space and
+  non-ASCII characters; on Windows with a CRLF checkout) on GitHub's runners.
+  Line endings and a byte-order mark in the files cosmo reads are not content.
 - Postgres ≥ 13.
 - TypeScript 5.9 through 7.x, with `strictNullChecks` (or `strict`) on.
 

@@ -5,10 +5,8 @@ import type {
   ArgsCustomSqlKey,
   CustomKey,
   CustomSqlKey,
-  Decimal,
   DeletedAtKey,
   GeneratedKey,
-  Numeric,
   PKeyKey,
   Refused,
   ScalarKey,
@@ -19,6 +17,7 @@ import type {
   VersionKey,
 } from './core.ts';
 import type {
+  AggNumericFields,
   CreatePayload,
   DeletedFilter,
   HardDelete,
@@ -332,8 +331,9 @@ type AggregateFields<Model> = {
     | true;
   // Decimal joined _avg/_sum (the scalars.md deferral, closed with audit
   // B-7); results keep the exact string carrier — see AggregateResult.
-  _avg?: SelectScalarFields<Model, Numeric | Decimal>;
-  _sum?: SelectScalarFields<Model, Numeric | Decimal>;
+  // Argless numeric CustomSql columns too (B349).
+  _avg?: AggNumericFields<Model>;
+  _sum?: AggNumericFields<Model>;
   // Date joined the pickers (specs/aggregates.md); results are typed from the
   // column, not blanket `number` — see AggregateResult. UUID is excluded
   // (MinMaxFields): Postgres has no min(uuid)/max(uuid).
@@ -710,3 +710,12 @@ export type Strict<Sub, Shape> = NoInfer<
       : UnknownQueryKey<K>;
   }
 >;
+
+/** A generic helper's query parameter (B347): `q: Exact<Q, FindManyQuery<…>>`
+ * with `Q extends FindManyQuery<…>` rejects a key the shape does not know —
+ * at the top level and nested — at the helper's call site, where the
+ * literal is written, as the client's own methods do. TypeScript cannot
+ * prove a type parameter carries no extra keys, so the client cannot take
+ * one; the helper casts once inside and returns `FindManyRow<Model, Q>`
+ * (docs/typing.md "Generic code"). */
+export type Exact<Q, Shape> = Q & Strict<Q, Shape> & NoInfer<Shape>;

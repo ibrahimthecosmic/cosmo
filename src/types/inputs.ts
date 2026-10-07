@@ -315,15 +315,17 @@ export type Select<Model> =
     // select with `true`, args-bearing ones take their args here — `true`
     // alone is rejected, so a required parameter can't be skipped.
     // `NonNullable` rescues nullable custom columns as usual.
+    // `boolean` picks conditionally (B342): `false` leaves the key out, and
+    // a key whose value may be `false` or absent is optional in the row.
     [Key in keyof Model]?: Model[Key] extends TsVectorTag ? never
       : NonNullable<Model[Key]> extends CustomTag<infer A>
-        ? ([A] extends [never] ? true : { args: A })
+        ? ([A] extends [never] ? boolean : { args: A })
       : NonNullable<Model[Key]> extends CustomSqlTag<infer A>
-        ? ([A] extends [never] ? true : { args: A })
-      : Model[Key] extends Scalar ? true
-      : Model[Key] extends Array<infer T> ? NestedManyRead<T, Model> | true
+        ? ([A] extends [never] ? boolean : { args: A })
+      : Model[Key] extends Scalar ? boolean
+      : Model[Key] extends Array<infer T> ? NestedManyRead<T, Model> | boolean
       : NonNullable<Unwrap<Model[Key]>> extends infer Ref
-        ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
+        ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | boolean
       : never;
   }
   & ProjectionAggregates<Model>;
@@ -335,9 +337,9 @@ export type Select<Model> =
 export type Include<Model> =
   & {
     [Key in RelationKey<Model>]?: Model[Key] extends Array<infer T>
-      ? NestedManyRead<T, Model> | true
+      ? NestedManyRead<T, Model> | boolean
       : NonNullable<Unwrap<Model[Key]>> extends infer Ref
-        ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | true
+        ? (SelectOmitInclude<Ref> & DeletedFilter<Ref>) | boolean
       : never;
   }
   & ProjectionAggregates<Model>;
@@ -357,16 +359,46 @@ export type SelectScalarFields<Model, Type = Scalar, Value = true> = Partial<
   >
 >;
 
+/** What `omit` takes: a flag per default-row column — `true` leaves it
+ * out, `false` keeps it, and `boolean` makes it optional in the row (B342).
+ * @internal */
+export type OmitFields<Model> = SelectScalarFields<Model, Scalar, boolean>;
+
+/** The argless CustomSql columns carrying `Type` (B349): an aggregate
+ * picker takes them beside real columns — `_avg` / `_sum` over a number or
+ * bigint carrier, `_min` / `_max` over those and a string or Date one — and
+ * the result is typed like a real column of the carrier. An args-bearing
+ * expression has nowhere to take its args here, as in a `by`. Relation
+ * aggregates still refuse them (specs/relation-aggregates.md § Deferred).
+ * @internal */
+export type AggCustomSqlKey<Model, Type> =
+  & Extract<
+    KeyOfType<Model, CustomSqlTag<never>>,
+    KeyOfType<Model, Type>
+  >
+  & keyof Model;
+
+/** The `_avg` / `_sum` pickers: numeric and decimal columns, and the
+ * numeric argless CustomSql columns (B349).
+ * @internal */
+export type AggNumericFields<Model, Value = true> =
+  & SelectScalarFields<Model, Numeric | Decimal, Value>
+  & Partial<Record<AggCustomSqlKey<Model, NumericPure>, Value>>;
+
 // The `_min`/`_max` key set (the scalars.md deferral, closed with audit B-7):
 // every comparable scalar except UUID — Postgres defines min/max for interval
 // and time but has no min(uuid)/max(uuid) — and Json, which `KeyOfType`'s
 // `| undefined` rescue let in through the `string` member of its value union
 // (no min(json)/min(jsonb) either; B135).
 /** @internal */
-export type MinMaxFields<Model, Value = true> = Omit<
-  SelectScalarFields<Model, Numeric | string | Date, Value>,
-  KeyOfType<Model, UuidTag | JsonTag>
->;
+export type MinMaxFields<Model, Value = true> =
+  & Omit<
+    SelectScalarFields<Model, Numeric | string | Date, Value>,
+    KeyOfType<Model, UuidTag | JsonTag>
+  >
+  & Partial<
+    Record<AggCustomSqlKey<Model, NumericPure | string | Date>, Value>
+  >;
 
 // `select` is mutually exclusive with `include`/`omit` (as in Prisma):
 // either pick fields explicitly with `select`, or take the default selection and
@@ -381,7 +413,7 @@ export type SelectOmitInclude<Model> =
   | {
     select?: never;
     include?: Include<Model>;
-    omit?: SelectScalarFields<Model>;
+    omit?: OmitFields<Model>;
   };
 
 // ---------------------- Column references (specs/column-refs.md) ----------
@@ -600,14 +632,19 @@ type MinMaxKey<Model> = Exclude<
   KeyOfType<Model, UuidTag | JsonTag>
 >;
 
+/** What `_avg` / `_sum` take (AggNumericFields), as a key set. */
+type AggNumericKey<Model> =
+  | KeyOfType<Model, Numeric | Decimal>
+  | AggCustomSqlKey<Model, NumericPure>;
+
 /** The aggregate paths of class `C`: counts, sums and averages are
  * numeric; `_min` / `_max` keep the column's class. */
 type AggPath<Model, C> =
   | ([C] extends ['numeric'] ?
       | '_count._all'
       | `_count.${RawColumnProp<Model> & string}`
-      | `_sum.${KeyOfType<Model, Numeric | Decimal> & string}`
-      | `_avg.${KeyOfType<Model, Numeric | Decimal> & string}`
+      | `_sum.${AggNumericKey<Model> & string}`
+      | `_avg.${AggNumericKey<Model> & string}`
     : never)
   | `${'_min' | '_max'}.${
     & RefColumn<Pick<Model, MinMaxKey<Model>>, C>
@@ -653,8 +690,18 @@ type CustomSqlOperators<V, S extends RefScope> = [V] extends [string]
   : [V] extends [Date] ? DateOperators<Kit<S, 'date'>>
   : never;
 
+// The plain-value shorthand (`year: 2012` for `{ eq: 2012 }`) a real column
+// of the carrier takes (B341); an args-bearing expression has nowhere to put
+// its args, so it keeps the operator object.
+type CustomSqlPlain<V> = [V] extends [string] ? string
+  : [V] extends [number] ? number
+  : [V] extends [bigint] ? bigint
+  : [V] extends [boolean] ? boolean
+  : [V] extends [Date] ? Date | string
+  : never;
+
 type CustomSqlCondition<V, Args, S extends RefScope> = [Args] extends [never]
-  ? CustomSqlOperators<V, S>
+  ? CustomSqlOperators<V, S> | CustomSqlPlain<V>
   : CustomSqlOperators<V, S> & { args: Args };
 
 // `S` is where references start from (specs/column-refs.md "Which row");
@@ -934,17 +981,25 @@ type HavingBlocks<Model, By extends keyof Model, R extends RefKit> = {
     & { _all?: NumberOperators<number, R> | number | R['eq'] }
     & HavingNumericOps<ScalarKey<Model>, R>;
   _avg?:
-    & HavingNumericOps<KeyOfType<Model, Numeric>, R>
+    & HavingNumericOps<
+      KeyOfType<Model, Numeric> | AggCustomSqlKey<Model, NumericPure>,
+      R
+    >
     & HavingDecimalOps<KeyOfType<Model, Decimal>, R>;
   _sum?:
-    & HavingNumericOps<KeyOfType<Model, Numeric>, R>
+    & HavingNumericOps<
+      KeyOfType<Model, Numeric> | AggCustomSqlKey<Model, NumericPure>,
+      R
+    >
     & HavingDecimalOps<KeyOfType<Model, Decimal>, R>;
   // UUID keys are excluded like the `_min`/`_max` pickers (MinMaxFields).
   _min?: {
-    [K in MinMaxKey<Model>]?: WhereCondition<Model, GroupScope<Model, By>>[K];
+    [K in MinMaxKey<Model> | AggCustomSqlKey<Model, NumericPure>]?:
+      WhereCondition<Model, GroupScope<Model, By>>[K];
   };
   _max?: {
-    [K in MinMaxKey<Model>]?: WhereCondition<Model, GroupScope<Model, By>>[K];
+    [K in MinMaxKey<Model> | AggCustomSqlKey<Model, NumericPure>]?:
+      WhereCondition<Model, GroupScope<Model, By>>[K];
   };
   AND?: Having<Model, By>[] | Having<Model, By>;
   OR?: Having<Model, By>[] | Having<Model, By>;
@@ -1132,7 +1187,7 @@ type NotGrouped = { 'not one of the by columns': never };
 export type OrderByGroupBy<
   Model,
   By extends keyof Model = ScalarKey<Model>,
-  _Num = SelectScalarFields<Model, Numeric | Decimal, SortDir>,
+  _Num = AggNumericFields<Model, SortDir>,
   _MinMax = MinMaxFields<Model, SortDir>,
   _Scalar = OrderByScalar<Model, ScalarPart<Model>, GroupScope<Model, By>>,
 > =

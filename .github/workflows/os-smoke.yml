@@ -1,0 +1,87 @@
+# macOS and Windows, proven (backlog B352): docs/compatibility.md supports the
+# CLI and the client on Linux, macOS and Windows. Linux is where the full suite
+# runs (ci.yml); here the unit suite runs, and the CLI smoke
+# (tests/smoke/run.ts): migrate → generate --check → pull → generate →
+# generate --check → seed, against the runner's own Postgres, from a project
+# whose path holds a space, `#`, `%` and `ü`. On Windows the checkout uses
+# Git for Windows' default `core.autocrlf=true`, so the committed artifacts,
+# entry file and migrations arrive CRLF — what a Windows developer has (B346).
+#
+# GitHub's runners (khidmat is Linux). Not per push, to bound the cost of two
+# hosted jobs: weekly, on every release tag, by hand, and on pushes touching
+# the CLI, the runtime adapters, the dependencies or the smoke itself — the
+# same shape as pg-matrix.yml.
+name: OS smoke
+
+on:
+  schedule:
+    - cron: '43 4 * * 1' # Mondays 04:43 UTC
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths:
+      - .github/workflows/os-smoke.yml
+      - tests/smoke/**
+      - src/cli/**
+      - src/runtime/**
+      - package.json
+      - pnpm-lock.yaml
+
+concurrency:
+  group: os-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: smoke on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check text out the way Git for Windows does
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@v7
+      # The composite ./.github/actions/pnpm downloads the Linux binary; this
+      # reads package.json#packageManager for the version.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: pnpm
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - run: pnpm install --frozen-lockfile
+
+      # No container runtime on these runners: the Windows image ships
+      # PostgreSQL (PGBIN), macOS gets it from Homebrew. The smoke needs no
+      # extension and no logical replication.
+      - name: Start Postgres
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            bin="$(cygpath "$PGBIN")"
+          else
+            brew install postgresql@17 >/dev/null
+            bin="$(brew --prefix postgresql@17)/bin"
+          fi
+          "$bin/initdb" -D "$RUNNER_TEMP/pgdata" -U postgres --auth=trust -E UTF8 >/dev/null
+          "$bin/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l "$RUNNER_TEMP/pg.log" -o "-p 5432" -w start
+
+      - name: Unit suite
+        run: deno test --allow-all tests/unit/
+      - name: CLI smoke
+        env:
+          COSMO_SMOKE_ADMIN_URL: postgres://postgres@127.0.0.1:5432/postgres
+        run: deno run --allow-all tests/smoke/run.ts
+
+      - name: Postgres log on failure
+        if: failure()
+        run: cat "$RUNNER_TEMP/pg.log" || true

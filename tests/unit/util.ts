@@ -27,6 +27,9 @@ export const sql = postgres('postgres://unit:unit@127.0.0.1:1/unit');
 export interface Rendered {
   text: string;
   params: unknown[];
+  /** The type OID each parameter is bound with — 0 where the server infers
+   * it. */
+  types: unknown[];
 }
 
 /** Build the statement text + parameter list exactly as the driver would on
@@ -60,7 +63,7 @@ export function render(fragment: Fragment): Rendered {
       : entry
   );
   assertEq(unwrapped, params, 'cache renderer parameters');
-  return { text, params };
+  return { text, params, types };
 }
 
 // ---------------------- the fixture schema ----------------------

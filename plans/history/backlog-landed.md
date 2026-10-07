@@ -9,6 +9,610 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Generic user code, the database's own history, a frozen process, real hand-written queries, libraries around cosmo, files from another OS (assessment 2026-10-07, twentieth round; landed 2026-10-07)
+
+Six lenses no round had run, inline, judged against the 1.0 bar. Probes are in
+`probe/round20/` (git-excluded). Scratch databases `blog`, `exercises`, `ostest`
+live on a throwaway container `cosmo-r20-hist` (`cosmo-postgres:18-3.6`, port
+5470, data on the docker volume `cosmo-r20-hist`, snapshot copy in
+`cosmo-r20-hist-snap`); a 17 and an 18 container served the major move and are
+gone.
+
+- **Generic user code.** A repository and service layer over the blog schema:
+  select / include / where / whole query / payloads passed through type
+  parameters, a `Repo<K extends keyof Models>`, `$transaction` wrappers, code
+  generic over `Lang` and `Models`, `any` as the query (`generic/p1–p7.ts`).
+  - **Held:** `$transaction` wrappers generic in their result, a client typed
+    `BaseClient<Models, L extends LangConfig>`, a timing wrapper over
+    `QueryPromise<T>`, no-argument calls on `db[model]`, a structural delegate.
+  - **The yield:** no generic pass-through compiles (B347); an optional select
+    or include key is typed present (B342, a runtime crash); `any` as the query
+    trips TS2589 / TS2615 (B347).
+- **The database's own history.** A data-directory snapshot restored under a
+  running app, on a direct durable slot, through the relay and on the default
+  temporary slot (`history/`); a database cosmo set up on 17 moved to 18 by dump
+  and restore (`upgrade/`); type OIDs shifted under a running driver.
+  - **Held:** the temporary slot resets and is correct; the driver re-reads type
+    OIDs after a reconnect; nothing cosmo writes stores an OID.
+  - **The yield:** a durable slot or the relay resumes across rewound history
+    and every live query freezes on rows that no longer exist (B340); a 17→18
+    move refuses every UPDATE/DELETE on a FULL-identity table with a stored
+    generated column, and nothing in cosmo says why (B345).
+- **A frozen process.** The event loop blocked past `queryTimeout` during
+  writes; the app SIGSTOPped past `idle_session_timeout`,
+  `idle_in_transaction_session_timeout` and `wal_sender_timeout`; the relay
+  SIGSTOPped for two minutes (`frozen/`).
+  - **Held:** every write through a 3 s stall at a 200 ms deadline resolved and
+    committed once; the live stream recovered after the freeze; the relay's apps
+    reported one outage and resumed with nothing lost.
+  - **The yield:** `$transaction` rejects with the driver's raw error when its
+    connection dies between statements (B343); `57P05` / `25P03` are not
+    connection errors, and the first read after a thaw fails on a statement that
+    never ran (B344).
+- **Real queries, hand-written.** The PostgreSQL Exercises corpus (71 questions
+  over a club-bookings schema with a self-referencing member), each ported and
+  its result diffed against the reference SQL; writes compared by table state on
+  template copies (`club/`). Of the 64 that touch a table: 32 native, 12 through
+  `CustomSql`, 3 through `$sql`, 7 with JS glue, 10 not expressible (window
+  functions over aggregates, ROLLUP, recursive CTEs).
+  - **Held:** every port that compiled matched — the self relation, relation
+    aggregates with a per-column `where`, `distinct`, `groupBy` with `having`
+    and aggregate order, `$sql`, a correlated `CustomSql` lookup, all nine write
+    shapes.
+  - **The yield:** `CustomSql` filters compile to SQL Postgres rejects (B341);
+    aggregates refuse `CustomSql` columns (B349); nothing says what cosmo does
+    not express (B351).
+- **Libraries around cosmo.** Hono 4.13 with `@hono/standard-validator`, tRPC
+  11.19, DataLoader 2, under tsc 5.9 on Node against `dist/` (`libs/`).
+  - **Held:** the validators plug into both as Standard Schema; the validated
+    value goes straight into `data`; failures come back as 400 / `BAD_REQUEST`
+    with cosmo's issues; Hono's RPC types and the JSON agree.
+  - **The yield:** same-tick `findOne`s are one statement each, which Prisma
+    batched (B350).
+- **Files from another OS.** BOM and CRLF migrations, config and artifacts, in a
+  project whose path holds a space, `#`, `%` and `ü` (`os/`).
+  - **Held:** BOM and CRLF migrations apply, a BOM does not hide
+    `-- cosmo: no-transaction`, and every command works in that path.
+  - **The yield:** CRLF artifacts read as stale (B346); a BOM breaks
+    `cosmo.json` and flips a migration's checksum (B348); no doc says which OSes
+    the CLI supports (B352).
+
+### B340 — a durable slot or the relay resumes across rewound history, and every live query freezes (landed 2026-10-07)
+
+- **Where from:** the history lens (`history/app.ts`, `snap.sh`).
+- **What a user hits:** a database restored from a data-directory snapshot
+  (EBS/ZFS/volume snapshot, a VM image), or a failover to a standby that was
+  behind with the slot synced, keeps its system identifier and timeline, and its
+  slot comes back at the older position. The stream "resumes" — the relay logs
+  `slot … resumed — nothing lost` — but every new transaction reuses an xid the
+  subscriptions' snapshots already count as visible, so `markStale` dedups it.
+  Measured: 30 writes (xid 813→844), restore, 3 new posts — the app kept showing
+  count 34 against the database's 7, with rows that no longer exist, no error,
+  `deduped: 6`. It caught up only after 37 more writes pushed xids past the old
+  horizon. The same run through the relay: 74 against 47. The default temporary
+  slot resets and is correct. A relay restarted after the restore hears apps
+  whose `since` is ahead of its head and calls that "the slot re-delivers the
+  difference" (`relay/mod.ts#hello`), so it resumes them too.
+- **Candidate fix:** treat a stream whose position went backwards as history
+  lost. On (re)subscribe, compare the slot's `confirmed_flush_lsn` (and
+  `pg_current_wal_lsn()`) with the last position this consumer applied; if it is
+  behind, reset instead of resume. The client can also compare
+  `txid_current_snapshot()`'s xmax with the newest snapshot it holds. On the
+  relay, the same check at reconnect, and an app's `since` ahead of the head
+  after a relay restart is a reset when the slot's position is below it. Pin
+  with an e2e that rewinds by recreating the slot at an older LSN (no snapshot
+  machinery needed: `pg_replication_slot_advance` cannot go back, so drop and
+  recreate, plus a fake "last applied" ahead of it), or a unit test of the
+  decision.
+- **Decision (2026-10-07, delegated by the user):** Detect a position that went
+  backwards by LSN, on both transports, and reset. On every (re)subscribe the
+  direct transport compares the slot's `confirmed_flush_lsn` with the last
+  commit LSN it applied; below it means history was rewound, so the stream is
+  "not resumed" (every subscription refreshes once, the read cache flushes). The
+  relay makes the same check on its own reconnect and sends `reset`; and an
+  app's `hello` whose `since` is ahead of the head counts as resumed only when
+  the slot's own position is at or past that `since` — otherwise it is a reset.
+  Why: a reset costs one refresh per subscription, while a missed rewind leaves
+  wrong data on screen with no error. So the check leans toward resetting. The
+  LSN catches both real causes, a snapshot restore (the slot comes back behind)
+  and a failover onto a standby that lagged (the synced slot is behind). Once
+  the refresh has taken snapshots from the restored database, xid dedup is
+  correct again, so no separate xid check is needed. Pins: a unit test of the
+  decision on both transports, plus an e2e that drops and recreates the slot
+  behind a recorded position.
+- **Landed:** both transports, as decided. `DirectTransport` keeps the end LSN
+  of the newest transaction `consume` finished (`applied`), and wraps the fork's
+  `onsubscribe`: a `resumed: true` whose `handle.position` — the slot's
+  confirmed point the fork reads at every connect, before any ack — is below it
+  goes to the sink as `resumed: false`, and `applied` starts over. No fork
+  change was needed. The relay core's `streamUp(info, position)` compares the
+  same position (the CLI's supervisor passes `stream.position()`) with
+  `decoded`; below it the frame is `reset` with reason `history rewound`, and
+  the head, buffer and union start over at the slot. `hello` with `since` ahead
+  of the head is now a reset, logged ("history may have been rewound"). The
+  decision's "resumed only when the slot's own position is at or past that
+  `since`" reduces to that: the head is never below the slot's position, so
+  `since > head` already means the slot is behind it. Pins: `transport_test.ts`
+  (the verdict on a fake driver), `relay_test.ts` (a rewound `streamUp`, and
+  `ahead resets`), and a `durable_test.ts` step that stages the rewind with
+  `pg_copy_logical_replication_slot` — a copy keeps the position, the client
+  applies a write, the copy replaces the slot while the consumer is away — and
+  asserts the unaffected subscription refreshes too; without the fix the
+  affected one times out (verified). Residual: a relay restarted after a restore
+  whose app reconnects only once the new history has passed its `since` cannot
+  be told from a clean resume; the app's own snapshots would need the xid check
+  the decision set aside.
+
+### B341 — `CustomSql` filters compile to SQL Postgres rejects (landed 2026-10-07)
+
+- **Where from:** the real-queries lens (`club/sqlof*.ts`).
+- **What a user hits:** filters the types offer on a `CustomSql` column fail at
+  the server:
+  - `in` / `notIn` on any carrier compile to `= any($1::[])` (no element type
+    for an expression): "syntax error at or near "[""; string, number and Date
+    alike.
+  - Every Date operator on a `CustomSql<Date>` (`eq`, `gt`, `gte`, `lt`, …)
+    compiles to `>= $1::` (an empty cast), even over `date_trunc('day', …)`.
+    `custom-columns.md` promises `DateOperators`; the one `CustomSql<Date>` test
+    (B244, `porting_test.ts`) only reads the value.
+  - Projecting or grouping by a `CustomSql<Date>` whose SQL is an operator
+    expression (`starttime + slots * interval '30 minutes'`) appends `::text`
+    without parentheses, so the cast binds to the last operand: "operator does
+    not exist: integer * text". Function calls happen to survive.
+  - Minor: an argless `CustomSql` takes no plain-value shorthand (`year: 2012`)
+    where a column does; `{ eq: 2012 }` works.
+- **Candidate fix:** give a `CustomSql` operand its cast from the carrier
+  (`text`, `float8`/`numeric`, `int8`, `bool`, `timestamptz`/`timestamp` per the
+  decode rule), never from a column type it does not have; wrap every expression
+  in parentheses before a cast. Unit pins for each operator × carrier, an e2e
+  for the Date path; consider the shorthand for parity.
+- **Decision (2026-10-07, delegated by the user):** Fix all three, and add the
+  shorthand. A `CustomSql` operand takes its casts from its carrier (string
+  `text`, number `float8`, bigint `int8`, boolean `bool`, Date per the decode
+  rule — the expression's own type for comparison, `::text` only for the
+  decode), never an empty or column-derived type, and every expression is
+  parenthesised before any cast. An argless `CustomSql` takes the plain-value
+  shorthand like a column (`year: 2012` means `eq`). Why: these are operators
+  the types already offer, so they are bugs, not features; the shorthand removes
+  the one place a computed column reads differently from a real one. Pins: unit
+  SQL pins for every operator × carrier, an e2e for the Date path (filter,
+  order, `groupBy` by an operator expression), and type pins for the shorthand.
+- **Landed:** `qualify.ts#filterCast` gives a `custom: 'sql'` column its
+  carrier's cast (`text`, `float8`, `int8`, `bool`). A `Date` operand binds as
+  `unknown` (OID 705, `intake.ts#dateParam`), uncast: Postgres resolves it to
+  the expression's own type, and the fork's `Bind` sends a pinned type's value
+  verbatim (a value typed `0` would have been described and run through the
+  driver's date serializer). Probed on 18: `timestamp = any($1)`, `date >= $1`,
+  `timestamptz > $1` all resolve, and ISO text with `Z` reads as the UTC wall
+  clock on a naive `timestamp` and the UTC day on a `date`, the decode rule. A
+  `number` operand is cast `float8` even for `eq` (a fraction against an integer
+  expression failed integer input). `context.ts#colRef` parenthesises every
+  `CustomSql` fragment, which fixed the `::text` binding and changed one
+  `refs_test` pin. The shorthand was a type-only gap (`CustomSqlPlain`); the
+  runtime already took a plain value. Pins: `custom_sql_test.ts` (every operator
+  × carrier, the bound type of a `Date` operand, the parenthesised projection),
+  type pins in `type-tests.ts`; the probe's `sqlof*.ts` corpus passes against
+  the club database.
+
+### B342 — an optional `select` / `include` key is typed present (a runtime crash) (landed 2026-10-07)
+
+- **Where from:** the generic-code lens (`generic/p3.ts`, `p5.ts`, `p6.ts`,
+  `r6.ts`).
+- **What a user hits:** `SelectResult` / `IncludeResult` map over the model's
+  keys filtered by `keyof _Select`, keeping the model's required modifier, so a
+  select key that may be absent is typed present:
+  - the conditional-spread idiom
+    `select: { id: true, ...(wantBody ? { body: true } : {}) }` types
+    `body: string`; at runtime `a[0].body.length` throws "Cannot read properties
+    of undefined" (run against the blog database);
+  - the same for `include: { ...(want ? { Author: true } : {}) }`;
+  - a helper taking `select: Select<PostModel>` gets a row claiming every column
+    plus `Author`, `_count` and `_max`. Meanwhile a wide
+    `include?: Include<PostModel>` in an options bag yields a row without the
+    relation (safe, but the two disagree), and `select: { body: flag }` with a
+    `boolean` is rejected (only `true`), so there is no sound way to select
+    conditionally.
+- **Candidate fix:** a key whose select value can be `undefined` becomes
+  optional in the row (split the mapped type into required and optional halves
+  over the model's keys, keeping B201's declaration links). Then decide whether
+  `boolean` is accepted (Prisma does, typed optional). It is a breaking type
+  change, so it belongs before 1.0. Pins in `type-tests.ts`, both directions.
+- **Decision (2026-10-07, delegated by the user):** Make the row follow what can
+  be absent, and accept `boolean`. A select / include / omit value of literal
+  `true` keeps the key required; `false` drops it; `boolean` or an optional key
+  makes it optional (`?:`) in the row. Runtime takes `false` as "not selected".
+  A wide `Select<Model>` therefore gives an all-optional row, and a wide
+  `include?:` gives optional relations instead of none. Why: a type that claims
+  a field the runtime may not return is the worst kind of wrong, because it
+  compiles and crashes in production. `boolean` is the natural spelling of
+  "select this when …", what Prisma users write, and sound once the key is
+  optional. The conditional spread keeps working. Breaking type change, so it
+  belongs before 1.0 (the compiler points at every read that needs a check);
+  B201's declaration links must survive (split the mapped type, still over the
+  model's keys). Pins in `type-tests.ts` both directions; `compatibility.md` and
+  `querying.md` note it.
+- **Landed:** `results.ts#Picked` classifies a key of a select / include / omit:
+  `'always'` (required, value never `false`/`undefined`), `'never'`, or
+  `'maybe'` (a `boolean`, an optional key). `SelectResult` and `IncludeResult`
+  split into required and optional halves, both still mapped over the model's
+  keys with `as` (B201's links), and the pseudo-blocks (`_count`, `_avg`…) the
+  same way. `omit` is `OmitFields<Model>` (`SelectScalarFields` with `boolean`)
+  through `OmitResult`. An include or omit that may itself be `undefined` makes
+  every key it names `'maybe'` (`PickedIn`), so a wide
+  `include?: Include<Model>` gives optional relations; the client now passes
+  `Q['select'] | undefined` through (it dropped to the default row before — a
+  second unsoundness: `select: cond ? {…} : undefined` was typed the default
+  row), and a possibly-undefined select resolves to the union. `Select` /
+  `Include` take `boolean`. Runtime: `compile.ts#withoutUnselected`, called in
+  the model client's `scoped`, drops `false` from every level once, so the
+  compile, share scope, footprint and read-backs never see one; a misspelt key
+  is still refused. `_count` keeps `true | { select }` (a boolean `_count` was
+  not part of the decision; a conditional spread covers it). `bench:types`
+  stayed under every ceiling. Pins: `type-tests.ts` (spread, boolean, `false`,
+  relations, include, omit, wide select, wide include, undefined include and
+  select), `unselected_test.ts`; `docs/querying.md` shows it, checked.
+
+### B343 — `$transaction` rejects with the driver's raw error when its connection dies (landed 2026-10-07)
+
+- **Where from:** the frozen-process lens (`frozen/idletx.ts`, `termtx.ts`).
+- **What a user hits:** when the connection dies between two statements of a
+  callback transaction — `pg_terminate_backend` (`57P01`),
+  `idle_in_transaction_session_timeout` (`25P03`), or `CONNECTION_CLOSED` after
+  a SIGSTOP — `$transaction` rejects with the driver's `PostgresError` /
+  `Error`, not `ConnectionError`. `errors.md` lists `57P01` and
+  `CONNECTION_CLOSED` under `ConnectionError`, so `instanceof ConnectionError` /
+  `DatabaseError` miss it. The rejection lands while the callback is still
+  running, and its next statement then fails with "this query was created inside
+  a $transaction that
+  has already rolled back — await it inside …" though it was awaited inside. A
+  manual transaction's statement and `$commit`both reject with a raw`25P03`.
+- **Candidate fix:** map the transaction-level rejection through the same
+  classifier as statements; name the cause in the follow-up refusal ("the
+  transaction's connection was closed by the server: …"); map the manual form's
+  statement and `$commit` too. A rolled-back-by-the-server transaction is not a
+  write of unknown outcome, so the `retry` knob could treat it as retryable —
+  decide.
+- **Decision (2026-10-07, delegated by the user):** Map it, explain it, and make
+  the certain case retryable. The rejection `$transaction` raises for a dead
+  connection goes through the statement classifier (`ConnectionError`, cause
+  attached; `25P03` included, see B344). If cosmo had not yet sent `COMMIT`, the
+  transaction certainly rolled back. Then the error is `retryable: true` and the
+  `retry` knob re-runs the callback. A loss during or after `COMMIT` stays
+  `retryable: false` (outcome unknown, as `errors.md` says). The follow-up
+  refusal names the real cause ("its connection was closed by the server (57P01)
+  — the transaction rolled back"). The manual form maps its statement and
+  `$commit` errors the same way. Why: "unknown outcome" is the only reason
+  connection loss is not retryable, and here cosmo knows the outcome. A failover
+  mid-transaction is the case `retry` exists for, and its side-effect caveat is
+  already documented.
+- **Landed:** `ConnectionError.retryable` (constructor option, default `false`).
+  `execute.ts#connectionLost` sets it inside any transaction scope (callback or
+  manual) and says "the transaction rolled back".
+  `transaction.ts#transactionLost` maps what `sql.begin` itself rejects with and
+  what a manual `$commit` / `$rollback` meets: certain unless COMMIT was sent,
+  where `25P03` still counts as certain (the server sends it only to an idle
+  transaction). The default `retry.on` takes a retryable `ConnectionError`. A
+  loss before COMMIT is stored on `Ended.lost`, and `refuseEnded` names it
+  ("lost its connection (57P01) — the transaction rolled back"). Pins: three
+  `faults_test.ts` steps — a backend terminated between statements (code,
+  `retryable`, the refusal, the rollback, and `retry: true` committing on the
+  second attempt), `25P03` on both forms, and a manual COMMIT on a dead
+  connection (`retryable: false`, "unknown").
+
+### B344 — `57P05` and `25P03` are not connection errors; a thawed process fails a read that never ran (landed 2026-10-07)
+
+- **Where from:** the frozen-process lens (`frozen/frozen.ts`).
+- **What a user hits:** `replicas.ts#NODE_GONE` covers class 08 and
+  `57P01`–`57P03`. After a freeze longer than `idle_session_timeout` (a Lambda
+  thaw, a laptop sleep; managed Postgres often sets it), the first read takes a
+  pooled connection the server already closed and fails with a raw
+  `PostgresError 57P05` ("terminating connection due to idle-session timeout") —
+  a statement that never ran. Without a freeze the driver drops the reaped
+  connection itself (held).
+- **Candidate fix:** add `57P05` and `25P03` to the connection-gone set (so they
+  are `ConnectionError`, and a replica is marked down). A statement answered by
+  `57P05` before it ran is safe to re-send once on a fresh connection, reads and
+  writes alike; decide whether cosmo does that or the driver.
+- **Decision (2026-10-07, delegated by the user):** Both layers. cosmo adds
+  `57P05` and `25P03` to the connection-gone set (`ConnectionError`; a replica
+  that sends them is marked down). The driver fork re-sends a statement once, on
+  a fresh connection, when the answer is `57P05` and the connection is not
+  reserved (no transaction). Why the driver: Postgres sends `57P05` only to an
+  idle session, so the statement certainly never ran. That is a fact about the
+  connection, which the driver owns. Doing it there also covers `$execute`, the
+  relay's and the live engine's own statements, which cosmo's execute layer
+  never sees. `25P03` is never re-sent: it ends a transaction whose earlier
+  statements are gone, so B343 handles it. Needs a fork release (v3.8.15) and
+  the pin bump.
+- **Landed:** `replicas.ts#NODE_GONE` is `08…|57P0[1235]|25P03`. Fork
+  **v3.8.15** (tagged and pushed, `fc7eb0a`): `connection.js#unran` takes the
+  statements a `57P05` answered off a non-reserved connection (not a cursor, not
+  one already resent) when the socket errors or closes, and `resend` hands them
+  to the pool's `handler` after `onclose` has moved the connection out of
+  `busy`; their parameters are rebuilt from the arguments (Bind serializes in
+  place). Two fork tests freeze the event loop past a 100 ms
+  `idle_session_timeout`: a pooled read runs on a new backend, a reserved one
+  fails `57P05`; both fail without the fix (verified). The fork suite: 317
+  passed, 9 environment-bound skipped. The pin moved to `#v3.8.15` in
+  `package.json`, the lockfile, `options.ts`'s message and its unit pins, and
+  `docs/deployment.md`; the examples move with their next re-pin. A
+  `faults_test.ts` step does the same through cosmo (skipped on 13, which has no
+  `idle_session_timeout`).
+
+### B345 — a database moved from 17 to 18 refuses every UPDATE/DELETE on a FULL-identity table with a stored generated column (landed 2026-10-07)
+
+- **Where from:** the history lens (`upgrade/`, dump on 17, restore on 18).
+- **What a user hits:** on 17, `subscription-setup --replica-identity-full` over
+  a table with a stored generated column is correct. The publication's
+  definition has no `publish_generated_columns` (17 lacks it), so after
+  `pg_dump`/restore — or `pg_upgrade`, which carries the same definition — onto
+  18 it is `none`. Every UPDATE and DELETE on the table then fails with `42P10`
+  "Replica identity must not contain unpublished generated columns" (B82's
+  shape). `$verify()` resolves clean; a cosmo update throws a raw
+  `PostgresError` (42P10 passes through by contract) with no hint. Re-running
+  `subscription-setup` (or `migrate`) on 18 repairs it. No guide covers moving a
+  database to a new Postgres major.
+- **Candidate fix:** `$verify()` (and the live engine's start-up check) on 18
+  reports a FULL-identity table with an unpublished generated column in a cosmo
+  publication, naming `cosmo subscription-setup`; map `42P10` with that DETAIL
+  to a `CosmoError` with the same hint; a "moving to a new Postgres major" note
+  in `deployment.md` (re-run `subscription-setup`; slots do not survive a dump,
+  and only 17+ carries them through `pg_upgrade`).
+- **Decision (2026-10-07, delegated by the user):** `$verify()` and the live
+  engine's start-up check report it, and a deployment note covers moving majors;
+  no error mapping by message text. On 18+, a model table with
+  `REPLICA IDENTITY
+  FULL` and a generated column the cosmo publication does
+  not publish is a `$verify()` difference, and a `CosmoWarning` when the live
+  engine starts. Both name `cosmo subscription-setup`. `deployment.md` gains
+  "Moving to a new Postgres major": re-run `subscription-setup`; slots do not
+  survive a dump, and `pg_upgrade` carries them only from 17. Why not map
+  `42P10`: it is a generic SQLSTATE. Only the localised DETAIL text identifies
+  this case, and `errors.md` already says message text is not a contract
+  (`lc_messages` changes it). The catalog check is exact and runs before the
+  first write fails.
+- **Landed:** `verify.ts#unpublishedGenerated`, one statement: model tables with
+  `relreplident = 'f'` covered by the client's publication (`puballtables` or
+  `pg_get_publication_tables`, partition ancestors included) whose stored
+  generated columns it does not publish (`pubgencols = 'n'`, read through
+  `to_jsonb` as `subscription.ts` does) or that hold a virtual one. Each is a
+  `kind: 'replication'` difference (a new member of `SchemaDifference.kind`)
+  naming the columns and `cosmo subscription-setup`; `verifySchema` and
+  `startVerification` take the publication, and a mismatch of only settings and
+  replication differences keeps the server-side headline. The live engine runs
+  it beside its stream at start and warns `unpublished-generated-columns` (new
+  `CosmoWarningCode`). Pin: a `verify_test.ts` step on 18 (stored, then a
+  virtual column; the warning from a fresh client's live start), skipped
+  before 18. `docs/deployment.md` "Moving to a new Postgres major",
+  `specs/metadata.md`.
+
+### B346 — `generate --check` reports a current artifact as stale when it is checked out CRLF (landed 2026-10-07)
+
+- **Where from:** the other-OS lens (`os/`).
+- **What a user hits:** Git for Windows checks text out CRLF by default. With
+  the artifacts in CRLF, `generate --check` says "stale — re-run
+  `cosmo
+  generate`" and exits 1 for a current artifact, so every Windows
+  developer sees false drift on every `migrate`, and a Windows CI job running
+  `--check` fails. Migration checksums already normalise CRLF
+  (`split.ts#checksum`); the artifact comparison does not. The `.gitattributes`
+  snippet in `migrations.md` has no `eol=lf`.
+- **Candidate fix:** compare with `\r\n` normalised to `\n` (both the artifact
+  and the base cache); add `eol=lf` to the documented `.gitattributes` lines.
+- **Decision (2026-10-07, delegated by the user):** Compare with `\r\n`
+  normalised to `\n` (artifact and base cache), and add `eol=lf` to the
+  documented `.gitattributes` lines. Why: the migration checksum already made
+  this choice (`split.ts#checksum`); line endings are a checkout artifact, not
+  content.
+- **Landed:** `json.ts#asWritten` (no BOM, `\r\n` → `\n`) wraps
+  `generate.ts#readCurrent`, so `--check` and the "leave a current file alone"
+  write both read through it. The base cache is parsed past a BOM
+  (`cache.ts#parseCache`); its JSON already tolerates CRLF. `migrations.md`'s
+  `.gitattributes` lines carry `eol=lf`, plus the artifact module. Pin: a
+  `generate_test.ts` step rewrites the module and data CRLF with a BOM and
+  `--check` stays current.
+
+### B347 — code generic over a query piece does not compile, and `any` is no escape (landed 2026-10-07)
+
+- **Where from:** the generic-code lens (`generic/p1.ts`, `p2.ts`, `p4.ts`,
+  `p7.ts`, `club/anyq.ts`).
+- **What a user hits:** every generic pass-through fails to compile:
+  `<S extends Select<PostModel>>(select: S) => client.post.findMany({ select })`,
+  the same for `include`, `where`, a whole `FindManyQuery`, a spread-and-extend
+  wrapper, and generic `CreatePayload` / `UpdatePayload` data. The cause is
+  `Q & Strict<Q, Shape>`: `StrictValue<S, …>` stays deferred on a type parameter
+  (and `S extends Select<…>` does allow extra keys, so the compiler is right).
+  The error is ten lines of `StrictValue` internals. The escapes fail too:
+  `groupBy(q: any)` is TS2589 on any schema, and `findMany(q: any)` on a model
+  that reaches a self relation is TS2615 "circularly references itself".
+  `db[model]` with `model: K extends keyof Models` says "Expected 0 arguments,
+  but got 1" (a union of overloaded signatures). `typing.md` has no section on
+  generic code.
+- **Candidate fix:** decide the supported shape. Options: an exported helper
+  type a generic signature constrains with, so the strictness travels with the
+  type parameter (Prisma's `Exact<A, Args<…>>` route); a documented cast recipe
+  (to the wide shape, then `Result<Model, S>` back, sound once B342 lands); and
+  `any` resolving to a plain row type instead of recursing. A `typing.md`
+  section "Generic code" with whatever is chosen, checked by `check:docs`.
+- **Decision (2026-10-07, delegated by the user):** Export the building blocks,
+  document the recipe, and make `any` honest. No change to the client's own
+  signatures. Export `Exact<Q, Shape>` (today's internal `Strict`, plus the
+  `NoInfer` completion member) and a row type per read verb
+  (`FindManyRow<Model, Q>`, `FindOneRow`, …: the `R` the client computes). A
+  generic helper takes `q: Exact<Q, FindManyQuery<…>>`, casts once inside, and
+  returns `QueryPromise<FindManyRow<Model, Q>[]>`. Probed
+  (`probe/round20/generic/p8.ts`): unknown keys, top-level and nested, are
+  rejected at the helper's call site; the caller gets the precise row; the body
+  compiles. An `any` query yields rows typed `any` (detect `0 extends 1 & Q`)
+  instead of TS2589 / TS2615. `typing.md` gains "Generic code": the recipe,
+  `BaseClient` injection, and why `db[model]` with a generic model name is not
+  supported (write per-model functions, or take the model client as a
+  parameter). Why: TypeScript cannot prove a type parameter carries no excess
+  keys, so any change that made cosmo's own calls accept one would drop the
+  excess-key check for everyone. Moving the check to the helper's signature
+  keeps it where the literal is written, and the one cast is sound once B342
+  lands. The new exports join the 1.0 surface (`surface_test.ts`,
+  `compatibility.md`).
+- **Landed:** `query.ts#Exact` (public) and `results.ts#FindManyRow` /
+  `FindOneRow` (public); the client's twelve row-returning signatures now name
+  `FindManyRow<Model, Q>` (so the helper's row is the client's, literally). An
+  `any` query: `FindManyRow` is `any`; `findOne` / `findMany` / `$raw` / `count`
+  / `aggregate` / `groupBy` return before their knob conditionals; the TS2589
+  came from `HavingByCheck` and the `orderBy` re-check over an `any` `by`, both
+  now `unknown` for `any` (`GroupOrderCheck`). `docs/typing.md` "Generic code"
+  (the refused obvious form, the recipe, why `db[model]` is not supported, a
+  model client as a parameter), checked by `check:docs`. Pins in
+  `type-tests.ts`; surface listing updated.
+
+### B348 — a UTF-8 BOM breaks `cosmo.json` and flips a migration's checksum (landed 2026-10-07)
+
+- **Where from:** the other-OS lens (`os/`).
+- **What a user hits:** PowerShell 5's `Set-Content -Encoding UTF8` and older
+  Notepad write a BOM. `cosmo.json` with one fails "invalid JSON … Unexpected
+  token '﻿'", with the culprit invisible in the message. A migration file that
+  gains or loses a BOM after it applied is "modified": `migrate` refuses with
+  "integrity check failed".
+- **Candidate fix:** strip a leading U+FEFF when reading the config, the entry
+  and base files and migrations, and in `checksum`. An existing ledger row
+  computed over a BOM must still match: compare against both spellings, or
+  re-record on first sight.
+- **Decision (2026-10-07, delegated by the user):** Strip a leading U+FEFF
+  everywhere cosmo reads a file it parses (config, entry, base, cache,
+  migrations) and in `checksum`. A ledger row recorded over a BOM is matched
+  against the legacy checksum too; when only that one matches, it is re-recorded
+  silently (the content is identical). Why: a BOM is an encoding marker, not
+  content, and the CRLF precedent already says checkout noise must not change a
+  migration's identity.
+- **Landed:** `json.ts#withoutBom` in `config.ts#readIfExists`, `parseCache`,
+  the artifact comparison (`asWritten`), and `split.ts#checksum`.
+  `split.ts#legacyChecksum` is the pre-B348 hash of a file with a BOM —
+  `sha256('\ufeff' + normalized)` — which covers both a file that kept its BOM
+  and one that lost it; `MigrationFile.legacyChecksum`, and `planMigrations`
+  counts a row matching it as applied and lists it in `Plan.rechecked`, which
+  `migrate` re-records silently (not on `--dry-run`). Pins: `split_test.ts`, a
+  `migrate_test.ts` step (a BOM gained after apply; a ledger row set to the
+  legacy hash, re-recorded; the BOM removed again), a `config_test.ts` case.
+
+### B349 — aggregates refuse `CustomSql` columns (landed 2026-10-07)
+
+- **Where from:** the real-queries lens (`club/aggc.ts`; pgexercises facrev,
+  facrev2, facrev3, classify, payback).
+- **What a user hits:** `by` takes an argless `CustomSql` column, but `_sum` /
+  `_avg` / `_min` / `_max` (in `groupBy` and `aggregate`) take only real numeric
+  or comparable columns. "Revenue per facility" — `sum(slots * price)` — needs a
+  JS loop over every booking, or `$execute`.
+- **Candidate fix:** accept argless
+  `CustomSql<number | bigint | string(decimal)
+  | Date>` in the aggregate
+  pickers, typed like a column of that carrier (lands after B341's casts). Live
+  footprint: the expression reads the whole table, as it does in `where`.
+- **Decision (2026-10-07, delegated by the user):** Build it, after B341.
+  Argless `CustomSql` columns of carrier number, bigint, decimal string and Date
+  join the aggregate pickers, typed like a real column of that carrier (`_avg` /
+  `_sum` numeric only; `_min` / `_max` also Date and string). The live footprint
+  is the whole table, as in `where`. Why: `by` already takes them, so grouping
+  by an expression but not summing one is an arbitrary hole. The revenue report
+  is the canonical aggregate query.
+- **Landed:** `inputs.ts#AggCustomSqlKey` (argless `CustomSql` keys of a
+  carrier), `AggNumericFields` for `_avg` / `_sum`, and `MinMaxFields` widened;
+  `having` and the aggregate `orderBy`/`$ref` paths follow. The runtime needed
+  nothing: `agg.ts` never refused a custom column, `aggregateExpr` already wraps
+  `colRef`, and B341's parentheses keep `sum((a * b))` right. "Decimal string"
+  has no spelling on a `CustomSql` (carriers are unbranded: `carrierDecode`
+  gives `number`, `string`, `boolean`, `bigint`, `date`), so a `numeric`
+  expression is declared `CustomSql<number>` and summed as `float8`; the guide
+  sends an exact sum to a generated column. `specs/custom-columns.md` reverses
+  its 2026-09-25 closure. Pins: `custom_sql_test.ts` (SQL and decode),
+  `type-tests.ts` (both directions); the probe's revenue-per-facility query
+  runs.
+
+### B350 — same-tick `findOne`s are one statement each (landed 2026-10-07)
+
+- **Where from:** the libraries lens (`libs/app.ts`).
+- **What a user hits:** a GraphQL resolver loading each post's author: 14
+  parallel `findOne({ where: { id } })` are 14 statements. Prisma batches
+  same-tick `findUnique` into one query, and `from-prisma.md` does not say that
+  is gone. DataLoader with `id: { in }` makes it one (held), but no guide shows
+  the recipe.
+- **Candidate fix:** either auto-batch same-tick `findOne` by one unique key
+  with an identical shape into one `= any($1)` statement (Prisma's approach;
+  live and cache footprints unchanged per caller), or document the DataLoader
+  recipe in `typing.md` and `from-prisma.md`. The user's call.
+- **Decision (2026-10-07, delegated by the user):** Document the DataLoader
+  recipe now; no auto-batching before 1.0. `typing.md` (or a short "N+1" section
+  in `querying.md`) shows DataLoader over `findMany({ where: { id: { in } } })`
+  with the order-restoring map. `from-prisma.md` says Prisma's implicit
+  `findUnique` batching is gone, and points there. Why: auto-batching has to
+  decide what happens to per-call `signal`, `label`, `queryTimeout`, `onQuery`
+  events, tenant scope, `lang`, soft delete, a transaction client and one
+  failing key. Every one of those is a 1.0-surface decision for a convenience.
+  DataLoader is the ecosystem's standard and makes the per-request cache
+  explicit. Auto-batching stays possible later as an additive minor.
+- **Landed:** `docs/querying.md` "Batching point reads (N+1)" — the
+  order-restoring `findMany` batch (checked) and the DataLoader wrapper (a
+  `docs-check: skip` block: the example project has no `dataloader`) — and
+  `docs/from-prisma.md` says the same-tick batching is gone, in "Reading" and in
+  "Not in cosmo".
+
+### B351 — nothing says what cosmo does not express (landed 2026-10-07)
+
+- **Where from:** the real-queries lens (10 of the 64 table questions).
+- **What a user hits:** window functions over a result (`rank`, `ntile`,
+  `row_number`), `UNION`, `ROLLUP`, recursive CTEs and arithmetic over
+  aggregates have no typed form, and `$raw` cannot carry extra columns. The
+  answer is `$execute`, untyped, and no guide says so.
+- **Candidate fix:** a `querying.md` section that names these and shows
+  `$execute` with a typed row (`sql<Row[]>`…) and `.values()`; consider whether
+  `$raw` should admit extra columns typed by the caller.
+- **Decision (2026-10-07, delegated by the user):** A guide section, no `$raw`
+  extension. `querying.md` gains "Beyond the typed builder": window functions,
+  `UNION`, `ROLLUP`, recursive CTEs and arithmetic over aggregates go through
+  `$execute` with the driver's typed tag (`client.$execute<Row[]>` … ) and its
+  decode differences (naive timestamps, `numeric` as string) stated, with one
+  worked example (rank over a grouped sum). Why: `$raw`'s contract is "rows of
+  this model". Extra columns would need declared carriers and a second decode
+  path, which is a feature design, not a fix. The real gap is that users are not
+  told where to go.
+- **Landed:** `docs/querying.md` "Beyond the typed builder": the cases,
+  `client.$execute<Row[]>` with a rank over a grouped count (checked, and run by
+  `check:docs --run`), the decode differences, and `$raw` for a result that is
+  one model's rows.
+
+### B352 — no doc states which OSes the CLI supports; `pull` appends LF to a CRLF entry file (landed 2026-10-07)
+
+- **Where from:** the other-OS lens.
+- **What a user hits:** `compatibility.md` names Postgres, Node, Deno, Bun,
+  workerd and TypeScript, but no operating system; Windows and macOS are neither
+  promised nor excluded. Separately, `pull` appends its stub lines with `\n` to
+  an entry file that uses `\r\n`, leaving mixed line endings.
+- **Candidate fix:** the user decides the OS line for 1.0 (and whether CI adds a
+  Windows job). Keep the entry file's own line ending when appending.
+- **Decision (2026-10-07, delegated by the user):** Linux, macOS and Windows are
+  supported for the CLI and the client, and CI proves Windows and macOS with a
+  smoke job. `compatibility.md` states it: Linux is where the full suite runs;
+  macOS and Windows run the unit suite plus a CLI smoke on GitHub-hosted runners
+  (not khidmat), Windows with `core.autocrlf=true`. The smoke is migrate → pull
+  → generate → `generate --check` → seed against the runner's own Postgres, in a
+  path with a space, on the same triggers as `pg-matrix` (weekly, tags,
+  version-sensitive pushes) to bound cost. `pull` keeps the entry file's own
+  line ending when it appends. Why: Node and Deno are cross-platform, and the
+  only breakage found was line endings and a BOM (B346, B348), both cheap.
+  Excluding Windows would turn users away for no technical reason, and stating
+  support without a job would be a promise nobody checks.
+- **Landed:** `docs/compatibility.md` "Where it runs" names Linux, macOS and
+  Windows. `pull` appends its stubs in the entry file's own line ending (pinned
+  by a `roundtrip_test.ts` step). The smoke is `tests/smoke/run.ts` over a
+  committed project in `tests/smoke/cosmo smoke #1 %41 ü/` (migrations — one
+  starting with a BOM —, entry, seed, and the generated base, cache and
+  artifact): migrate, `generate --check` over the files as checked out, pull,
+  generate, `--check`, `migrate status`, seed, each as a process. `os-smoke.yml`
+  runs the unit suite and the smoke on `macos-latest` and `windows-latest`
+  (Windows with `core.autocrlf=true`; Postgres from the image's `PGBIN` or
+  Homebrew), on pg-matrix's triggers; `ci.yml` runs the smoke on Linux on every
+  push so its committed artifacts cannot go stale unseen. Verified locally on
+  Linux, and with every project file converted to CRLF; **the macOS and Windows
+  jobs have not run yet** — they first run when this reaches GitHub.
+
 ## The WAL's odd shapes, a real-world schema, types against runtime at random, isolation under real anomalies (assessment 2026-10-07, nineteenth round; landed 2026-10-07)
 
 Four lenses no round had run, inline, judged against the 1.0 bar. Probes are in

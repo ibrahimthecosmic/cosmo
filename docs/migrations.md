@@ -71,6 +71,10 @@ then `cosmo pull` and `cosmo generate`.
   and `COPY … FROM STDIN` are not supported.
 - `BEGIN`/`COMMIT` inside a file is an error: cosmo owns the transaction. To
   take it over, see the next section.
+- Line endings and a leading byte-order mark are not content: a file checked out
+  CRLF, or saved with a BOM by an editor on Windows, keeps the checksum it
+  applied with. A ledger row an older cosmo recorded over a BOM is matched too,
+  and re-recorded quietly.
 - The directory and the ledger table name come from `cosmo.json`:
 
 ```jsonc
@@ -344,10 +348,16 @@ cosmo generate                # rewrites the artifact from the merged entry file
 To keep diffs and merge tools out of them, mark them generated:
 
 ```gitattributes
-src/models.base.ts           linguist-generated=true
-src/models.base.meta.json    linguist-generated=true
-src/cosmo.metadata.json      linguist-generated=true
+src/models.base.ts           linguist-generated=true eol=lf
+src/models.base.meta.json    linguist-generated=true eol=lf
+src/cosmo.metadata.json      linguist-generated=true eol=lf
+src/cosmo.metadata.ts        eol=lf
 ```
+
+`eol=lf` keeps the generated files byte-identical to what `cosmo generate`
+writes on every machine. cosmo compares with line endings normalised anyway — a
+CRLF checkout (Git for Windows' default) of a current artifact passes
+`generate --check` — but a diff tool or a formatter may not.
 
 **A late merge.** A migration is named by when it was created, not by when it
 merges. When an older branch's file lands after a newer one deployed, it sorts

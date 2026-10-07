@@ -531,7 +531,7 @@ export function createClient<
   // (specs/metadata.md "Schema verification"). On the primary: a standby is
   // a copy of it, and DDL reaches one through the same WAL.
   const verify: Verification | undefined = options.verifySchema === true
-    ? startVerification(sql, schema)
+    ? startVerification(sql, schema, publication)
     : undefined;
   // Every node the client reads through, owned or not (settings.ts).
   const settings = settingsCheck([sql, ...nodes.map((node) => node.sql)]);
@@ -744,7 +744,7 @@ export function createClient<
   // function of how the client was configured — and always a fresh read: it
   // is what a readiness probe calls, and the answer is a fact about the
   // database right now.
-  client.$verify = (): Promise<void> => verifySchema(sql, schema);
+  client.$verify = (): Promise<void> => verifySchema(sql, schema, publication);
   // $ready (B268): the stream is live, so the read cache admits.
   client.$ready = (): Promise<void> => engine.ready();
   // $metrics (specs/observability.md): a fresh snapshot of the shared

@@ -335,6 +335,41 @@ test('M11 durable slots', async (t) => {
       });
 
       await t.step(
+        'a slot that resumed behind what was applied resets (B340)',
+        async () => {
+          // A snapshot restore, staged: a copy of the slot keeps today's
+          // position, the client applies more, and the copy then replaces
+          // the slot while its consumer is away — the fork resumes it
+          // (`resumed: true`) at a point behind the last commit applied.
+          const backup = `${SLOT}_bak`;
+          await admin`select pg_copy_logical_replication_slot(${SLOT}, ${backup})`;
+          await admin`insert into labels (name) values ('m11-rewound')`;
+          const seen = await affected.next('data');
+          assert(
+            seen.args[0].data.some((row: Loose) => row.name === 'm11-rewound'),
+            'applied before the rewind',
+          );
+          await until(async () => {
+            await terminate();
+            try {
+              await admin`select pg_drop_replication_slot(${SLOT}),
+                          pg_copy_logical_replication_slot(${backup}, ${SLOT})`;
+              return true;
+            } catch {
+              return false;
+            }
+          }, 'slot replaced while the consumer was away');
+          await admin`select pg_drop_replication_slot(${backup})`;
+          // History rewound: every subscription refreshes, the one no write
+          // touches too — a resumed reconnect would leave it quiet (above).
+          await Promise.all([affected.next('data'), unaffected.next('data')]);
+          await untilActive();
+          await admin`insert into labels (name) values ('m11-after-rewind')`;
+          await affected.next('data');
+        },
+      );
+
+      await t.step(
         'one consumer per slot, verified before subscribing',
         async () => {
           const second = makeClient({ slot: SLOT });
