@@ -65,8 +65,10 @@ as a 1.x patch or minor — rounds 18, 19 and 20 could not (round 20 makes a
 conditionally selected key optional in the row, B342), and neither could 21
 (B354 renames inherited-name columns, B360 narrows a json payload type), nor 22
 (B368 retypes re-pulled array columns, B370 widens a delta row). `main` calls
-itself `0.17.0-dev` (B363). The backlog is empty: next is another assessment
-round, or the release.
+itself `0.17.0-dev` (B363). The twenty-third round (eight lenses; B379–B394) is
+filed and decided in `plans/backlog.md`: build all 16 in the order its section
+intro gives, starting with B381 and the fork release (v3.8.16) that carries
+B379, B380 and B387. It cannot ship as a 1.x patch.
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to
