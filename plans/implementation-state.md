@@ -62,9 +62,11 @@ moves their lockfiles to fork v3.8.17). The 1.0 exit rule discussed with the
 user: release after two rounds in a row whose findings could all ship as a 1.x
 patch or minor — rounds 18 to 23 could not (round 23 refuses input accepted
 before and reclassifies pass-through errors, B384/B385/B388/B389/B392/B393).
-`main` calls itself `0.17.0-dev` (B363). The backlog is empty: the next round's
-lenses are the user's pick (the lenses already run are the section headings of
-`plans/history/backlog-landed.md`).
+`main` calls itself `0.17.0-dev` (B363). The twenty-fourth round (randomized
+nested reads, one huge value, randomized schema evolution; B395–B402) is filed
+and decided in `plans/backlog.md` (build order in its section intro), and B403
+(`LazyBytes`, a streamed `bytea` handle) is decided, to build after it on its
+own branch.
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to
