@@ -241,10 +241,120 @@ test('errors: typed database errors', async (t) => {
         );
         assert(data instanceof DataError, 'data class');
         assertSame(data.code, '22003', 'code');
-        assert(
-          data.message.startsWith('cosmo: invalid data for Postgres'),
+        // B372: the statement, and the one payload column of the type the
+        // server named.
+        assertSame([data.model, data.verb], ['user', 'create'], 'statement');
+        assertSame(
+          data.message,
+          'cosmo: user.create: invalid data for user.tiny (smallint) — value "40000" is out of range for type smallint (SQLSTATE 22003)',
           'msg',
         );
+      });
+
+      await t.step(
+        'ON DELETE RESTRICT is a referenced key (B367)',
+        async () => {
+          await admin.unsafe(`
+          alter table videos drop constraint videos_author_id_fkey,
+            add constraint videos_author_id_fkey foreign key (author_id)
+              references users (id) on delete restrict;
+        `);
+          const author = await client.user.create({
+            data: newUser('restrict@example.com'),
+          });
+          await client.video.create({
+            data: { authorId: author.id, title: 't', url: 'u', meta: {} },
+          });
+          const restrict = await thrown(() =>
+            client.user.delete({ where: { id: author.id }, force: true })
+          );
+          assert(
+            restrict instanceof ForeignKeyError,
+            `a ForeignKeyError, got ${restrict?.constructor?.name}`,
+          );
+          assertSame(
+            [restrict.code, restrict.kind, restrict.model, restrict.relation],
+            ['23001', 'referenced', 'video', 'Author'],
+            'fields',
+          );
+          assertSame(
+            restrict.message,
+            'cosmo: the row is still referenced by video.Author (constraint videos_author_id_fkey)',
+            'message',
+          );
+          await admin.unsafe(`
+          alter table videos drop constraint videos_author_id_fkey,
+            add constraint videos_author_id_fkey foreign key (author_id)
+              references users (id);
+        `);
+        },
+      );
+
+      // B371: every failure a query raises carries the frames of the code
+      // that awaited it — a refusal (raised while the query compiles), a
+      // pass-through (the driver's own error, which gains model and verb), a
+      // timeout (built where the statement was awaited, not in the timer).
+      await t.step('an error stack reaches the caller (B371)', async () => {
+        await admin.unsafe(`
+          create function labels_raise() returns trigger language plpgsql as $$
+          begin
+            if new.name = 'raise' then
+              raise exception 'labels refuse %', new.name using errcode = 'P0001';
+            end if;
+            return new;
+          end $$;
+          create trigger labels_raise before insert on labels
+            for each row execute function labels_raise();
+        `);
+        const timed: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: url,
+          metadata,
+          defaultLang: 'en',
+          custom: CUSTOM as Loose,
+          queryTimeout: 100,
+        } as Loose);
+        async function refusingHandler() {
+          return await client.label.findMany({ where: { nope: 1 } });
+        }
+        async function raisingHandler() {
+          return await client.label.create({ data: { name: 'raise' } });
+        }
+        async function slowHandler() {
+          return await timed.label.findMany({
+            where: {
+              $sql: (_c: Loose, s: Loose) => s`pg_sleep(1) is not null`,
+            },
+          });
+        }
+        const refusal = await thrown(refusingHandler);
+        assert(refusal instanceof CosmoError, 'a refusal');
+        assert(
+          String(refusal.stack).includes('refusingHandler'),
+          `the refusal's stack names the caller: ${refusal.stack}`,
+        );
+        const raised = await thrown(raisingHandler);
+        assertSame(raised.name, 'PostgresError', "the driver's class");
+        assertSame(
+          [raised.code, raised.model, raised.verb],
+          ['P0001', 'label', 'create'],
+          'the statement',
+        );
+        assert(
+          String(raised.stack).includes('raisingHandler'),
+          `the pass-through's stack names the caller: ${raised.stack}`,
+        );
+        const slow = await thrown(slowHandler);
+        assertSame(slow.name, 'QueryTimeoutError', 'a timeout');
+        assert(
+          String(slow.stack).includes('slowHandler'),
+          `the timeout's stack names the caller: ${slow.stack}`,
+        );
+        await timed.$disconnect();
+        await admin.unsafe(`
+          drop trigger labels_raise on labels;
+          drop function labels_raise();
+        `);
       });
 
       await t.step('not found: singular mutation and connect', async () => {

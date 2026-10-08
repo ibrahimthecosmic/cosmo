@@ -355,9 +355,43 @@ test('delta emissions', async (t) => {
               JSON.stringify(initial.data.data[0])
             }`,
           );
-          const [row] = await admin<{ id: number }[]>`
-            insert into labels (name) values ('keyless') returning id
+          // B370: every `added` / `changed` row names its row by key — two
+          // rows the projection shows alike stay apart; `data` does not.
+          assert(
+            initial.delta.added.every((entry: Loose) =>
+              typeof entry.id === 'number'
+            ),
+            `added rows carry the key, got ${
+              JSON.stringify(initial.delta.added[0])
+            }`,
+          );
+          const [row, twin] = await admin<{ id: number }[]>`
+            insert into labels (name) values ('keyless'), ('keyless-twin')
+            returning id
           `;
+          const both = await w.both();
+          assert(
+            both.data.data.every((entry: Loose) => !('id' in entry)),
+            'data stays the projection',
+          );
+          const added = both.delta.added.filter((entry: Loose) =>
+            entry.name.startsWith('keyless')
+          );
+          assert(
+            ids(added).join() === [row.id, twin.id].join(),
+            `new rows enter under their own keys, got ${JSON.stringify(added)}`,
+          );
+          await admin`update labels set name = 'renamed' where id = ${twin.id}`;
+          const renamed = await w.both();
+          assert(
+            renamed.delta.changed.length === 1 &&
+              renamed.delta.changed[0].id === twin.id &&
+              renamed.delta.changed[0].name === 'renamed',
+            `the changed row says which copy, got ${
+              JSON.stringify(renamed.delta.changed)
+            }`,
+          );
+          await admin`delete from labels where id = ${twin.id}`;
           await w.both();
           await admin`delete from labels where id = ${row.id}`;
           const gone = await w.both();

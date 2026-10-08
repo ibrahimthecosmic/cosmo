@@ -1,13 +1,16 @@
 # Opaque columns and vectors
 
 Postgres has more column types than any ORM has families for: `citext`, `ltree`,
-`hstore`, `xml`, `inet`, domains, composites, arrays of all of these — and
+`hstore`, `xml`, `inet`, domains, composites, arrays of most of these — and
 pgvector's `vector`. cosmo handles the whole class two ways:
 
 - **`Opaque<PgType, T>`** is the pass-through. `pull` emits it for every type it
   has no family for. The value crosses the wire as Postgres's own text form, the
-  only operators are identity (`eq`, `neq`, `in`, `notIn`, `isNull`), and a
+  only operators are identity (`eq`, `neq`, `in`, `notIn`, `isNull` — `isNull`
+  alone on a type Postgres has no `=` for: the geometric types and `xml`), and a
   codec registered on the client can turn the text into any carrier you declare.
+  An array of `inet`, `citext` or another type a list can carry is a
+  `ScalarList` instead ([Arrays](postgres-types.md#arrays-scalarlist)).
 - **`Vector<Dims>`** is a real family for `vector(n)`: `number[]` in and out,
   distance filters and distance ordering under pgvector's four metrics, and a
   runtime check that every vector you pass has the declared dimensions.
@@ -32,7 +35,7 @@ CREATE TABLE documents (
   id serial PRIMARY KEY,
   handle citext NOT NULL UNIQUE,
   path ltree NOT NULL,
-  aliases citext[],
+  spans int4range[],
   embedding vector(3)
 );
 ```
@@ -55,7 +58,7 @@ export interface DocumentsBase {
   id: PKey<Auto<Numeric<number>>>;
   handle: Unique<Opaque<'citext'>>;
   path: Opaque<'ltree'>;
-  aliases: Nullable<Opaque<'citext[]'>>; // an array of an unmapped type: whole
+  spans: Nullable<Opaque<'int4range[]'>>; // an array no list carries: whole
   embedding: Nullable<Vector<3>>;
 }
 ```
@@ -102,10 +105,10 @@ const client: Client<Models> = createClient<Models>({
 });
 ```
 
-`citext` and `citext[]` need nothing: their carriers are still `string`. A codec
-for a type no model declares is rejected at `createClient`, so a typo in the key
-fails at startup rather than silently passing text through. Leaving out a
-required codec is a compile error on the options object.
+`citext` and `int4range[]` need nothing: their carriers are still `string`. A
+codec for a type no model declares is rejected at `createClient`, so a typo in
+the key fails at startup rather than silently passing text through. Leaving out
+a required codec is a compile error on the options object.
 
 ## Reading, writing and filtering Opaque columns
 
@@ -118,12 +121,12 @@ const doc = await client.document.create({
   data: {
     handle: 'Readme',
     path: ['docs', 'guide'], // the string[] carrier
-    aliases: '{README,Read-Me}', // text form: a Postgres array literal
+    spans: '{"[1,3)",empty}', // text form: a Postgres array literal
   },
 });
 doc.path satisfies string[];
 doc.handle satisfies string;
-doc.aliases satisfies string | null;
+doc.spans satisfies string | null;
 ```
 
 Filters are identity only, over the carrier. Primitive carriers keep the plain
@@ -137,7 +140,7 @@ await client.document.findMany({
   where: {
     handle: 'readme', // citext: Postgres compares case-insensitively
     path: { in: [['docs', 'guide'], ['docs', 'api']] },
-    aliases: { isNull: false },
+    spans: { isNull: false },
   },
 });
 

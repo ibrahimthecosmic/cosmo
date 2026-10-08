@@ -7,7 +7,7 @@
 import { test } from '../runtime.ts';
 import process from 'node:process';
 import postgres from 'postgres';
-import { createClient, type QueryEvent } from '../../src/mod.ts';
+import { CosmoError, createClient, type QueryEvent } from '../../src/mod.ts';
 import { cacheOf } from '../../src/client/cache.ts';
 import { assertThrows, sameValue } from './asserts.ts';
 import {
@@ -1630,6 +1630,123 @@ test('M4 live queries', async (t) => {
         groups.sub.destroy();
         list.sub.destroy();
       });
+
+      // B366: a patch the runtime refuses throws and leaves the live query on
+      // its old one, still refreshing — on every surface, and on navigation.
+      await t.step('a refused patch keeps the old query (B366)', async () => {
+        await syncStream();
+        const anchor = await client.label.findMany({
+          orderBy: { id: 'asc' },
+          pageSize: 1,
+        });
+        const subs = {
+          offset: watch(client.label.findMany({
+            orderBy: { id: 'asc' },
+            pageSize: 50,
+            subscribe: true,
+          })),
+          cursor: watch(client.label.findMany({
+            cursor: { id: anchor[0].id },
+            take: 50,
+            orderBy: { id: 'asc' },
+            subscribe: true,
+          })),
+          one: watch(client.label.findOne({
+            where: { id: anchor[0].id },
+            subscribe: true,
+          })),
+        };
+        const refusals: [keyof typeof subs, Loose][] = [
+          ['offset', { where: { nme: 'x' } }],
+          ['cursor', { where: { name: { in: 3 } } }],
+          ['one', { where: { id: { in: 3 } } }],
+        ];
+        for (const [kind, bad] of refusals) {
+          await subs[kind].seen('data');
+          let refused: unknown;
+          try {
+            subs[kind].sub.patch(bad);
+          } catch (error) {
+            refused = error;
+          }
+          assert(refused instanceof CosmoError, `${kind}: the patch throws`);
+          assert(subs[kind].count('patch') === 0, `${kind}: no patch event`);
+          assert(
+            JSON.stringify(subs[kind].sub.query.where ?? {}) ===
+              JSON.stringify(kind === 'one' ? { id: anchor[0].id } : {}),
+            `${kind}: the old query stays`,
+          );
+        }
+        let jumped: unknown;
+        try {
+          subs.offset.sub.jump(0);
+        } catch (error) {
+          jumped = error;
+        }
+        assert(jumped instanceof CosmoError, 'an invalid page throws');
+        const before = {
+          offset: subs.offset.count('data'),
+          cursor: subs.cursor.count('data'),
+          one: subs.one.count('data'),
+        };
+        await admin`update labels set name = name || '!' where id = ${
+          anchor[0].id
+        }`;
+        const [renamed] = await admin<{ name: string }[]>`
+          select name from labels where id = ${anchor[0].id}
+        `;
+        for (const kind of ['offset', 'cursor', 'one'] as const) {
+          const fresh = await subs[kind].atLeast('data', before[kind] + 1);
+          const value = fresh.args[0];
+          const row = kind === 'one' ? value : value.data[0];
+          assert(
+            row.name === renamed.name,
+            `${kind}: the old query refreshed, got ${JSON.stringify(row)}`,
+          );
+          assert(subs[kind].count('error') === 0, `${kind}: no error`);
+          subs[kind].sub.destroy();
+        }
+        await admin`update labels set name = rtrim(name, '!') where id = ${
+          anchor[0].id
+        }`;
+      });
+
+      // B373: a live query never runs inside `$transaction`.
+      await t.step(
+        'subscribe on a transaction client throws (B373)',
+        async () => {
+          await client.$transaction((tx: Loose) => {
+            for (
+              const open of [
+                () => tx.label.findMany({ subscribe: true }),
+                () => tx.label.findOne({ where: { id: 1 }, subscribe: true }),
+                () => tx.label.count({ subscribe: true }),
+                () => tx.label.aggregate({ _count: true, subscribe: true }),
+                () =>
+                  tx.label.groupBy({
+                    by: ['name'],
+                    _count: true,
+                    subscribe: true,
+                  }),
+              ]
+            ) {
+              let refused: Loose;
+              try {
+                open().destroy?.();
+              } catch (error) {
+                refused = error;
+              }
+              assert(
+                refused instanceof CosmoError &&
+                  refused.reason === 'invalid-state' &&
+                  refused.message.includes('open it on the root client'),
+                `refused: ${refused?.message}`,
+              );
+            }
+            return Promise.resolve();
+          });
+        },
+      );
 
       await t.step('destroy semantics + refresh failure retry', async () => {
         await syncStream();
@@ -3354,26 +3471,6 @@ test('M4 live queries', async (t) => {
           );
           jA.sub.destroy();
           jB.sub.destroy();
-        },
-      );
-
-      await t.step(
-        'subscribe inside $transaction rides client scope',
-        async () => {
-          await syncStream();
-          let w: Loose;
-          await client.$transaction((tx: Loose) => {
-            // Created inside the callback, but never adopting its connection —
-            // with max:1 the refresh could not even run while the transaction
-            // holds the pool's only connection (specs/transactions.md).
-            w = watch(tx.label.count({ subscribe: true }));
-            return Promise.resolve();
-          });
-          await w!.seen('data');
-          // The transaction is over; the subscription lives on the client.
-          await admin`insert into labels (name) values ('tx-scope')`;
-          await w!.next('data');
-          w!.sub.destroy();
         },
       );
 

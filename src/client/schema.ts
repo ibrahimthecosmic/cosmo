@@ -467,11 +467,13 @@ function validateColumns(
   meta: ModelMeta,
 ): void {
   for (const [prop, column] of Object.entries(meta.columns)) {
+    // An enum list's element is checked as the enum column's family is.
+    const family = column.decode.replace(/^scalarList:/, '');
     if (
-      column.decode.startsWith('enum:') &&
-      metadata.enums[column.decode.slice('enum:'.length)] === undefined
+      family.startsWith('enum:') &&
+      metadata.enums[family.slice('enum:'.length)] === undefined
     ) {
-      fail(`column ${modelKey}.${prop} references unknown ${column.decode}`);
+      fail(`column ${modelKey}.${prop} references unknown ${family}`);
     }
     if (column.custom === 'app' && !custom[modelKey]?.resolvers?.[prop]) {
       fail(

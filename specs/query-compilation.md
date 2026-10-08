@@ -152,8 +152,8 @@ Relations compile to `LEFT JOIN LATERAL (…) ON true` subqueries projected as
 JSON, one lateral per relation property, recursively:
 
 - **to-many** (`HasMany`, `HasManyThrough`): the lateral applies the embed's
-  `where`/`orderBy`/`take`/`skip`/`distinct` **per parent row** (this is what
-  LATERAL exists for) and aggregates with
+  `where`/`orderBy`/`pageSize`/`offset`/`distinct` **per parent row** (this is
+  what LATERAL exists for) and aggregates with
   `coalesce(jsonb_agg(… order by …), '[]')`.
 - **to-one** (`HasOne`, `BelongsTo`): the lateral is `LIMIT 1` projecting a
   single `jsonb` (or SQL `NULL` for a missing row — distinguishing "no row" from
@@ -459,9 +459,10 @@ there's no consumer otherwise).
   clause (B240). It changes no order there, but Postgres matches an index on it:
   `desc nulls last` over 1M rows was a seq scan and a sort (316 ms) where `desc`
   reads the index (0.06 ms).
-- **`take: 0`** embeds: compile to `'[]'::jsonb` without a lateral (skip the
+- **`pageSize: 0`** embeds: compile to `'[]'::jsonb` without a lateral (skip the
   join entirely); footprint still records the table (the shape depends on it — a
-  `patch` could raise `take`).
+  `patch` could raise `pageSize`). An embed takes `pageSize` / `offset`, and
+  refuses `take` / `skip` by name (they are a cursor's).
 - **Aggregates over empty groups / nullability**: decode honors
   `aggregates.md`'s precise result nullability; no SQL-shape impact.
 - **`jsonb_agg` row-size limits**: a nested result exceeding Postgres's 1GB

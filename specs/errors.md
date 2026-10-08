@@ -82,9 +82,9 @@ CosmoError                       every deliberate cosmo failure (unchanged)
 ├── QueryTimeoutError            a statement outlived the client's `queryTimeout`
 │     timeoutMs                  and was cancelled (cancellation.md, B196)
 └── DatabaseError                a PostgresError cosmo mapped
-      code, model?, schema?, table?, constraint?, cause
+      code, model?, verb?, schema?, table?, constraint?, cause
       ├── UniqueViolationError   23505   columns, props, group?, primaryKey
-      ├── ForeignKeyError        23503   columns, props, relation?, kind
+      ├── ForeignKeyError        23503 | 23001   columns, props, relation?, kind
       ├── NotNullViolationError  23502   column?, prop?
       ├── CheckViolationError    23514
       ├── ExclusionViolationError 23P01
@@ -105,8 +105,17 @@ Field rules:
   driver's `schema_name`/`table_name`/`constraint_name`, `undefined` when the
   server did not send them.
 - `model` is the model key whose table (or i18n shadow table) the error names;
-  `undefined` when the table is not in the metadata (a table outside the models,
-  or no `table_name` at all).
+  `undefined` when the table is not in the metadata (a table outside the
+  models). When the server names no table at all — a domain's `CHECK`, a
+  trigger's `RAISE … USING ERRCODE`, a value it rejected (`DataError`) — it is
+  the model of the statement that failed, and the message names that statement
+  (`check constraint "posint_check" violated on account.update`; B372).
+- `verb` is the model-client verb of the statement that failed (`create`,
+  `findMany`, …), on every mapped error a statement raised (B372).
+- A `DataError` for a value too long, out of range or of the wrong bit length
+  (`22001`, `22003`, `22026`) names the column when exactly one column of the
+  write's payload has the type the server's message names:
+  `cosmo: account.update: invalid data for account.name (character varying(5)) — value too long for type character varying(5) (SQLSTATE 22001)`.
 - `columns` are database column names, `props` the model property names they
   resolve to on `model` (in the same order; a column with no property — a shadow
   table's `lang`, say — is dropped from `props`, never from `columns`).
@@ -118,14 +127,16 @@ Field rules:
   nothing narrower than its columns.
 - `ForeignKeyError.kind` is `'missing'` when a write referenced a parent row
   that does not exist, `'referenced'` when a delete or key update left child
-  rows behind. In both cases the server names the **child** table (the one
-  carrying the constraint), so `model` is the child's. For `'missing'` the
-  detail's columns are the child's FK columns: `props` resolves them and
-  `relation` is the child's `belongsTo` over exactly those properties. For
-  `'referenced'` the detail's columns are the **parent's** key columns:
-  `columns` carries them, `props` is empty (they are not the child's
-  properties), and `relation` is the child's one `belongsTo` whose target owns
-  exactly those columns — undefined when none or several do.
+  rows behind. `23001` (an `ON DELETE` / `ON UPDATE RESTRICT` key, what Prisma
+  emits for every required relation) is always `'referenced'` (B367). In both
+  cases the server names the **child** table (the one carrying the constraint),
+  so `model` is the child's. For `'missing'` the detail's columns are the
+  child's FK columns: `props` resolves them and `relation` is the child's
+  `belongsTo` over exactly those properties. For `'referenced'` the detail's
+  columns are the **parent's** key columns: `columns` carries them, `props` is
+  empty (they are not the child's properties), and `relation` is the child's one
+  `belongsTo` whose target owns exactly those columns — undefined when none or
+  several do.
 - `NotNullViolationError.column`/`prop` come from `column_name` — the one
   constraint error where the server names the column directly.
 - `ConcurrencyError.code` is `'40001'` (serialization failure) or `'40P01'`
@@ -220,6 +231,7 @@ Key (email)=(a@b) already exists.
 Key (author_id, title)=(1, x) already exists.
 Key (user_id)=(9) is not present in table "users".
 Key (id)=(1) is still referenced from table "articles".
+Key (id)=(1) is referenced from table "articles".      -- 23001, RESTRICT
 ```
 
 `columns` is the parenthesised list before `=`; quoted identifiers are unquoted.
@@ -229,7 +241,8 @@ parse yields no columns — `columns` and `props` are then empty and
 `constraint`/`table` still identify the failure. `kind` for a foreign key falls
 back to the constraint's own table: `'missing'` when the error's table is the
 constraint's table and the detail says nothing, since a `'referenced'` error
-always carries the `still referenced` detail.
+always carries the `still referenced` detail (`23001` is `'referenced'` by its
+code alone).
 
 ### Messages
 
@@ -351,9 +364,20 @@ because the database has no way to know it was not what the caller meant.
 
 Every such message names the model, the path in the query object as the caller
 wrote it (`include.posts.where.title.contains`), and what arrived
-(`showPath`/`showValue`/`nearestName` in `context.ts`). None of them is a
-`DatabaseError`: nothing failed in the database, so there is no SQLSTATE to
-carry and `code` stays undefined.
+(`showPath`/`showValue`/`nearestName` in `context.ts`) — a string up to 64
+characters, then `…` and its length, so a request body is never echoed whole
+(B377). None of them is a `DatabaseError`: nothing failed in the database, so
+there is no SQLSTATE to carry and `code` stays undefined.
+
+**Where an error's stack ends** (B371). Every error a query raises carries the
+frames of the code that awaited it, on the failure path only — nothing is
+captured per call. A refusal is raised while the query compiles, inside the
+first `then`; `query-promise.ts#atCaller` rejects it from an async function
+after the caller's `await` has subscribed, so V8's async frames lead to the call
+site. A pass-through (`runStatement`) keeps the driver's object — class, `name`,
+`code` and fields — and gains `model`, `verb` and the caller's frames. A
+`QueryTimeoutError` is built in `runStatement` from the facts the timer took,
+not in the timer.
 
 ## Decisions
 

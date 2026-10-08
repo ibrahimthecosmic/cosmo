@@ -64,7 +64,7 @@ The update ops live beside their filter cousins — `operators.ts` is the
 field-operator module, and these are field-level operators for the write path:
 
 ```ts
-export type ScalarListUpdate<Type extends PGScalar> =
+export type ScalarListUpdate<Type extends JsonPure | Date | Uint8Array> =
   | Type[] // replace (existing spelling, unchanged)
   | {
     push?: Type | Type[];
@@ -150,7 +150,7 @@ through to the existing number/plain branches:
 {
   [Key in keyof _ScalarPart]?: Key extends keyof Model ? Unwrap<
       NonNullable<Model[Key]>,
-      ScalarList<PGScalar>
+      ScalarList<ListElement> // JsonPure | Date | Uint8Array (B368)
     > extends ScalarList<infer Type> ?
         | ScalarListUpdate<Unwrap<Type>>
         | Extract<_ScalarPart[Key], null>

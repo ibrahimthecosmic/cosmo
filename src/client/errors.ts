@@ -290,8 +290,11 @@ export interface DatabaseErrorOptions {
   /** SQLSTATE, verbatim. */
   code?: string;
   message?: string;
-  /** Model key whose table (or i18n shadow table) the error names. */
+  /** Model key whose table (or i18n shadow table) the error names — or,
+   * when the server named no table, the failed statement's model (B372). */
   model?: string;
+  /** The model-client verb of the statement that failed (B372). */
+  verb?: string;
   schema?: string;
   table?: string;
   constraint?: string;
@@ -303,6 +306,7 @@ export class DatabaseError extends CosmoError {
   override name = 'DatabaseError';
   readonly code: string;
   readonly model: string | undefined;
+  readonly verb: string | undefined;
   readonly schema: string | undefined;
   readonly table: string | undefined;
   readonly constraint: string | undefined;
@@ -318,6 +322,7 @@ export class DatabaseError extends CosmoError {
     });
     this.code = code;
     this.model = options.model;
+    this.verb = options.verb;
     this.schema = options.schema;
     this.table = options.table;
     this.constraint = options.constraint;
@@ -405,8 +410,9 @@ export class UniqueViolationError extends DatabaseError {
   }
 }
 
-/** SQLSTATE 23503. The server names the child table (the one carrying the
- * constraint) in both directions, so `model`/`props` are the child's. */
+/** SQLSTATE 23503, or 23001 for a `RESTRICT` key (always `referenced`). The
+ * server names the child table (the one carrying the constraint) in both
+ * directions, so `model`/`props` are the child's. */
 export class ForeignKeyError extends DatabaseError {
   override name = 'ForeignKeyError';
   readonly columns: readonly string[];
@@ -751,17 +757,25 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((key) => b.includes(key));
 }
 
-function label(model: RuntimeModel | undefined, table: string | undefined) {
-  return model?.key ?? table ?? 'the database';
+/** What a message names the failure on: the model the server's table maps
+ * to, the table itself, or — when the server named none (a domain's check,
+ * a trigger's raise, a value it rejected) — the statement that failed
+ * (B372). */
+function label(
+  model: RuntimeModel | undefined,
+  table: string | undefined,
+  op?: StatementOp,
+) {
+  return model?.key ?? table ??
+    (op === undefined ? 'the database' : `${op.model}.${op.verb}`);
 }
 
 function propList(
   model: RuntimeModel | undefined,
-  table: string | undefined,
+  owner: string,
   props: readonly string[],
   columns: readonly string[],
 ): string {
-  const owner = label(model, table);
   const names = model !== undefined && props.length > 0 ? props : columns;
   return names.map((name) => `${owner}.${name}`).join(', ');
 }
@@ -833,14 +847,88 @@ function unnamed(wire: Error & Wire, on: string): string {
   return `cosmo: ${on}: ${wire.message} (SQLSTATE ${wire.code})`;
 }
 
+/** `a` or `an` before a model key, by its first sound (B372): `an org`,
+ * `an update`, but `a user`, `a uuid`. */
+export function article(word: string): string {
+  return /^(?:[aeio]|u[^aeiou](?![aeiou]))/i.test(word) ? 'an' : 'a';
+}
+
+/** The type a typmod or range error names (B372): `value too long for type
+ * character varying(5)` (22001), `bit string length 3 does not match type
+ * bit(4)` (22026), `value "40000" is out of range for type smallint` (a
+ * bound value), `integer out of range` (arithmetic) and `numeric field
+ * overflow` with its precision in the detail (22003). Undefined for any other message —
+ * under a translated `lc_messages` too, where the error keeps its plain
+ * wording. */
+function rejectedType(wire: Wire): string | undefined {
+  const named =
+    /(?:value too long for type|does not match type|is out of range for type) (.+)$/
+      .exec(wire.message) ??
+      /^(smallint|integer|bigint) out of range$/.exec(wire.message);
+  if (named !== null) return named[1];
+  if (wire.message !== 'numeric field overflow') return undefined;
+  const precision = /precision (\d+), scale (\d+)/.exec(wire.detail ?? '');
+  return precision === null
+    ? undefined
+    : `numeric(${precision[1]},${precision[2]})`;
+}
+
+/** The one column of a write's payload that has the type a rejection names
+ * — `account.name (character varying(5))` — or undefined when none or
+ * several do. A domain column matches through its base type. */
+function rejectedColumn(
+  schema: RuntimeSchema,
+  wire: Wire,
+  op: StatementOp,
+): string | undefined {
+  const type = rejectedType(wire);
+  const model = schema.models[op.model];
+  if (type === undefined || model === undefined || op.query === undefined) {
+    return undefined;
+  }
+  // One domain hop is enough here: the message names the base type.
+  const bases = new Map<string, string>();
+  for (const meta of Object.values(schema.metadata.enums)) {
+    if (meta.kind !== 'domain') continue;
+    bases.set(meta.pgName, meta.baseType);
+    bases.set(`${meta.schema}.${meta.pgName}`, meta.baseType);
+  }
+  const props = new Set<string>();
+  for (const key of ['data', 'create', 'update']) {
+    const payload = op.query[key];
+    const rows = Array.isArray(payload) ? payload : [payload];
+    for (const row of rows) {
+      if (typeof row !== 'object' || row === null) continue;
+      for (const prop of Object.keys(row)) props.add(prop);
+    }
+  }
+  const matches = [...props].filter((prop) => {
+    const column = model.meta.columns[prop];
+    return column !== undefined &&
+      (column.pgType === type || bases.get(column.pgType) === type);
+  });
+  return matches.length === 1
+    ? `${model.key}.${matches[0]} (${type})`
+    : undefined;
+}
+
+/** The statement a driver error came from: its model, verb and query (a
+ * write's payload names the column a rejected value went to). */
+export interface StatementOp {
+  model: string;
+  verb: string;
+  query?: Record<string, unknown>;
+}
+
 /** Map a driver error to its cosmo class, or return it unchanged: anything
  * that is not a PostgresError of a listed SQLSTATE class passes through
  * (specs/errors.md "Non-goals"). */
 export function mapError(
   schema: RuntimeSchema,
   error: unknown,
-  opModel?: string,
+  op?: StatementOp,
 ): unknown {
+  const opModel = op?.model;
   if (
     error instanceof Error &&
     (error as { code?: unknown }).code === 'MAX_PARAMETERS_EXCEEDED'
@@ -867,17 +955,21 @@ export function mapError(
   const model = table === undefined
     ? undefined
     : schema.tables.get(`${wire.schema_name ?? 'public'}.${table}`);
+  // A failure the server named no table for is the statement's (B372).
   const info: DatabaseErrorInfo = {
     code,
-    model: model?.key,
+    model: model?.key ?? (table === undefined ? opModel : undefined),
+    verb: op?.verb,
     schema: wire.schema_name,
     table,
     constraint: wire.constraint_name,
     cause: wire,
   };
   const columns = keyColumns(wire.detail) ?? [];
-  const referenced = code === '23503' &&
-    wire.detail?.includes(' is still referenced from table ') === true;
+  // 23001 is an `ON DELETE/UPDATE RESTRICT` key (what Prisma emits for every
+  // required relation): always the referenced direction (B367).
+  const referenced = code === '23001' || (code === '23503' &&
+    wire.detail?.includes(' is still referenced from table ') === true);
   // In the referenced direction the key columns are the parent's, not the
   // named (child) table's — they resolve to no property of `model`.
   const props = model === undefined || referenced
@@ -918,11 +1010,11 @@ export function mapError(
         }
       }
       const primaryKey = complete && sameKeys(model!.meta.primaryKey, props);
-      const names = propList(model, table, props, columns);
+      const names = propList(model, label(model, table, op), props, columns);
       const message = names === ''
         ? `cosmo: unique constraint ${
           JSON.stringify(wire.constraint_name ?? '?')
-        } violated on ${label(model, table)}`
+        } violated on ${label(model, table, op)}`
         : `cosmo: ${names} must be unique${
           (props.length > 0 ? props : columns).length > 1 ? ' together' : ''
         } ${constraint}`;
@@ -935,6 +1027,7 @@ export function mapError(
         primaryKey,
       });
     }
+    case '23001':
     case '23503': {
       const kind = referenced ? 'referenced' : 'missing';
       let relation: string | undefined;
@@ -966,16 +1059,17 @@ export function mapError(
       }
       let message: string;
       if (kind === 'missing') {
-        const names = propList(model, table, props, columns);
-        const owner = names === '' ? label(model, table) : names;
-        message = `cosmo: ${owner} references a ${
-          relation === undefined
-            ? 'row'
-            : `${model!.meta.relations[relation].target} row`
-        } that does not exist ${constraint}`;
+        const names = propList(model, label(model, table, op), props, columns);
+        const owner = names === '' ? label(model, table, op) : names;
+        const target = relation === undefined
+          ? 'row'
+          : `${model!.meta.relations[relation].target} row`;
+        message = `cosmo: ${owner} references ${
+          article(target)
+        } ${target} that does not exist ${constraint}`;
       } else {
         const owner = relation === undefined
-          ? label(model, table)
+          ? label(model, table, op)
           : `${model!.key}.${relation}`;
         message =
           `cosmo: the row is still referenced by ${owner} ${constraint}`;
@@ -995,8 +1089,8 @@ export function mapError(
         ? undefined
         : propsOf(model, [column])[0];
       const name = column === undefined
-        ? label(model, table)
-        : `${label(model, table)}.${prop ?? column}`;
+        ? label(model, table, op)
+        : `${label(model, table, op)}.${prop ?? column}`;
       return new NotNullViolationError({
         ...info,
         message: `cosmo: ${name} must not be null`,
@@ -1008,19 +1102,19 @@ export function mapError(
       return new CheckViolationError({
         ...info,
         message: wire.constraint_name === undefined
-          ? unnamed(wire, label(model, table))
+          ? unnamed(wire, label(model, table, op))
           : `cosmo: check constraint ${
             JSON.stringify(wire.constraint_name)
-          } violated on ${label(model, table)}`,
+          } violated on ${label(model, table, op)}`,
       });
     case '23P01':
       return new ExclusionViolationError({
         ...info,
         message: wire.constraint_name === undefined
-          ? unnamed(wire, label(model, table))
+          ? unnamed(wire, label(model, table, op))
           : `cosmo: exclusion constraint ${
             JSON.stringify(wire.constraint_name)
-          } violated on ${label(model, table)}`,
+          } violated on ${label(model, table, op)}`,
       });
     case '57014':
       return new QueryCancelledError({
@@ -1069,10 +1163,16 @@ export function mapError(
         if (drift !== undefined) return drift;
       }
       if (code.startsWith('22')) {
+        const column = op === undefined
+          ? undefined
+          : rejectedColumn(schema, wire, op);
         return new DataError({
           ...info,
-          message:
-            `cosmo: invalid data for Postgres — ${wire.message} (SQLSTATE ${code})`,
+          message: `cosmo: ${
+            op === undefined ? '' : `${op.model}.${op.verb}: `
+          }invalid data for ${
+            column ?? 'Postgres'
+          } — ${wire.message} (SQLSTATE ${code})`,
         });
       }
       return error;

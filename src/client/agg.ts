@@ -14,6 +14,7 @@ import {
   foldLogic,
   i18nLateral,
   joinFragments,
+  jsonObject,
   negateTerm,
   newScope,
   type Path,
@@ -634,7 +635,7 @@ export function compileGroupByLive(
   const selectList = joinFragments(
     ctx,
     [
-      sql`jsonb_build_object(${joinFragments(ctx, pairs, ', ')}) as j`,
+      sql`${jsonObject(ctx, pairs)} as j`,
       ...orderItems.map((item, index) =>
         sql`${item.expr} as ${sql(`__o${index}`)}`
       ),

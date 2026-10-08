@@ -21,6 +21,9 @@ export interface IntrospectedColumn {
   /** The type spelled schema-qualified, when it lives outside `pg_catalog`
    * and `type` is not (`introspectCasts`, backlog B142). */
   cast?: string;
+  /** An array column's dimensions as its DDL declared them, when more than
+   * one (`pg_attribute.attndims`, B376). Postgres does not enforce them. */
+  dims?: number;
   /** The schema of the type's own `=` operator, when that is not
    * `pg_catalog` (an extension type's: citext, ltree). */
   eqSchema?: string;
@@ -260,7 +263,10 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                      'identity', CASE WHEN a.attidentity <> '' THEN true END,
                      'generated', CASE WHEN a.attgenerated <> '' THEN true END,
                      'nondeterministic',
-                       CASE WHEN coll.collisdeterministic = false THEN true END
+                       CASE WHEN coll.collisdeterministic = false THEN true END,
+                     -- int[][] as written in the DDL (B376): format_type
+                     -- spells every dimensionality as one [].
+                     'dims', CASE WHEN a.attndims > 1 THEN a.attndims END
                    )::jsonb
                  )::json
                  ORDER BY a.attnum

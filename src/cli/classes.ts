@@ -6,6 +6,7 @@
 // lets `customFrom` identify a (sub)class's model (specs/class-statics.md).
 // Output must be `deno fmt`-clean untouched, like every emitter.
 import type {
+  ColumnMeta,
   CosmoMetadata,
   DecodeFamily,
   EnumMeta,
@@ -138,7 +139,7 @@ function renderClass(
     // precedent.
     const carrier = column.codec !== undefined
       ? 'unknown'
-      : carrierFor(column.decode, aliasFor, imports);
+      : listDims(column, carrierFor(column.decode, aliasFor, imports));
     if (carrier === undefined) continue; // tsvector — not a data field
     // `unknown` already absorbs null; a `| null` arm would be noise.
     const type = column.nullable && carrier !== 'unknown'
@@ -162,6 +163,17 @@ function renderClass(
   }
   lines.push('}');
   return lines.join('\n') + '\n';
+}
+
+/** A multi-dimensional list's carrier (B376): one array per extra
+ * dimension the column declares. */
+function listDims(
+  column: ColumnMeta,
+  carrier: string | undefined,
+): string | undefined {
+  return column.decode.startsWith('scalarList:') && column.dims !== undefined
+    ? `${carrier}${'[]'.repeat(column.dims - 1)}`
+    : carrier;
 }
 
 function carrierFor(

@@ -55,7 +55,9 @@ export type ColumnMeta = {
   /** Spatial reference id, for geometry/geography columns. */
   srid?: number;
   /** Declared dimensions of a `vector(n)` column
-   * (specs/extensible-scalars.md); absent on a bare `vector`. */
+   * (specs/extensible-scalars.md); absent on a bare `vector`. On a list
+   * column, the array dimensions its DDL declared when more than one
+   * (`int[][]` is 2, B376). */
   dims?: number;
   /** The column is under a nondeterministic collation: `=` compares by the
    * collation, not by text, so no equality key is sound for it

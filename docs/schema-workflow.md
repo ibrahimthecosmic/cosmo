@@ -456,6 +456,25 @@ node --watch-path=src node_modules/cosmo/dist/cli/main.js generate
 deno run -A --watch=src ./node_modules/cosmo/dist/cli/main.js generate
 ```
 
+### Large schemas
+
+`generate` reads the entry file with the TypeScript checker, so it needs about
+the memory `tsc` needs to check the models: on a schema of 1,000 models,
+`cosmo
+generate` peaked at 554 MB, `tsc` on the entry file alone at 495 MB, and
+type-checking a one-line file that calls `createClient` over them at 912 MB.
+Node sizes its heap to about half of a container's memory, so in a 512 MB CI
+container both abort with "JavaScript heap out of memory". Give them the heap
+explicitly:
+
+```sh
+NODE_OPTIONS=--max-old-space-size=1536 pnpm exec cosmo generate --check
+NODE_OPTIONS=--max-old-space-size=1536 pnpm exec tsc --noEmit
+```
+
+The running client is not affected: it reads the generated JSON, never the
+TypeScript.
+
 ### `--classes` and class statics (optional)
 
 `generate --classes <path>` emits one plain class per entry model, mirroring its

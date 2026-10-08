@@ -18,10 +18,17 @@ import {
   compileFieldCondition,
   compileValueCondition,
   compileWhere,
+  jsonElement,
   rangeLiteral,
   tsQuery,
 } from '../../src/client/where.ts';
-import { joinFragments, newScope } from '../../src/client/context.ts';
+import { JsonNull } from '../../src/client/json-null.ts';
+import {
+  joinFragments,
+  jsonObject,
+  newScope,
+  showValue,
+} from '../../src/client/context.ts';
 import type { ColumnMeta } from '../../src/types/metadata.ts';
 import type { Fragment } from 'postgres';
 
@@ -1004,4 +1011,53 @@ test('joinFragments: long lists render flat, byte for byte as a fold would', () 
     'joinFragments over an empty list',
     'empty',
   );
+});
+
+// B365: Postgres caps a call at 100 arguments, so a row object past 50 keys
+// is built in 50-pair calls joined by `||` — the same object.
+test('jsonObject: past 50 pairs, chunks joined by ||', () => {
+  const c = ctx();
+  const pairs = (count: number) =>
+    Array.from(
+      { length: count },
+      (_, index) => c.sql`'k${c.sql.unsafe(String(index))}', ${index}`,
+    );
+  assertSql(jsonObject(c, []), "'{}'::jsonb", [], 'no pairs');
+  const fifty = render(jsonObject(c, pairs(50)));
+  assert(
+    fifty.text.startsWith('jsonb_build_object(') &&
+      !fifty.text.includes('||'),
+    'fifty pairs are one call',
+  );
+  const wide = render(jsonObject(c, pairs(120)));
+  assertEq(
+    wide.text.match(/jsonb_build_object\(/g)?.length,
+    3,
+    '120 pairs are three calls',
+  );
+  assert(
+    wide.text.startsWith('(jsonb_build_object(') &&
+      wide.text.includes(") || jsonb_build_object('k50', $51"),
+    `joined by || at pair 50: ${wide.text.slice(0, 80)}`,
+  );
+  assertEq(wide.params.length, 120, 'every value bound once');
+});
+
+// B377: a refusal echoes a string up to 64 characters, then its length.
+test('showValue: a long string is cut, with its length', () => {
+  assertEq(showValue('a'.repeat(64)), JSON.stringify('a'.repeat(64)), '64');
+  assertEq(
+    showValue('a'.repeat(1_000_000)),
+    `${JSON.stringify(`${'a'.repeat(64)}…`)} (1000000 characters)`,
+    'a megabyte',
+  );
+});
+
+// B368: a json list's element is its document text — the JsonNull sentinel
+// the document `null`, a bare `null` the SQL NULL element.
+test('jsonElement: documents, the document null and the SQL NULL', () => {
+  assertEq(jsonElement({ a: [1] }, ['docs', 0]), '{"a":[1]}', 'a document');
+  assertEq(jsonElement([1, 2], ['docs', 1]), '[1,2]', 'an array document');
+  assertEq(jsonElement(JsonNull, ['docs', 2]), 'null', 'the document null');
+  assertEq(jsonElement(null, ['docs', 3]), null, 'the SQL NULL');
 });

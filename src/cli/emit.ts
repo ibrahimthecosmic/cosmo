@@ -670,7 +670,7 @@ function renderColumn(
   const imports: string[] = [];
   const enumRefs: string[] = [];
 
-  const mapped = mapPgType(column.type, registry);
+  const mapped = mapPgType(column.type, registry, column.dims);
   let source = mapped.source;
   let weights: Record<string, 'A' | 'B' | 'C' | 'D'> | undefined;
   let tsConfig: TsVectorConfig | undefined;

@@ -356,9 +356,12 @@ step 8).
    does a URL naming the wrong database.
 2. Map PG types → tag spellings (`scalars.md` families, `Enum<T>` for emitted
    enum types, range flavors, PostGIS types with SRID from `geometry_columns`,
-   `ScalarList` for arrays — `text`/`uuid`/numeric/boolean elements, the
-   `PGScalar` bound — `Json` as `Json<unknown>` for the user to narrow, pgvector
-   `Vector<n>`, and `Opaque<'<pgtype>'>` for everything else —
+   `ScalarList` for arrays of every element family a scalar column decodes —
+   enums, dates, numerics, bytes, JSON documents, interval/time and
+   inet/cidr/macaddr/citext text, a domain's base (B368), nested one array per
+   extra dimension `pg_attribute.attndims` records (`int[][]` is
+   `ScalarList<number[]>`, B376) — `Json` as `Json<unknown>` for the user to
+   narrow, pgvector `Vector<n>`, and `Opaque<'<pgtype>'>` for everything else —
    `extensible-scalars.md`). The input is `format_type()` output, so a typmod
    spelled in words is still the same family (`interval year to month` is
    `Interval`), and a **user type whose name shadows a built-in**

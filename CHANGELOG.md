@@ -10,7 +10,8 @@ under real anomalies; then the twentieth's (B340–B352): code generic over cosm
 the database's own history, a frozen process, real hand-written queries,
 libraries around cosmo, and files from another OS; then the twenty-first's
 (B353–B363): randomized schemas, upgrading from v0.16.0, and porting from
-TypeORM.
+TypeORM; then the twenty-second's (B365–B378): randomized live queries, runtime
+error messages read, a memory-starved host, and every Postgres type.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -55,6 +56,19 @@ type-checks (B360) — it was a `NotNullViolationError` at runtime; write
 `delete`, `upsert`, `connect`) is refused (B353). A `tsvector` in a payload is
 refused (B359). `pull` refuses to replace a cache a newer cosmo wrote unless
 `--force` (B357).
+
+Arrays of enums, dates, timestamps, numerics, `jsonb`, `bytea`, intervals,
+times, `inet` / `cidr` / `macaddr` / `citext` and a domain's base type pull as
+`ScalarList` instead of `Opaque<'x[]'>` on the next `pull` (B368): they read as
+arrays of the element's carrier (`Mood[]`, `Date[]`, `string[]`, `Uint8Array[]`,
+documents) and write as arrays, where they read and wrote the Postgres array
+literal. A column declared `int[][]` pulls as `ScalarList<number[]>` (B376). An
+`inet` reads `10.0.0.1`, not `10.0.0.1/32` (B375). A live delta's `added` /
+`changed` rows always carry the primary key (B370). `subscribe` on a
+transaction's client now throws (B373); open the subscription on the root
+client. On an `Opaque` geometric or `xml` column, `eq` / `neq` / `in` / `notIn`
+no longer type-check (B374) — Postgres has no `=` for them, and the runtime
+refuses them by name.
 
 ### Added
 
@@ -107,9 +121,33 @@ refused (B359). `pull` refuses to replace a cache a newer cosmo wrote unless
 - **Guides**: batching point reads with DataLoader, Prisma's same-tick batching
   being gone (B350); what the typed builder does not express — window functions,
   `UNION`, `ROLLUP`, recursive CTEs — and `$execute` with a row type (B351).
+- **Guides**: large schemas (B378) — `generate` needs about the memory `tsc`
+  needs to check the models (554 MB at 1,000 models), and the
+  `NODE_OPTIONS=--max-old-space-size` that keeps it inside a 512 MB container.
 
 ### Changed
 
+- **Arrays are lists of every element family** (B368): `ScalarList` takes enum,
+  date and timestamp, numeric, json, bytea, interval, time and inet-family
+  elements, and a domain's base; reads go through the four decode paths (direct,
+  include, live, a mutation's row) as the scalar would, writes and `push` /
+  `remove` serialize element by element, and filters bind the same literal.
+  `ScalarList`'s element bound is `JsonPure | Date | Uint8Array`.
+- **`int[][]` is a list of arrays** (B376): `pull` reads
+  `pg_attribute.attndims`, and the artifact records it as the column's `dims`.
+- **A delta row names its row** (B370): `added` / `changed` carry the key
+  columns even when the projection leaves them out (typed `Row & Key`); `data`
+  stays the projection.
+- **`subscribe` inside `$transaction` is refused** (B373, `invalid-state`): it
+  opened a client-scope subscription whose first read raced the transaction.
+- **Errors name the statement** (B372): a failure the server names no table for
+  (a domain's check, a trigger's raise, a rejected value) carries the
+  statement's `model`, and every mapped error its `verb`; a `DataError` names
+  the payload column when exactly one has the rejected type
+  (`invalid data for account.name (character varying(5))`). "references an org
+  row", not "a org".
+- **Refusals echo at most 64 characters of a string** (B377), then `…` and the
+  length; `docs/errors.md` lists them under "What errors contain".
 - **Unreleased `main` calls itself `0.17.0-dev`** (B363): an artifact generated
   from a commit between releases is no longer stamped with the last release,
   which that release then refused as newer than itself.
@@ -160,6 +198,29 @@ refused (B359). `pull` refuses to replace a cache a newer cosmo wrote unless
 
 ### Fixed
 
+- **A model read with more than 50 columns could not be included or live**
+  (B365): every live query on it and every to-one include of it failed with a
+  raw `54023`, "cannot pass more than 100 arguments to a function". A row object
+  is built in 50-pair `jsonb_build_object` calls joined by `||`.
+- **A refused `patch()` installed the refused query** (B366): the throw left the
+  subscription refreshing a query it could not compile, an `error` per refresh
+  and `current` frozen. A patch or a page move compiles first and leaves the old
+  query running when refused.
+- **`ON DELETE RESTRICT` passed through** (B367): `23001` is a
+  `ForeignKeyError { kind: 'referenced' }` — what every Prisma-migrated required
+  relation raises.
+- **A domain over an array could not be written** (B369): its payload check read
+  the domain, not the array under it.
+- **Stacks ended inside cosmo or the driver** (B371): a refusal, a pass-through
+  (a trigger's `RAISE`, a missing function) and a `QueryTimeoutError` carry the
+  frames of the code that awaited the query; a pass-through also gains `model`
+  and `verb`. Nothing is captured until something fails.
+- **Equality on a type with no `=`** (B374): `eq` / `neq` / `in` / `notIn` on a
+  `point`, `polygon`, `box`, `path`, `line`, `lseg`, `circle` or `xml` column,
+  and any filter on a `json[]` list, reached Postgres as a raw `42883`.
+- **An `Opaque` `inet` read with its netmask** (B375).
+- **`generate --classes` crashed on an enum list**, and the artifact left out an
+  enum used only by a list (found building B368).
 - **`patch` on an unnarrowed json column was TS2589** (B364): on
   `Json<JsonPure>`, what `pull` emits for every json column, any `update` with
   `{ patch: [...] }` failed to compile. Under an unnarrowed document (or a

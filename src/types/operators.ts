@@ -5,7 +5,6 @@ import type {
   JsonObject,
   JsonPure,
   NumericPure,
-  PGScalar,
   RangeFlavor,
   RangeValue,
 } from './core.ts';
@@ -470,7 +469,7 @@ export type ListUpdateRefs = { set: unknown; push: unknown; element: unknown };
 export type NoListUpdateRefs = { set: never; push: never; element: never };
 /** @internal */
 export type ScalarListUpdate<
-  Type extends PGScalar,
+  Type extends JsonPure | Date | Uint8Array,
   R extends ListUpdateRefs = NoListUpdateRefs,
 > =
   | Type[] // replace (existing spelling, unchanged)
@@ -535,7 +534,7 @@ export type JsonUpdate<Shape extends JsonPure> =
 // `R` is the kit of the list's own class (another list of its elements'
 // class), `L` the kit of the number `length` derives from the list.
 export interface ScalarListOperators<
-  Type extends PGScalar,
+  Type extends JsonPure | Date | Uint8Array,
   R extends RefKit = NoRefs,
   L extends RefKit = NoRefs,
 > {

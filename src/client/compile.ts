@@ -16,6 +16,7 @@ import {
   type Ctx,
   i18nLateral,
   joinFragments,
+  jsonObject,
   modelOf,
   nearestName,
   newScope,
@@ -465,6 +466,14 @@ export function valueExpr(
   // Extensible scalars (specs/extensible-scalars.md): the text form on both
   // transports — to_jsonb would route through a type's own json cast (hstore
   // has one) and a driver-side parser would change the native shape.
+  // An opaque value is its type's output text. `::text` is that text for
+  // every type an Opaque column holds but `inet`, whose cast is a function
+  // of its own: `text(inet)` appends a full netmask (`10.0.0.1/32`) that
+  // psql, the driver and replication never show (B375). `format` reads the
+  // output function, and turns NULL into '' — hence the guard.
+  if (family === 'opaque' && typesOf(ctx.schema)(column) === 'inet') {
+    return sql`case when ${ref} is not null then format('%s', ${ref}) end`;
+  }
   if (family === 'opaque' || family === 'vector') return sql`${ref}::text`;
   if (transport === 'native') {
     // A date-family value reads as text (decode.ts#dateParser): a naive
@@ -480,7 +489,13 @@ export function valueExpr(
   if (family === 'bigint' || family === 'decimal') return sql`${ref}::text`;
   if (family.startsWith('range:')) return sql`${ref}::text`;
   if (family === 'bytes') return sql`encode(${ref}, 'base64')`;
-  if (family === 'scalarList:bigint') return sql`${ref}::text[]`;
+  if (family === 'scalarList:bigint' || family === 'scalarList:decimal') {
+    return sql`${ref}::text[]`;
+  }
+  if (family === 'scalarList:bytes') {
+    // Each element as base64, as the scalar rides (B368).
+    return sql`case when ${ref} is null then null else array(select encode(e.v, 'base64') from unnest(${ref}) with ordinality as e(v, n) order by e.n) end`;
+  }
   return ref;
 }
 
@@ -779,13 +794,7 @@ function buildProjection(
       );
       // A `_count` that counts nothing (`{ select: {} }`, or `true` on a
       // model with no list relation) is `{}`, as it is natively (B114).
-      projection.items.push(
-        pairs.length === 0
-          ? sql`'_count', jsonb_build_object()`
-          : sql`'_count', jsonb_build_object(${
-            joinFragments(ctx, pairs, ', ')
-          })`,
-      );
+      projection.items.push(sql`'_count', ${jsonObject(ctx, pairs)}`);
       projection.plan.props['_count'] = {
         kind: 'count',
         entries: count.entries.map(({ name }) => ({ name, alias: name })),
@@ -1008,11 +1017,6 @@ function hopSources(
     });
   }
   return sources;
-}
-
-function jsonObject(ctx: Ctx, pairs: Fragment[]): Fragment {
-  if (pairs.length === 0) return ctx.sql`'{}'::jsonb`;
-  return ctx.sql`jsonb_build_object(${joinFragments(ctx, pairs, ', ')})`;
 }
 
 // ---------------------- relation `_count` (specs/aggregates.md) -----------

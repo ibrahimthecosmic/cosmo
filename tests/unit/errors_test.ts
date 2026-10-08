@@ -5,6 +5,7 @@
 import { test } from '../runtime.ts';
 import { assert, assertEq, METADATA, SCHEMA, schemaFor, sql } from './util.ts';
 import {
+  article,
   CheckViolationError,
   ConcurrencyError,
   CosmoError,
@@ -31,6 +32,7 @@ import {
 import { describe } from '../../src/client/cache.ts';
 import { createClient } from '../../src/client/mod.ts';
 import { queryPromise } from '../../src/client/query-promise.ts';
+import { appendCaller } from '../../src/client/execute.ts';
 
 // deno-lint-ignore no-explicit-any
 type Loose = any;
@@ -467,7 +469,11 @@ test('observability: toSQL describes without dispatching', async () => {
 // message says which.
 test('errors: 42703 names what the artifact declares', () => {
   const drift = (message: string, opModel?: string) =>
-    mapError(SCHEMA, pg({ code: '42703', message }), opModel);
+    mapError(
+      SCHEMA,
+      pg({ code: '42703', message }),
+      opModel === undefined ? undefined : { model: opModel, verb: 'findMany' },
+    );
 
   // The failing op's own model answers first, so a column name several
   // models share is unambiguous when the op resolves it.
@@ -569,7 +575,11 @@ test('errors: an unpopulated materialized view names its $refresh (B118)', () =>
   });
   const message = 'materialized view "daily" has not been populated';
   const mapped = (models: typeof schema, opModel?: string) =>
-    mapError(models, pg({ code: '55000', message }), opModel) as Loose;
+    mapError(
+      models,
+      pg({ code: '55000', message }),
+      opModel === undefined ? undefined : { model: opModel, verb: 'findMany' },
+    ) as Loose;
 
   const own = mapped(schema, 'dailyArchive');
   assert(own instanceof ViewNotPopulatedError, 'the class');
@@ -780,5 +790,269 @@ test('errors: a standby recovery conflict says so, not "retry the transaction" (
     (map({ code: '40P01', message }) as ConcurrencyError).message,
     `cosmo: a standby cancelled the read on a conflict with recovery — ${message} — read it again, or on the primary (SQLSTATE 40P01)`,
     'no detail: the message',
+  );
+});
+
+// B367: `ON DELETE RESTRICT` (23001) is the referenced direction by its code
+// alone — what Prisma emits for every required relation.
+test('errors: 23001 maps like a referenced 23503 (B367)', () => {
+  const restrict = map({
+    code: '23001',
+    message:
+      'update or delete on table "users" violates RESTRICT setting of foreign key constraint "posts_author_id_fkey" on table "posts"',
+    detail: 'Key (id)=(1) is referenced from table "posts".',
+    schema_name: 'public',
+    table_name: 'posts',
+    constraint_name: 'posts_author_id_fkey',
+  }) as ForeignKeyError;
+  assert(restrict instanceof ForeignKeyError, 'class');
+  assertEq(
+    [restrict.code, restrict.kind, restrict.model, restrict.relation],
+    ['23001', 'referenced', 'post', 'author'],
+    'fields',
+  );
+  assertEq(restrict.columns, ['id'], 'the parent key columns');
+  assertEq(restrict.props, [], 'no child props');
+  assertEq(
+    restrict.message,
+    'cosmo: the row is still referenced by post.author (constraint posts_author_id_fkey)',
+    'message',
+  );
+});
+
+// B372: a failure the server names no table for is the statement's — model,
+// verb, and a message that names it; a rejected value names its column when
+// exactly one column of the payload has the type the server named.
+test('errors: unattributed failures name the statement (B372)', () => {
+  const op = (verb: string, query?: Record<string, unknown>) => ({
+    model: 'user',
+    verb,
+    query,
+  });
+  const check = mapError(
+    SCHEMA,
+    pg({
+      code: '23514',
+      message: 'value for domain posint violates check constraint',
+      constraint_name: 'posint_check',
+    }),
+    op('update'),
+  ) as CheckViolationError;
+  assertEq([check.model, check.verb], ['user', 'update'], 'model and verb');
+  assertEq(
+    check.message,
+    'cosmo: check constraint "posint_check" violated on user.update',
+    'named for the statement',
+  );
+  // A table the server did name stays the error's, whatever the statement.
+  const named = mapError(
+    SCHEMA,
+    pg({ code: '23514', table_name: 'posts', constraint_name: 'c' }),
+    op('create'),
+  ) as CheckViolationError;
+  assertEq(
+    [named.model, named.verb],
+    ['post', 'create'],
+    'the server named it',
+  );
+  // A trigger's unique raise names no table and no key.
+  const unique = mapError(
+    SCHEMA,
+    pg({ code: '23505', constraint_name: 'imaginary_uk' }),
+    op('create'),
+  ) as UniqueViolationError;
+  assertEq(
+    unique.message,
+    'cosmo: unique constraint "imaginary_uk" violated on user.create',
+    'trigger unique',
+  );
+
+  const data = (
+    message: string,
+    query?: Record<string, unknown>,
+    detail?: string,
+  ) =>
+    (mapError(
+      SCHEMA,
+      pg({ code: '22003', message, detail }),
+      op('update', query),
+    ) as DataError).message;
+  assertEq(
+    data('integer out of range', { data: { age: 1e12, name: 'x' } }),
+    'cosmo: user.update: invalid data for user.age (integer) — integer out of range (SQLSTATE 22003)',
+    'the one integer column of the payload',
+  );
+  assertEq(
+    data('integer out of range', { data: { age: 1e12, id: 1 } }),
+    'cosmo: user.update: invalid data for Postgres — integer out of range (SQLSTATE 22003)',
+    'two integer columns: neither is named',
+  );
+  assertEq(
+    data('integer out of range', {
+      create: { name: 'x' },
+      update: { age: 1e12 },
+    }),
+    'cosmo: user.update: invalid data for user.age (integer) — integer out of range (SQLSTATE 22003)',
+    "an upsert's branches",
+  );
+  assertEq(
+    data('integer out of range', { data: [{ age: 1 }, null, { nope: 1 }] }),
+    'cosmo: user.update: invalid data for user.age (integer) — integer out of range (SQLSTATE 22003)',
+    "a batch's rows",
+  );
+  assertEq(
+    data('value "1e12" is out of range for type integer', {
+      data: { age: 1e12 },
+    }),
+    'cosmo: user.update: invalid data for user.age (integer) — value "1e12" is out of range for type integer (SQLSTATE 22003)',
+    'a bound value out of range',
+  );
+  assertEq(
+    data('integer out of range', undefined),
+    'cosmo: user.update: invalid data for Postgres — integer out of range (SQLSTATE 22003)',
+    'no payload',
+  );
+  assertEq(
+    data('value too long for type character varying(5)', { data: { age: 1 } }),
+    'cosmo: user.update: invalid data for Postgres — value too long for type character varying(5) (SQLSTATE 22003)',
+    'no column of that type',
+  );
+  assertEq(
+    data('numeric field overflow', { data: { age: 1 } }, 'A field with …'),
+    'cosmo: user.update: invalid data for Postgres — numeric field overflow (SQLSTATE 22003)',
+    'an overflow without its precision',
+  );
+  assertEq(
+    data('numeric field overflow', { data: { age: 1 } }),
+    'cosmo: user.update: invalid data for Postgres — numeric field overflow (SQLSTATE 22003)',
+    'an overflow with no detail at all',
+  );
+  assertEq(
+    data('division by zero', { data: { age: 1 } }),
+    'cosmo: user.update: invalid data for Postgres — division by zero (SQLSTATE 22003)',
+    'a message that names no type',
+  );
+  // A domain column matches through its base type; the bit and numeric
+  // spellings parse.
+  const domains = schemaFor({
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      user: {
+        ...METADATA.models.user,
+        columns: {
+          ...METADATA.models.user.columns,
+          name: { ...METADATA.models.user.columns.name, pgType: 'short' },
+          secret: {
+            ...METADATA.models.user.columns.secret,
+            pgType: 'numeric(4,2)',
+          },
+          email: { ...METADATA.models.user.columns.email, pgType: 'bit(4)' },
+        },
+      },
+    },
+    enums: {
+      ...METADATA.enums,
+      short: {
+        kind: 'domain',
+        pgName: 'short',
+        schema: 'public',
+        baseType: 'character varying(5)',
+      },
+    },
+  });
+  const named22 = (code: string, message: string, detail?: string) =>
+    (mapError(
+      domains,
+      pg({ code, message, detail }),
+      op('create', { data: { name: 'x', secret: '1', email: '1' } }),
+    ) as DataError).message;
+  assertEq(
+    named22('22001', 'value too long for type character varying(5)'),
+    'cosmo: user.create: invalid data for user.name (character varying(5)) — value too long for type character varying(5) (SQLSTATE 22001)',
+    'a domain over the type',
+  );
+  assertEq(
+    named22(
+      '22003',
+      'numeric field overflow',
+      'A field with precision 4, scale 2 must round to an absolute value less than 10^2.',
+    ),
+    'cosmo: user.create: invalid data for user.secret (numeric(4,2)) — numeric field overflow (SQLSTATE 22003)',
+    'numeric precision from the detail',
+  );
+  assertEq(
+    named22('22026', 'bit string length 3 does not match type bit(4)'),
+    'cosmo: user.create: invalid data for user.email (bit(4)) — bit string length 3 does not match type bit(4) (SQLSTATE 22026)',
+    'a bit length',
+  );
+  // No statement (a raw driver error mapped by hand): the old wording.
+  assertEq(
+    (map({ code: '22003', message: 'integer out of range' }) as DataError)
+      .message,
+    'cosmo: invalid data for Postgres — integer out of range (SQLSTATE 22003)',
+    'no op',
+  );
+  // The article fits the target's sound.
+  assertEq(
+    ['user', 'org', 'update', 'uuid', 'item'].map(article),
+    ['a', 'an', 'an', 'a', 'an'],
+    'articles',
+  );
+  assertEq(
+    (map({
+      code: '23503',
+      detail: 'Key (author_id)=(9) is not present in table "users".',
+      table_name: 'posts',
+      constraint_name: 'posts_author_id_fkey',
+    }) as ForeignKeyError).message,
+    'cosmo: post.authorId references a user row that does not exist (constraint posts_author_id_fkey)',
+    'in the message',
+  );
+});
+
+// B371: the caller's frames are appended to a stack once, by redefining it —
+// the driver's PostgresError redefines its own `stack` read-only (but
+// configurable). One that is neither is left alone.
+test('errors: appendCaller appends the frames a stack lacks', () => {
+  const here = new Error('here');
+  here.stack = 'Error: here\n    at appendCaller\n    at async caller (a.ts:1)';
+  const error = new Error('x');
+  error.stack = 'Error: x\n    at inside (b.ts:2)';
+  Object.defineProperty(error, 'stack', {
+    value: error.stack,
+    writable: false,
+  });
+  appendCaller(error, here);
+  assertEq(
+    error.stack,
+    'Error: x\n    at inside (b.ts:2)\n    at async caller (a.ts:1)',
+    'appended',
+  );
+  appendCaller(error, here);
+  assertEq(
+    error.stack!.split('async caller').length,
+    2,
+    'once, however often it is asked',
+  );
+  const frozen = new Error('y');
+  Object.defineProperty(frozen, 'stack', {
+    value: 'Error: y',
+    writable: false,
+    configurable: false,
+  });
+  appendCaller(frozen, here);
+  assertEq(frozen.stack, 'Error: y', 'a frozen stack stays');
+  // A stack it only inherits becomes its own, unenumerable as V8's.
+  const inherited = Object.create(new Error('z')) as Error;
+  appendCaller(inherited, here);
+  assert(Object.hasOwn(inherited, 'stack'), 'an own stack');
+  assert(
+    inherited.stack!.endsWith('\n    at async caller (a.ts:1)'),
+    `appended, got ${inherited.stack}`,
+  );
+  assert(
+    !Object.keys(inherited).includes('stack'),
+    'and not enumerable',
   );
 });

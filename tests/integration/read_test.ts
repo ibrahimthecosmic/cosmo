@@ -202,14 +202,14 @@ test('M2 read path', async (t) => {
             assertSame(alice.nickname, 'ally', 'varchar');
             assertSame(alice.countryCode, 'US', 'char(2)');
             assertSame(alice.balance, '12.34', 'domain numeric carrier');
-            // Types with no family pass through as their text form
-            // (specs/extensible-scalars.md): xml, and an array of a type
-            // ScalarList does not carry.
+            // A type with no family passes through as its text form
+            // (specs/extensible-scalars.md); a timestamptz[] is a list of
+            // Dates (B368).
             assertSame(alice.legacyBlob, '<x/>', 'opaque xml');
             assertSame(
               alice.legacyTimes,
-              '{"2026-01-01 00:00:00+00"}',
-              'opaque timestamptz[] (array literal text)',
+              [new Date('2026-01-01T00:00:00Z')],
+              'timestamptz[] as Dates',
             );
             assertSame(
               alice.createdAt,

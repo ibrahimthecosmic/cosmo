@@ -123,8 +123,9 @@ byAuthor.on('data', ({ data }) => {
 ```
 
 `subscribe` is top level only. It is rejected inside `include` / nested
-`select`, and a live query never runs inside `$transaction` (a subscription
-outlives any transaction).
+`select`, and a live query never runs inside `$transaction`: a subscription
+outlives any transaction, so `subscribe` on a transaction's client throws
+(`invalid-state`) — open it on the root client.
 
 ## The events
 
@@ -172,17 +173,23 @@ feed.on('delta', ({ added, changed, removed }, last) => {
 });
 ```
 
-`added` and `changed` carry whole rows, typed exactly like the ones in `data`.
-`removed` carries primary keys only, because the row is gone. The key is always
-there even when your projection leaves it out:
+`added` and `changed` carry whole rows, typed like the ones in `data`. `removed`
+carries primary keys only, because the row is gone. The key is always there even
+when your projection leaves it out — in `removed`, and in every `added` and
+`changed` row, so a copy keyed by it applies a delta exactly (`data` stays your
+projection):
 
 ```ts
 const names = client.post.findMany({
-  select: { title: true }, // no `id` in the payload
+  select: { title: true }, // no `id` in `data`
   pageSize: 20,
   subscribe: true,
 });
-names.on('delta', ({ removed }) => removed.map((key) => key.id)); // still keyed
+const byId = new Map<number, string>();
+names.on('delta', ({ added, changed, removed }) => {
+  for (const row of [...added, ...changed]) byId.set(row.id, row.title);
+  for (const key of removed) byId.delete(key.id);
+});
 ```
 
 Four things are worth knowing:

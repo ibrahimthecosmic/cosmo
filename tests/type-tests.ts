@@ -96,6 +96,7 @@ import type {
   Include,
   Int4Range,
   Int8Range,
+  Interval,
   Json,
   JsonOperators,
   JsonPure,
@@ -8691,3 +8692,91 @@ void (async () => {
     data: { rec: { patch: 1 } },
   });
 })();
+
+// ---------------- Round 22 (B368, B370, B374, B376) --------------------------
+// B368: a list of any family cosmo decodes — enum labels, Dates, decimals as
+// strings, bytes, JSON documents, interval/time text — not the array literal.
+// B376: `int[][]` is a list of arrays. B374: an Opaque type Postgres has no
+// `=` for takes `isNull` alone.
+type R22Mood = 'calm' | 'loud';
+interface R22Lists {
+  id: PKey<Auto<Numeric<number>>>;
+  moods: ScalarList<Enum<R22Mood>>;
+  days: Nullable<ScalarList<Date>>;
+  prices: ScalarList<Decimal>;
+  files: ScalarList<Bytes>;
+  docs: ScalarList<JsonPure>;
+  spans: ScalarList<Interval>;
+  grid: ScalarList<number[]>;
+  spot: Nullable<Opaque<'point'>>;
+  spots: Opaque<'point[]'>;
+  title: string;
+}
+type R22Models = { lists: ModelEntry<R22Lists> };
+declare const r22: Client<R22Models>;
+type R22Row = Result<R22Lists>;
+type _r22a = Expect<Eq<R22Row['moods'], R22Mood[]>>;
+type _r22b = Expect<Eq<R22Row['days'], Date[] | null>>;
+type _r22c = Expect<Eq<R22Row['prices'], string[]>>;
+type _r22d = Expect<Eq<R22Row['files'], Uint8Array[]>>;
+type _r22e = Expect<Eq<R22Row['docs'], JsonPure[]>>;
+type _r22f = Expect<Eq<R22Row['spans'], string[]>>;
+type _r22g = Expect<Eq<R22Row['grid'], number[][]>>;
+const _r22Where: Where<R22Lists> = {
+  moods: { contains: ['calm'] },
+  days: { overlap: [new Date()] },
+  files: { contains: [new Uint8Array([1])] },
+  docs: { contains: [{ a: 1 }] },
+  grid: { contains: [[1, 2]] },
+  spot: { isNull: false },
+  spots: { isNull: true },
+};
+const _r22WhereBad1: Where<R22Lists> = {
+  // @ts-expect-error an enum list's operators take its labels
+  moods: { contains: ['quiet'] },
+};
+const _r22WhereBad2: Where<R22Lists> = {
+  // @ts-expect-error a point has no `=`: no equality operator takes a value
+  spot: { eq: '(1,2)' },
+};
+const _r22WhereBad3: Where<R22Lists> = {
+  // @ts-expect-error nor a plain-value shorthand
+  spot: '(1,2)',
+};
+const _r22WhereBad4: Where<R22Lists> = {
+  // @ts-expect-error nor `in`, on a point list either
+  spots: { in: ['{}'] },
+};
+const _r22Create: CreatePayload<R22Lists> = {
+  moods: ['loud'],
+  prices: ['1.10'],
+  files: [new Uint8Array([1])],
+  docs: [{ a: [1, 2] }, null, 'x'],
+  spans: ['1 day'],
+  grid: [[1, 2], [3, 4]],
+  spots: '{"(1,2)"}',
+  title: 't',
+};
+const _r22Update: UpdatePayload<R22Lists> = {
+  moods: { push: 'calm', remove: 'loud' },
+  days: { push: new Date() },
+  grid: { push: [[5, 6]] },
+};
+
+// B370: a delta row always carries the key, even when the projection leaves
+// it out; `data` rows stay exactly the projection.
+const _r22Live = r22.lists.findMany({
+  select: { title: true },
+  pageSize: 10,
+  subscribe: true,
+});
+_r22Live.on('delta', ({ added, changed }) => {
+  type _r22Added = Expect<
+    Eq<typeof added[0]['id'] | typeof changed[0]['id'], number>
+  >;
+  type _r22AddedTitle = Expect<Eq<typeof added[0]['title'], string>>;
+});
+_r22Live.on('data', ({ data }) => {
+  // @ts-expect-error the data row is the projection
+  data[0].id;
+});

@@ -35,7 +35,7 @@ CosmoError
 ├── QueryTimeoutError          a statement outlived `queryTimeout` and was cancelled
 └── DatabaseError              a driver error cosmo mapped; `code` is the SQLSTATE
     ├── UniqueViolationError   23505
-    ├── ForeignKeyError        23503
+    ├── ForeignKeyError        23503, or 23001 for an `ON DELETE RESTRICT` key
     ├── NotNullViolationError  23502
     ├── CheckViolationError    23514
     ├── ExclusionViolationError 23P01
@@ -293,6 +293,9 @@ them, because a value is often what a caller needs to react:
   row, not only the constrained one;
 - a `DataError` (a value Postgres could not take) carries the value in its
   `message`, and so in its `stack`;
+- a refusal of a query's shape (`reason: 'invalid-query'`) echoes the value it
+  refused — `expects an array, got "ada@example.com"` — up to 64 characters of a
+  string, then `…` and the string's length;
 - the [query hook](observability.md#the-query-hook)'s `params` are the
   statement's values.
 
@@ -347,7 +350,10 @@ callback after the server ended the transaction is told so: its query
 - SQLSTATE classes not listed above — `28000` authentication, `42601` syntax.
 
 Those keep the driver's shape: `error.code` is the SQLSTATE or the driver's
-string code, `error.name` is `PostgresError` for server errors.
+string code, `error.name` is `PostgresError` for server errors. One raised by a
+cosmo query — a trigger's `RAISE EXCEPTION`, a permission the role lacks — also
+carries `model` and `verb`, naming the query, and its stack ends in the code
+that awaited it rather than in the driver's socket handler.
 
 ## Queries cosmo refuses itself
 
