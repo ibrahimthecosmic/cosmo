@@ -474,6 +474,41 @@ void client.user.findMany({
   take: 10,
   skip: 1,
 });
+// B386: a cursor that may be undefined (the first page has none) is refused
+// on `take`, not on the query's first key; the two-call spelling passes. The
+// arm that takes it keeps the cursor mode's rules.
+declare const after: number | undefined;
+void client.user.findMany({
+  where: { name: 'x' },
+  orderBy: { id: 'asc' },
+  // @ts-expect-error take needs a cursor; offset pages are page / pageSize
+  take: 10,
+  cursor: after === undefined ? undefined : { id: after },
+});
+void client.user.findMany({
+  where: { name: 'x' },
+  orderBy: { id: 'asc' },
+  // @ts-expect-error take needs a cursor, spread in or not
+  take: 10,
+  ...(after === undefined ? {} : { cursor: { id: after }, skip: 1 }),
+});
+void (after === undefined
+  ? client.user.findMany({ orderBy: { id: 'asc' }, pageSize: 10 })
+  : client.user.findMany({
+    orderBy: { id: 'asc' },
+    cursor: { id: after },
+    skip: 1,
+    take: 10,
+  }));
+// @ts-expect-error a cursor query still needs its orderBy
+void client.user.findMany({ cursor: { id: 1 }, take: 10 });
+// @ts-expect-error and no page beside it
+void client.user.findMany({
+  cursor: { id: 1 },
+  page: 2,
+  orderBy: { id: 'asc' },
+  take: 10,
+});
 // An arbitrary offset (B254): `offset` beside `pageSize`, alone, in an
 // include and live; refused beside `page`, a cursor or a stream.
 void client.article.findMany({ offset: 37, pageSize: 5 });
@@ -1332,6 +1367,29 @@ void client.comment.groupBy({
   having: {
     // @ts-expect-error content is not in `by` — HAVING allows grouped columns only
     content: { contains: 'x' },
+  },
+});
+// B393: a count is never null — `isNull` on `_count` could only compile a
+// constant, and is gone from its operators (a column aggregate keeps it).
+void client.comment.groupBy({
+  by: ['articleId'],
+  having: {
+    // @ts-expect-error isNull is not a count operator
+    _count: { _all: { isNull: true } },
+  },
+});
+void client.comment.groupBy({
+  by: ['articleId'],
+  having: {
+    // @ts-expect-error isNull is not a count operator, per column either
+    _count: { content: { NOT: { isNull: false } } },
+  },
+});
+void client.comment.groupBy({
+  by: ['articleId'],
+  having: {
+    _count: { _all: { NOT: { eq: 0 } }, content: { OR: [{ gt: 1 }] } },
+    _max: { createdAt: { isNull: false } },
   },
 });
 // orderBy (B80): a plain column only where it is grouped, like having — the

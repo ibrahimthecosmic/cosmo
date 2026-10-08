@@ -163,6 +163,36 @@ test('M3 transactions', async (t) => {
         },
       );
 
+      await t.step(
+        'a raw error leaving $transaction keeps its class and code (B381)',
+        async () => {
+          // The driver defines a server error's `stack` read-only; assigning
+          // it made every raw error leaving a transaction a TypeError.
+          async function rawHandler(form: string) {
+            if (form === 'batch') {
+              return await client.$transaction([client.$execute`select 1/0`]);
+            }
+            return await client.$transaction(async (tx: Loose) => {
+              await tx.$execute`select 1/0`;
+            }, form === 'retry' ? { retry: true } : undefined);
+          }
+          for (const form of ['callback', 'retry', 'batch']) {
+            let caught: Loose;
+            try {
+              await rawHandler(form);
+            } catch (error) {
+              caught = error;
+            }
+            assertSame(caught?.name, 'PostgresError', `${form}: the class`);
+            assertSame(caught.code, '22012', `${form}: the code`);
+            assert(
+              String(caught.stack).includes('rawHandler'),
+              `${form}: the caller frame: ${caught.stack}`,
+            );
+          }
+        },
+      );
+
       await t.step('options land in BEGIN', async () => {
         await assertThrows(
           () =>

@@ -3,7 +3,13 @@
 // createValidators, the CLI's artifact loader — refuses a format outside the
 // range it reads, by name, instead of reading an older artifact without the
 // facts a fix added or dropping the members a newer one carries.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from '../runtime.ts';
@@ -42,6 +48,36 @@ test('artifact format: the version constant is the package version', () => {
     /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(VERSION),
     `src/version.ts says ${VERSION}: a release (1.2.3) or a prerelease (1.3.0-dev)`,
   );
+});
+
+test('install lines name the newest release (B390)', () => {
+  // `package.json` is `-dev` between releases; the newest release is the
+  // first dated heading in the changelog.
+  const root = new URL('../../', import.meta.url);
+  const changelog = readFileSync(new URL('CHANGELOG.md', root), 'utf8');
+  const newest = /^## (v\d+\.\d+\.\d+) — /m.exec(changelog)?.[1];
+  assert(newest !== undefined, 'a released version in CHANGELOG.md');
+  const pages = [
+    'README.md',
+    ...readdirSync(new URL('docs/', root))
+      .filter((name) => name.endsWith('.md'))
+      .map((name) => `docs/${name}`),
+  ];
+  let lines = 0;
+  for (const page of pages) {
+    const text = readFileSync(new URL(page, root), 'utf8');
+    for (
+      const [, tag] of text.matchAll(/ibrahimthecosmic\/cosmo#(v[\w.-]+)/g)
+    ) {
+      lines++;
+      // The getting-started guide installed v0.14.0 two releases on.
+      assert(
+        tag === newest,
+        `${page} installs cosmo ${tag}; the newest release is ${newest}`,
+      );
+    }
+  }
+  assert(lines >= 2, `the README's and the guide's install lines: ${lines}`);
 });
 
 test('artifact format: the range this cosmo reads', async (t) => {

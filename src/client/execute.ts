@@ -17,6 +17,7 @@ import {
   NotFoundError,
   QueryTimeoutError,
   TransactionAbortedError,
+  typeDrift,
   UniqueViolationError,
   VersionConflictError,
 } from './errors.ts';
@@ -103,6 +104,10 @@ export interface ClientCore {
   settings?: () => void;
   /** `createClient({ name })` (B269): carried on every `QueryEvent`. */
   name?: string;
+  /** The client's own pool on the primary, where a failure reads the
+   * catalog (errors.ts#typeDrift, B389): a transaction's connection is
+   * aborted by then. Unset in unit harnesses that build a core by hand. */
+  catalog?: Sql;
   /** The client's tenancy (specs/tenant-scopes.md): a `$scope` client's
    * tenant, or `'unscoped'`. Unset on the root client. */
   tenant?: TenantScope | 'unscoped';
@@ -181,6 +186,11 @@ export async function runStatement<T extends unknown[]>(
       op,
       core.ended !== undefined,
     );
+    // A column whose type changed under the client, confirmed in the
+    // catalog (B389).
+    if (core.catalog !== undefined) {
+      error = await typeDrift(core.schema, core.catalog, error, op.model);
+    }
     // Built here, inside the caller's await, so the stack reaches the call
     // site (B371): a deadline's error rather than in the timer that fired
     // it, and a pass-through with the caller's frames and the statement.
@@ -252,14 +262,20 @@ function isPostgresError(error: unknown): error is Error {
  * inside an async function after an `await`, so they lead to the code that
  * awaited — appended once, skipping any it already holds. */
 export function appendCaller(error: Error, here: Error): Error {
+  return appendFrames(error, String(here.stack).split('\n').slice(2));
+}
+
+/** `error`'s stack with `lines` appended, skipping any it already holds —
+ * `appendCaller`'s, and `$transaction`'s caller frames (B298). */
+export function appendFrames(error: Error, lines: string[]): Error {
   // The driver redefines a server error's `stack` read-only, but leaves it
-  // configurable — so it is redefined, never assigned. A stack that is
-  // neither is left as it is.
+  // configurable — so it is redefined, never assigned (assigning threw a
+  // TypeError for every raw error leaving a transaction, B381). A stack
+  // that is neither is left as it is.
   const own = Object.getOwnPropertyDescriptor(error, 'stack');
   if (own?.writable === false && own.configurable === false) return error;
   const stack = String(error.stack);
-  const frames = String(here.stack).split('\n').slice(2)
-    .filter((frame) => !stack.includes(frame));
+  const frames = lines.filter((frame) => !stack.includes(frame));
   if (frames.length > 0) {
     Object.defineProperty(error, 'stack', {
       value: `${stack}\n${frames.join('\n')}`,
@@ -702,7 +718,7 @@ function checkError(check: Check, detail: string): Error {
     });
   }
   // The label is `model.relation` (mutate.ts): the op's owner.
-  const verb = check.kind === 'update' ? 'update' : 'connect';
+  const verb = check.kind === 'update' ? 'update' : check.op ?? 'connect';
   return new NotFoundError({
     message: `cosmo: \`${verb}\` on ${check.label} matched no row (${
       check.hint === undefined

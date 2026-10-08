@@ -301,6 +301,53 @@ test('live engine: the first stream start re-reads only what may have missed a c
   }
 });
 
+test('live engine: a refusal met again is said once, to each query once (B153, B382)', async () => {
+  // A stream the server refuses for a grant, every time: the background
+  // restart meets the same refusal, and a query registered after it hears
+  // it once — from the refusal on record, not again from its own start.
+  const refusal = Object.assign(
+    new Error('permission denied to start WAL sender'),
+    { code: '42501' },
+  );
+  let starts = 0;
+  const counters = newCounters();
+  const live = new LiveEngine(SQL, SCHEMA, {
+    concurrency: 1,
+    publication: 'cosmo',
+    transport: {
+      ...TRANSPORT,
+      start: () => {
+        starts++;
+        return Promise.reject(refusal);
+      },
+    },
+    counters,
+    warn: warner(undefined),
+    publicationCheck: 0,
+  });
+  const first = fake();
+  live.register(first);
+  for (let i = 0; i < 50 && starts < 2; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assertEq(starts, 2, 'the background restart ran');
+  const second = fake();
+  live.register(second);
+  for (let i = 0; i < 50 && starts < 3; i++) await tick();
+  await tick();
+  assertEq(starts, 3, "the late query's own start");
+  assertEq(counters.live.setupFailures, 1, 'counted once');
+  for (const query of [first, second]) {
+    assertEq(query.errors.length, 1, 'heard once');
+    assert(
+      query.errors[0].message.includes('ALTER ROLE <role> REPLICATION'),
+      query.errors[0].message,
+    );
+  }
+  for (const query of [first, second]) live.unregister(query);
+  live.stop();
+});
+
 test('live engine: a coverage read that lands after stop() decides nothing (B263)', async () => {
   // The read finds `public.posts` gone from the publication — but the
   // client disconnected while it was in flight: no outage is raised.

@@ -36,7 +36,7 @@ import {
   type Snapshot,
   visibleIn,
 } from './snapshot.ts';
-import { parseLsn } from './replicas.ts';
+import { isConnectionError, parseLsn } from './replicas.ts';
 import type { Warn } from './warnings.ts';
 import { unpublishedGenerated } from './verify.ts';
 import { captureContext } from '../runtime/async-context.ts';
@@ -266,6 +266,33 @@ export function setupError(error: Error): CosmoError | undefined {
   return undefined;
 }
 
+/** A stream start that failed for a reason that passes on its own, in
+ * cosmo's words: every replication slot taken by other consumers, until one
+ * frees (B382), or a server or network that is short of a walsender or lost
+ * the connection (B394). The engine retries these in the background.
+ * Undefined for a failure that repeats until someone acts (a missing
+ * publication): the next subscribe asks again. */
+export function transientSetup(error: Error): CosmoError | undefined {
+  const { code } = error as { code?: unknown };
+  if (code === '53400') {
+    return new CosmoError({
+      reason: 'live-stream',
+      message:
+        `cosmo: live queries cannot stream: every replication slot is in use (${error.message}) — other consumers hold them all (pg_replication_slots lists them); cosmo retries in the background and takes the next one freed. Raise max_replication_slots, or run a relay (docs/relay.md) so many apps share one slot`,
+      cause: error,
+    });
+  }
+  if (code === '53300' || isConnectionError(error)) {
+    return new CosmoError({
+      reason: 'live-stream',
+      message:
+        `cosmo: replication stream lost (${error.message}) — reconnecting; live results lag until the stream is back`,
+      cause: error,
+    });
+  }
+  return undefined;
+}
+
 export class LiveEngine {
   private readonly sql: Sql;
   private readonly options: LiveOptions;
@@ -338,7 +365,11 @@ export class LiveEngine {
    * (specs/client-lifecycle.md "One error per outage"). */
   private outage = false;
   /** The setup failure last reported (B153), until a stream comes up. */
-  private refused: string | undefined;
+  private refused: CosmoError | undefined;
+  /** The next background start after a transient failure (B382), and how
+   * many have failed in a row — the stream's own backoff. */
+  private restart: ReturnType<typeof setTimeout> | undefined;
+  private restarts = 0;
   private active = 0;
   private readonly waiters: (() => void)[] = [];
   /** The async context of the `createClient` call that built the engine
@@ -974,25 +1005,14 @@ export class LiveEngine {
     onError: (error: Error) => void,
     recheck = false,
   ): void {
-    // The stream outlives the subscribe that starts it: everything it fires
-    // runs in the client's async context (B292).
-    this.transport ??= this.owner(() => this.start()).catch((error: Error) => {
-      this.options.counters.live.setupFailures++;
-      const setup = setupError(error);
-      if (setup === undefined) {
-        // Loud, actionable, and retriable: the next subscribe (or reload)
-        // attempts the setup again.
-        this.transport = undefined;
-        throw error;
-      }
-      // The server refused the stream for a setting or a grant (B153). The
-      // fork keeps re-establishing it in the background; asking again per
-      // subscribe would only stack consumers on that retry. Every later
-      // registration hears this refusal, and a stream that comes up once
-      // the setting is fixed recovers them all (onSubscribed).
-      this.refused = setup.message;
-      throw setup;
-    });
+    const transport = this.startTransport();
+    // A stream refused for a setting or a grant (B153) is being retried in
+    // the background, and that start waits for the fix: a registration made
+    // meanwhile hears the refusal now, once.
+    // (A tick later, as a failed start would: the caller attaches its
+    // listeners after the call returns.)
+    const refused = this.refused;
+    if (refused !== undefined) queueMicrotask(() => onError(refused));
     // The check runs alongside the first read, not before it: ordering the
     // read behind a catalog round trip would put every first subscription on
     // a fresh client in its own tick, and identical subscriptions would stop
@@ -1000,9 +1020,64 @@ export class LiveEngine {
     // The verdict is a loud error either way, which is all the contract
     // promises.
     const targets = recheck ? this.recheckTargets(query) : [];
-    this.transport
+    transport
       .then(() => this.verifyPublished(query, targets))
-      .catch(onError);
+      .catch((error: Error) => {
+        if (refused === undefined || error.message !== refused.message) {
+          onError(error);
+        }
+      });
+  }
+
+  /** Start the stream unless it is up or coming up. It outlives the
+   * subscribe that starts it: everything it fires runs in the client's
+   * async context (B292). */
+  private startTransport(): Promise<void> {
+    return this.transport ??= this.owner(() => this.start()).then(() => {
+      this.restarts = 0;
+    }, (error: Error) => {
+      // Loud, actionable, and retriable: the next subscribe (or reload)
+      // attempts the setup again. A failed start leaves nothing behind in
+      // the fork (v3.8.17): no consumer, no cached failure.
+      this.transport = undefined;
+      const setup = setupError(error);
+      if (setup !== undefined) {
+        // The server refused the stream for a setting or a grant (B153):
+        // said and counted once, and retried in the background, so a stream
+        // that comes up once it is fixed recovers every live query
+        // (onSubscribed). A start made while the fork re-establishes a lost
+        // replication connection joins that attempt instead of stacking a
+        // second one.
+        if (this.refused?.message === setup.message) throw this.refused;
+        this.options.counters.live.setupFailures++;
+        this.refused = setup;
+        this.scheduleRestart();
+        throw setup;
+      }
+      this.options.counters.live.setupFailures++;
+      // A failure that passes on its own is attempted again in the
+      // background too, so the live queries already registered recover
+      // without a subscribe to ask (B382).
+      const transient = transientSetup(error);
+      if (transient === undefined) throw error;
+      this.scheduleRestart();
+      throw transient;
+    });
+  }
+
+  /** The background start after a refused or transient failure, on the stream's
+   * backoff (50 ms doubling to 1 s). A subscribe meanwhile starts at once;
+   * the timer then finds the stream up or coming up. With no live query
+   * left there is nothing to stream for, and the next one starts it. */
+  private scheduleRestart(): void {
+    if (this.stopped || this.restart !== undefined) return;
+    const delay = Math.min(1000, 50 << Math.min(this.restarts++, 5));
+    this.restart = setTimeout(() => {
+      this.restart = undefined;
+      if (this.byId.size === 0 && this.cacheRegs.size === 0) return;
+      this.startTransport().catch(() => {});
+    }, delay);
+    (this.restart as { unref?: () => void }).unref?.();
   }
 
   /** The tables of one registration whose publication membership could have
@@ -1293,6 +1368,7 @@ export class LiveEngine {
   stop(): void {
     this.stopped = true;
     clearInterval(this.coverageTimer);
+    clearTimeout(this.restart);
     this.settleReady(
       new CosmoError({
         reason: 'invalid-state',
@@ -1379,8 +1455,8 @@ export class LiveEngine {
       : undefined;
     if (setup !== undefined) {
       // The fork's retries meet the same refusal: said once.
-      if (this.refused === setup.message) return;
-      this.refused = setup.message;
+      if (this.refused?.message === setup.message) return;
+      this.refused = setup;
       this.options.counters.live.setupFailures++;
       this.settleReady(setup);
       for (const state of this.byId.values()) state.query.transportError(setup);

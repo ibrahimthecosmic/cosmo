@@ -1006,10 +1006,30 @@ export type Having<Model, By extends keyof Model = never> =
   & { [K in Exclude<ScalarKey<Model>, By>]?: never }
   & HavingBlocks<Model, By, Kit<GroupScope<Model, By>, 'numeric'>>;
 
+// A count is never NULL: no `isNull`, which could only compile a constant
+// (B393).
+interface CountOperators<R extends RefKit> {
+  eq?: number | R['eq'];
+  neq?: number | R['eq'];
+  in?: number[] | R['list'];
+  notIn?: number[] | R['list'];
+  lt?: number | R['value'];
+  lte?: number | R['value'];
+  gt?: number | R['value'];
+  gte?: number | R['value'];
+  NOT?: Omit<CountOperators<R>, 'NOT'>;
+  AND?: CountOperators<R>[] | CountOperators<R>;
+  OR?: CountOperators<R>[] | CountOperators<R>;
+}
+
+type HavingCountOps<Keys extends PropertyKey, R extends RefKit> = {
+  [K in Keys]?: CountOperators<R> | number | R['eq'];
+};
+
 type HavingBlocks<Model, By extends keyof Model, R extends RefKit> = {
   _count?:
-    & { _all?: NumberOperators<number, R> | number | R['eq'] }
-    & HavingNumericOps<ScalarKey<Model>, R>;
+    & { _all?: CountOperators<R> | number | R['eq'] }
+    & HavingCountOps<ScalarKey<Model>, R>;
   _avg?:
     & HavingNumericOps<
       KeyOfType<Model, Numeric> | AggCustomSqlKey<Model, NumericPure>,

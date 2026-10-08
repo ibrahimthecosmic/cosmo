@@ -22,6 +22,7 @@ import {
   type Scope,
   scopeFrom,
   showPath,
+  showValue,
   type Term,
   termClause,
   undefinedFilter,
@@ -50,7 +51,7 @@ import {
 } from './compile.ts';
 import type { Decoder, Transport } from './decode.ts';
 import type { GroupRefs, RefSite } from './refs.ts';
-import { ident } from './names.ts';
+import { ident, nearestName } from './names.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -130,6 +131,17 @@ function aggEntries(
     }
     for (const [name, picked] of Object.entries(arg as Rec)) {
       if (picked === undefined) continue;
+      // The types pick with `true` only; the runtime read any value as
+      // picked, so `_avg: { score: false }` computed avg(score) (B393).
+      if (picked !== true) {
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message:
+            `cosmo: ${scope.model.key}: \`${block}.${name}\` picks a column with true, got ${
+              showValue(picked)
+            } — leave it out to not compute it`,
+        });
+      }
       push(block, name);
     }
   }
@@ -310,6 +322,7 @@ function havingTerm(
           undefinedFilter(ctx, scope.model.key, [...at, key, name]);
         }
         misplacedOperator(scope, key, name, [...at, key, name]);
+        if (key === '_count') countIsNull(scope, condition, [...at, key, name]);
         const cell = aggValue(ctx, scope, key, name, 'native');
         terms.push(
           compileValueCondition(
@@ -324,6 +337,7 @@ function havingTerm(
         );
       }
     } else {
+      notABlock(scope, key, [...at, key]);
       groupedOnly(scope, by, key, [...at, key]);
       terms.push(
         compileFieldCondition(ctx, scope, key, value, [...at, key], refs),
@@ -347,6 +361,53 @@ const CONDITION_KEYS = new Set([
   'AND',
   'OR',
 ]);
+
+/** A key in `having` that names no column, relation or block: `_median`
+ * was told it "is not one of the grouped columns" (B393). */
+function notABlock(scope: Scope, key: string, at: Path): void {
+  const { meta } = scope.model;
+  if (Object.hasOwn(meta.columns, key) || Object.hasOwn(meta.relations, key)) {
+    return;
+  }
+  const near = nearestName(key, [
+    ...AGG_BLOCKS,
+    ...Object.keys(meta.columns),
+  ]);
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${scope.model.key}: \`${
+      showPath(at)
+    }\` is not an aggregate block or a column${
+      near === undefined ? '' : ` (did you mean \`${near}\`?)`
+    } — \`having\` takes the aggregate blocks (${
+      AGG_BLOCKS.join(', ')
+    }), the grouped columns, AND / OR / NOT and $sql (specs/aggregates.md)`,
+  });
+}
+
+/** A count is never NULL, so `isNull` on one compiled a constant (B393).
+ * Read through `NOT` / `AND` / `OR`, where it hides as well. */
+function countIsNull(scope: Scope, condition: unknown, at: Path): void {
+  if (typeof condition !== 'object' || condition === null) return;
+  for (const [key, value] of Object.entries(condition)) {
+    if (key === 'isNull') {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: ${scope.model.key}: \`${
+          showPath([...at, key])
+        }\`: a count is never null — compare it (\`eq: 0\`) instead (specs/aggregates.md)`,
+      });
+    }
+    const entries = Array.isArray(value) ? value : [value];
+    entries.forEach((entry, index) =>
+      countIsNull(
+        scope,
+        entry,
+        Array.isArray(value) ? [...at, key, index] : [...at, key],
+      )
+    );
+  }
+}
 
 /** An operator straight under an aggregate block (`_count: { gt: 9 }`)
  * read as a column named `gt`, and the message blamed the artifact (B278).
@@ -438,6 +499,15 @@ function rawGroupKeys(ctx: Ctx, scope: Scope, query: Rec): Fragment[] {
  * said so as a raw `42883` (B135). */
 function groupedColumns(scope: Scope, query: Rec): string[] {
   const by = query.by as string[];
+  // From a JS caller (the types need one): it reached the compiler as
+  // "internal: joinFragments over an empty list" (B393).
+  if (by.length === 0) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${scope.model.key}.groupBy: \`by\` names at least one column — for the whole table's aggregates, use aggregate() (specs/aggregates.md)`,
+    });
+  }
   by.forEach((prop, index) =>
     refuseUnorderable(
       scope,

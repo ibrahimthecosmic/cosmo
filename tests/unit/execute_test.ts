@@ -406,3 +406,56 @@ test('execute: a connection failure becomes a ConnectionError at the call (B298)
   const other = new Error('boom');
   assertEq(await rejection(() => signUpHandler(other)), other, 'not a socket');
 });
+
+test("cosmo's own transaction runs a stale plan again, a bounded number of times (B383)", async () => {
+  const { ownTransaction } = await import('../../src/client/model-client.ts');
+  // What the driver rejects with when a plan an `ALTER COLUMN … TYPE` made
+  // stale fails inside a transaction: the aborted block, the stale plan its
+  // cause.
+  const stale = () =>
+    Object.assign(new Error('current transaction is aborted'), {
+      name: 'PostgresError',
+      code: '25P02',
+      cause: Object.assign(
+        new Error('cached plan must not change result type'),
+        {
+          name: 'PostgresError',
+          code: '0A000',
+          routine: 'RevalidateCachedQuery',
+        },
+      ),
+    });
+  const beginning = (failures: number) => {
+    let calls = 0;
+    const begin = (body: (tx: unknown) => Promise<unknown>) => {
+      calls++;
+      return calls <= failures ? Promise.reject(stale()) : body({});
+    };
+    return {
+      core: { ...core, sql: { begin } as unknown as ClientCore['sql'] },
+      calls: () => calls,
+    };
+  };
+  // A write and its re-read: two stale statements, two more attempts.
+  const two = beginning(2);
+  assertEq(
+    await ownTransaction(two.core, () => Promise.resolve('done')),
+    'done',
+    'resolved',
+  );
+  assertEq(two.calls(), 3, 'three attempts');
+  // Still stale past the budget: the failure surfaces, mapped.
+  const always = beginning(Infinity);
+  const error = await ownTransaction(always.core, () => Promise.resolve(1))
+    .then(() => undefined, (raised: unknown) => raised);
+  assertEq((error as { code?: string }).code, '25P02', 'the failure');
+  assertEq(always.calls(), 4, 'one attempt and three more');
+  // Any other failure is not run again.
+  const once = beginning(0);
+  const other = await ownTransaction(
+    once.core,
+    () => Promise.reject(new Error('boom')),
+  ).then(() => undefined, (raised: unknown) => raised);
+  assertEq((other as Error).message, 'boom', 'passed through');
+  assertEq(once.calls(), 1, 'one attempt');
+});

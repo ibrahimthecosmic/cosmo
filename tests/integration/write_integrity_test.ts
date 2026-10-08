@@ -278,6 +278,16 @@ test('write integrity (B120–B129)', async (t) => {
               }),
             '`connect` on post.TagsViaPostTags matched no row',
           );
+          // A `set` naming a missing row says `set` (B394): it said
+          // `connect`, an op the call never wrote.
+          await throwsWith(
+            () =>
+              client.post.update({
+                where: { slug: 's1' },
+                data: { TagsViaPostTags: { set: [{ name: 'nope' }] } },
+              }),
+            '`set` on post.TagsViaPostTags matched no row',
+          );
           const [{ views }] = await admin`select views from posts`;
           assertSame(views, '0', 'the increment rolled back');
         },

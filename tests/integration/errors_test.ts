@@ -633,6 +633,121 @@ test('errors: typed database errors', async (t) => {
       );
 
       await t.step(
+        "a column type cosmo's SQL cannot run against is drift (B389)",
+        async () => {
+          const caught = async (run: () => Promise<unknown>) => {
+            try {
+              await run();
+            } catch (error) {
+              return error as Loose;
+            }
+            throw new Error('expected a failure');
+          };
+          // A pool with connections to spare: the catalog is read only
+          // through one idle right now (a wait could be on the failed
+          // transaction's own connection).
+          const wide: Loose = createClient({
+            connection: postgres(url, { max: 3 }),
+            metadata,
+            defaultLang: 'en',
+            custom: CUSTOM as Loose,
+          });
+          await Promise.all([1, 2, 3].map(() => wide.ticket.count()));
+          // Before the change, a 42883 that is nobody's drift — a function
+          // the caller's `$sql` names — passes through as it came.
+          const own = await caught(() =>
+            wide.ticket.findMany({
+              where: {
+                $sql: (col: Loose, s: Loose) => s`nosuch(${col('id')})`,
+              },
+            })
+          );
+          assert(
+            !(own instanceof CosmoError),
+            `no drift, the driver's error: ${own?.constructor?.name}`,
+          );
+          assertSame(own.code, '42883', 'its code');
+          await admin`
+            alter table tickets alter column number type text using number::text
+          `;
+          try {
+            // `sum(text)` does not exist.
+            const summed = await caught(() =>
+              wide.ticket.aggregate({ _sum: { number: true } })
+            );
+            assert(
+              summed instanceof SchemaDriftError,
+              `a SchemaDriftError, got ${summed?.constructor?.name}: ${summed}`,
+            );
+            assertSame(summed.code, '42883', 'the SQLSTATE');
+            assertSame(summed.model, 'ticket', 'the model');
+            assertSame(summed.prop, 'number', 'the property');
+            assertSame(summed.column, 'number', 'the column');
+            assert(
+              summed.message.includes(
+                'ticket.number is text in the database, integer in the metadata artifact',
+              ) && summed.message.includes('cosmo pull'),
+              summed.message,
+            );
+            // A write — `text + integer` — inside a transaction, whose
+            // connection the failure aborted: the catalog is read on the
+            // pool, through a connection the transaction does not hold.
+            const written = await caught(() =>
+              wide.$transaction((tx: Loose) =>
+                tx.ticket.updateMany({
+                  where: {},
+                  data: { number: { increment: 1 } },
+                })
+              )
+            );
+            assert(
+              written instanceof SchemaDriftError,
+              `in a transaction: ${written?.constructor?.name}: ${written}`,
+            );
+            // A pool of one inside a transaction has no connection to read
+            // it through: the error passes through rather than wait.
+            const held = await caught(() =>
+              client.$transaction((tx: Loose) =>
+                tx.ticket.aggregate({ _sum: { number: true } })
+              )
+            );
+            assert(
+              !(held instanceof CosmoError) && held.code === '42883',
+              `no idle connection, as it came: ${held}`,
+            );
+            // A live query's read hears the same class (beside the stream's
+            // own complaint: this database has no publication).
+            const live = wide.ticket.aggregate({
+              _sum: { number: true },
+              subscribe: true,
+            });
+            const heard: Loose[] = [];
+            await new Promise<void>((resolve) => {
+              const done = setTimeout(resolve, 3000);
+              live.on('error', (error: Loose) => {
+                heard.push(error);
+                if (error instanceof SchemaDriftError) {
+                  clearTimeout(done);
+                  resolve();
+                }
+              });
+            });
+            live.destroy();
+            assert(
+              heard.some((error) => error.prop === 'number'),
+              `live: ${heard.join(' | ')}`,
+            );
+          } finally {
+            await admin`
+              alter table tickets alter column number type integer
+                using number::integer
+            `;
+            await wide.$disconnect();
+          }
+        },
+      );
+
+      await t.step(
         'an unpopulated materialized view names $refresh (B118)',
         async () => {
           await admin.unsafe(`

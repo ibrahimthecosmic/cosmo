@@ -717,10 +717,44 @@ export function defaultProjected(column: ColumnMeta): boolean {
     column.hidden !== true;
 }
 
-/** What an unknown name with no near miss most often is (B162): a column
- * or relation the database and the types have and the artifact lacks. */
+/** What an unknown name with no near miss can also be (B162): a column or
+ * relation the database and the types have and the artifact lacks. */
 const STALE =
-  ' — if the table has it, the metadata artifact is behind: re-run `cosmo generate` (and register any new model in `Models`)';
+  'if the table has it, the metadata artifact is behind: re-run `cosmo generate` (and register any new model in `Models`)';
+
+/** Past this many names, a model's list is not worth reading in a message. */
+const SHORT_LIST = 12;
+
+/** The tail of an unknown-name refusal: the did-you-mean when a name is a
+ * typo away; otherwise what the likeliest cause, a wrong name, needs — the
+ * names that contain it (or that it contains: a through relation `pull`
+ * named `TagsViaPostTag` for `Tags`) and the model's own list when short —
+ * and the stale-artifact advice second (B391). It used to lead with that
+ * advice alone, which sent a misspelling to re-run `generate`. */
+function unknownTail(prop: string, names: readonly string[]): string {
+  const near = nearestName(prop, names);
+  if (near !== undefined) return ` (did you mean '${near}'?)`;
+  const lower = prop.toLowerCase();
+  const close = names.filter((name) => {
+    const other = name.toLowerCase();
+    return other.includes(lower) || lower.includes(other);
+  });
+  const said: string[] = [];
+  if (close.length > 0) {
+    said.push(
+      `the closest: ${close.slice(0, 3).map((n) => `'${n}'`).join(', ')}`,
+    );
+  }
+  if (names.length <= SHORT_LIST) {
+    said.push(
+      names.length === 0
+        ? 'the model has none'
+        : `the model has ${names.map((n) => `'${n}'`).join(', ')}`,
+    );
+  }
+  said.push(STALE);
+  return ` — ${said.join('; ')}`;
+}
 
 /** Column lookup that names the model when a property does not exist —
  * reachable from untyped (plain JS) callers the Strict types never saw. */
@@ -730,14 +764,13 @@ export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
     // Every surface but `include` tries a relation first and falls through
     // here, so the key may be a misspelt or renamed relation (`Profiles`
     // after B117's singular hasOne): the suggestion searches both.
-    const near = nearestName(prop, [
-      ...Object.keys(model.meta.columns),
-      ...Object.keys(model.meta.relations),
-    ]);
     throw new CosmoError({
       reason: 'invalid-query',
       message: `cosmo: unknown column ${model.key}.${prop}${
-        near === undefined ? STALE : ` (did you mean '${near}'?)`
+        unknownTail(prop, [
+          ...Object.keys(model.meta.columns),
+          ...Object.keys(model.meta.relations),
+        ])
       }`,
     });
   }
@@ -751,17 +784,16 @@ export function columnOf(model: RuntimeModel, prop: string): ColumnMeta {
 export function relationOf(model: RuntimeModel, prop: string): RelationMeta {
   const relation = model.meta.relations[prop];
   if (relation === undefined) {
-    const near = nearestName(prop, Object.keys(model.meta.relations));
+    const names = Object.keys(model.meta.relations);
     throw new CosmoError({
       reason: 'invalid-query',
       message: `cosmo: unknown relation ${model.key}.${prop}${
-        near !== undefined
-          ? ` (did you mean '${near}'?)`
-          : RELATION_ARGUMENTS.has(prop)
+        RELATION_ARGUMENTS.has(prop) &&
+          nearestName(prop, names) === undefined
           // A typo, not a stale artifact (B242): the advice to re-run
           // `generate` was given for `include: { where: … }`.
           ? ` — \`${prop}\` belongs one level down, in a relation's own argument: \`include: { <relation>: { ${prop}: … } }\``
-          : STALE
+          : unknownTail(prop, names)
       }`,
     });
   }

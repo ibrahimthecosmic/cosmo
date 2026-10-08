@@ -72,3 +72,34 @@ test('unselected: a misspelt key is refused even when false', () => {
     'include',
   );
 });
+
+test('an unknown name leads with the names it is near, then the advice (B391)', async () => {
+  const { relationOf, columnOf } = await import('../../src/client/schema.ts');
+  const refused = (run: () => unknown) => {
+    try {
+      run();
+    } catch (error) {
+      return (error as Error).message;
+    }
+    throw new Error('expected a refusal');
+  };
+  // A through relation `pull` named longer than the table it reaches:
+  // `TagsViaPostTag` for `Tags` is no typo away, and the message sent it to
+  // re-run `generate`.
+  assertEq(
+    refused(() => relationOf(model('post'), 'postTags')),
+    "cosmo: unknown relation post.postTags — the closest: 'tags'; the model has 'author', 'tags'; if the table has it, the metadata artifact is behind: re-run `cosmo generate` (and register any new model in `Models`)",
+    'the containing name and the list',
+  );
+  assertEq(
+    refused(() => relationOf(model('tag'), 'posts')),
+    'cosmo: unknown relation tag.posts — the model has none; if the table has it, the metadata artifact is behind: re-run `cosmo generate` (and register any new model in `Models`)',
+    'a model with no relations says so',
+  );
+  // A typo a name away keeps its did-you-mean, and nothing else.
+  assertEq(
+    refused(() => columnOf(model('user'), 'emial')),
+    "cosmo: unknown column user.emial (did you mean 'email'?)",
+    'a typo',
+  );
+});

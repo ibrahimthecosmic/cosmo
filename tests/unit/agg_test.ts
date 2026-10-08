@@ -286,3 +286,82 @@ test('groupBy: having and orderBy stay inside `by` — B69', () => {
     'grouped columns compile in both positions',
   );
 });
+
+test('aggregates: four intake gaps a JS caller reached (B393)', () => {
+  const post = model('post');
+  // An empty `by` reached the compiler as an internal error.
+  assertThrowsMessage(
+    () => compileGroupBy(ctx(), post, { by: [], _count: true }),
+    "cosmo: post.groupBy: `by` names at least one column — for the whole table's aggregates, use aggregate() (specs/aggregates.md)",
+    'empty by',
+  );
+  // A picker other than `true` was read as picked.
+  for (
+    const [query, at, shown] of [
+      [{ _avg: { id: false } }, '_avg.id', 'false'],
+      [{ _count: { _all: 1 } }, '_count._all', '1'],
+      [{ _max: { id: 'yes' } }, '_max.id', '"yes"'],
+    ] as const
+  ) {
+    assertThrowsMessage(
+      () => compileAggregate(ctx(), post, query),
+      `cosmo: post: \`${at}\` picks a column with true, got ${shown} — leave it out to not compute it`,
+      at,
+    );
+  }
+  assertThrowsMessage(
+    () =>
+      compileGroupBy(ctx(), post, { by: ['authorId'], _sum: { id: false } }),
+    'cosmo: post: `_sum.id` picks a column with true, got false',
+    'in a groupBy too',
+  );
+  // An unknown block in `having` was "not one of the grouped columns".
+  assertThrowsMessage(
+    () =>
+      compileGroupBy(ctx(), post, {
+        by: ['authorId'],
+        _count: true,
+        having: { _mx: { id: { gt: 1 } } },
+      }),
+    'cosmo: post: `having._mx` is not an aggregate block or a column (did you mean `_max`?) — `having` takes the aggregate blocks (_count, _avg, _sum, _min, _max), the grouped columns, AND / OR / NOT and $sql (specs/aggregates.md)',
+    'a typo of a block',
+  );
+  assertThrowsMessage(
+    () =>
+      compileGroupBy(ctx(), post, {
+        by: ['authorId'],
+        _count: true,
+        having: { _median: { id: 1 } },
+      }),
+    'cosmo: post: `having._median` is not an aggregate block or a column — `having`',
+    'nothing near',
+  );
+  // A count is never null: `isNull` compiled a constant.
+  for (
+    const [having, at] of [
+      [{ _count: { _all: { isNull: true } } }, 'having._count._all.isNull'],
+      [
+        { _count: { id: { NOT: { isNull: false } } } },
+        'having._count.id.NOT.isNull',
+      ],
+      [
+        { _count: { _all: { OR: [{ gt: 1 }, { isNull: true }] } } },
+        'having._count._all.OR[1].isNull',
+      ],
+    ] as const
+  ) {
+    assertThrowsMessage(
+      () =>
+        compileGroupBy(ctx(), post, { by: ['authorId'], _count: true, having }),
+      `cosmo: post: \`${at}\`: a count is never null — compare it (\`eq: 0\`) instead (specs/aggregates.md)`,
+      at,
+    );
+  }
+  // A plain count condition still compiles, and so does `isNull` on a block
+  // that can be null.
+  compileGroupBy(ctx(), post, {
+    by: ['authorId'],
+    _count: true,
+    having: { _count: { _all: 3 }, _max: { id: { isNull: false } } },
+  });
+});

@@ -508,8 +508,8 @@ buffer, or a reset when history is gone — with the error worded
 
 Setup failures are different: a missing publication, a slot another client
 holds, or a subscribe on a disconnected client throw or emit with an actionable
-message and are not retried automatically. So do the two a server refuses for a
-setting or a grant, each said once and counted in
+message and are not retried automatically. The two a server refuses for a
+setting or a grant are said once too, and counted in
 `$metrics().live.setupFailures`:
 
 - `wal_level` below `logical` — the message names the setting and its managed
@@ -518,10 +518,24 @@ setting or a grant, each said once and counted in
 - a role without `REPLICATION` — the message names `ALTER ROLE … REPLICATION`,
   or a [relay](relay.md), which streams for apps that hold no such grant.
 
-The driver keeps trying the stream quietly in the background; once the setting
-or grant is fixed, the next attempt gets through and every live query refreshes,
+cosmo keeps trying the stream quietly in the background; once the setting or
+grant is fixed, the next attempt gets through and every live query refreshes,
 with no restart of the app. `cosmo subscription-setup` refuses a server whose
 `wal_level` is not `logical`, so the first of these shows up at setup time.
+
+Two more pass on their own, and cosmo retries them in the background on the
+stream's backoff (50 ms doubling to 1 s) while any live query is open, counting
+each failed start in `setupFailures`:
+
+- every replication slot in use (`max_replication_slots`) — other consumers
+  (Debezium, another app's stream, an idle slot nobody dropped) hold them all;
+  `pg_replication_slots` lists them. The stream starts on the next one freed. A
+  [relay](relay.md) lets many apps share one slot.
+- no walsender free (`max_wal_senders`), or a lost connection — worded as
+  `replication stream lost`.
+
+A new `subscribe` meanwhile tries the start again at once; it never replays the
+earlier failure.
 
 If nothing listens for `error`, the first one per live query is printed with
 `console.error`, and every one is counted in `$metrics().live.unheardErrors`. A

@@ -8,7 +8,7 @@ import { test } from '../runtime.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { createClient } from '../../src/mod.ts';
+import { createClient, DataError } from '../../src/mod.ts';
 import {
   assert,
   assertContains,
@@ -194,6 +194,20 @@ test('extensible scalars: Opaque pass-through and Vector, pull → generate → 
               message,
               "scalars['hstore'] matches no Opaque column",
             );
+          },
+        );
+
+        await t.step(
+          'a malformed ltree from a request is a DataError (B388)',
+          async () => {
+            // The input function says "syntax error" (42601), with no position
+            // in the statement: the value's fault, not cosmo's SQL.
+            const caught = await client.document
+              .findMany({ where: { path: { eq: ['docs', ''] } } })
+              .catch((error: unknown) => error);
+            assert(caught instanceof DataError, `a DataError: ${caught}`);
+            assertContains(caught.message, 'ltree syntax error');
+            same(caught.code, '42601', 'the code kept');
           },
         );
 

@@ -23,7 +23,10 @@ positional operators and a distinct `containsElement`.
 - **Typed bounds carrier**: reads, writes, and filter arguments speak
   `{ lower, upper, bounds? }` objects — `null` bound = unbounded, omitted
   `bounds` = `'[)'` (Postgres's own default), and `{ empty: true }` is the empty
-  range as a distinct variant.
+  range as a distinct variant. `bounds` is one of `[)`, `[]`, `(]`, `()`; any
+  other value is refused by path before any SQL exists (B392) — it was spliced
+  into the literal, and Postgres's `malformed range literal` quoted a JavaScript
+  `undefined`.
 - **Element types that follow the families**: `number` for int4, `bigint` for
   int8, `string` for numrange (the Decimal stance — exact numerics are
   string-carried), `Date` for the three date/time flavors. Filter arguments

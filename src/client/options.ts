@@ -14,6 +14,7 @@
 // the containers.
 import { nearestName, showValue } from './context.ts';
 import { CosmoError } from './errors.ts';
+import { MAX_TIMER_MS, TIMER_BOUND } from '../runtime/timers.ts';
 
 /** One member's container. `free` is a known key whose value belongs to
  * another validator — naming it here keeps it out of the did-you-mean's
@@ -25,6 +26,7 @@ type Kind =
   | 'boolean'
   | 'function'
   | 'ms'
+  | 'deadline'
   | 'count'
   | 'positive'
   | 'node'
@@ -142,7 +144,7 @@ const OPTIONS = group({
   subscribe: { kind: 'object', group: SUBSCRIBE },
   cache: { kind: 'object', group: CACHE },
   verifySchema: 'boolean',
-  queryTimeout: 'positive',
+  queryTimeout: 'deadline',
   onQuery: 'function',
   onNotice: 'function',
   onWarning: 'function',
@@ -256,7 +258,7 @@ function nodeMiss(node: unknown): string | undefined {
   if (!isSql(node)) return undefined;
   const options = (node as { options: Record<string, unknown> }).options;
   const install =
-    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.15) and build the instance from it, or hand createClient the connection URL';
+    'install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.17) and build the instance from it, or hand createClient the connection URL';
   if (!('subscribe_raw' in options)) {
     return `is a postgres() instance from upstream postgres, not cosmo's driver fork — ${install}`;
   }
@@ -282,9 +284,15 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
       return typeof value === 'function' ? undefined : 'must be a function';
     case 'ms':
       // `Number.isFinite` is the strict one: it answers false for '250'.
-      return Number.isFinite(value) && (value as number) >= 0
+      return Number.isFinite(value) && (value as number) >= 0 &&
+          (value as number) <= MAX_TIMER_MS
         ? undefined
-        : 'must be a non-negative number of milliseconds';
+        : `must be a non-negative number of milliseconds, ${TIMER_BOUND}`;
+    case 'deadline':
+      return Number.isInteger(value) && (value as number) > 0 &&
+          (value as number) <= MAX_TIMER_MS
+        ? undefined
+        : `must be a positive integer of milliseconds, ${TIMER_BOUND} — leave it out for no limit`;
     case 'count':
       return Number.isInteger(value) && (value as number) >= 0
         ? undefined

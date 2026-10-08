@@ -681,7 +681,11 @@ test('intake: $disconnect takes { timeout } and nothing else (B319)', async () =
       ],
       [
         { timeout: -1 },
-        '`timeout` is milliseconds, a non-negative number — got -1',
+        '`timeout` is milliseconds, a non-negative number at most 2147483647 (about 24.8 days, the longest a timer runs) — leave it out to wait without limit — got -1',
+      ],
+      [
+        { timeout: 2_592_000_000 },
+        '— got 2592000000',
       ],
       ['5s', 'cosmo: $disconnect takes { timeout? }, got "5s"'],
     ] as const

@@ -467,6 +467,28 @@ const next = await client.post.findMany({
 });
 ```
 
+So a handler whose cursor may be absent makes those two calls, not one call with
+`cursor: undefined` (or a cursor spread in only when there is one): `take`
+belongs to the cursor mode, and the compiler refuses it there.
+
+```ts
+declare const lastSeen: number | undefined; // from the request
+const pageAfter = lastSeen === undefined
+  ? await client.post.findMany({ orderBy: { id: 'asc' }, pageSize: 20 })
+  : await client.post.findMany({
+    cursor: { id: lastSeen },
+    take: 20,
+    skip: 1,
+    orderBy: { id: 'asc' },
+  });
+client.post.findMany({
+  orderBy: { id: 'asc' },
+  // @ts-expect-error take needs a cursor; offset pages are page / pageSize
+  take: 20,
+  cursor: lastSeen === undefined ? undefined : { id: lastSeen },
+});
+```
+
 A cursor page costs the same at any depth when an index covers the walk's order
 (`(created_at, id)` here): the keyset is a row comparison on the order's columns
 when they are `NOT NULL` and share one direction.

@@ -9,6 +9,7 @@ import { nearestName } from '../client/context.ts';
 import { connectionUrlMiss } from '../client/options.ts';
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 import { withoutBom } from './json.ts';
+import { MAX_TIMER_MS } from '../runtime/timers.ts';
 
 export interface CosmoConfig {
   /** Connection URL, or `env:<NAME>` indirection. */
@@ -338,22 +339,24 @@ function parseConfig(text: string, path: string): CosmoConfig {
       }
     }
     if (r.ha !== undefined && typeof r.ha !== 'boolean') bad('relay.ha');
+    // Byte counts, and durations: those reach a timer, which fires at once
+    // past 2^31 − 1 ms (B385).
     for (
-      const key of [
-        'replayBytes',
-        'socketBytes',
-        'txBytes',
-        'acquireInterval',
-        'grace',
-        'takeoverGrace',
-        'stallTimeout',
-        'stepDownHold',
+      const [key, max] of [
+        ['replayBytes', Infinity],
+        ['socketBytes', Infinity],
+        ['txBytes', Infinity],
+        ['acquireInterval', MAX_TIMER_MS],
+        ['grace', MAX_TIMER_MS],
+        ['takeoverGrace', MAX_TIMER_MS],
+        ['stallTimeout', MAX_TIMER_MS],
+        ['stepDownHold', MAX_TIMER_MS],
       ] as const
     ) {
       if (
         r[key] !== undefined &&
         (typeof r[key] !== 'number' || !Number.isInteger(r[key]) ||
-          (r[key] as number) < 1)
+          (r[key] as number) < 1 || (r[key] as number) > max)
       ) {
         bad(`relay.${key}`);
       }
@@ -367,7 +370,8 @@ function parseConfig(text: string, path: string): CosmoConfig {
     if (
       r.failbackAfter !== undefined &&
       (!Number.isInteger(r.failbackAfter) ||
-        (r.failbackAfter as number) < 0)
+        (r.failbackAfter as number) < 0 ||
+        (r.failbackAfter as number) > MAX_TIMER_MS)
     ) {
       bad('relay.failbackAfter');
     }

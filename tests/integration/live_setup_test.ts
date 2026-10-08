@@ -6,7 +6,7 @@ import { test } from '../runtime.ts';
 import { join } from 'node:path';
 import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
-import { setupError } from '../../src/client/live.ts';
+import { setupError, transientSetup } from '../../src/client/live.ts';
 import {
   ADMIN_URL,
   assert,
@@ -296,6 +296,97 @@ test('live setup: failures that retrying cannot fix (B153)', async (t) => {
         }
       },
     );
+
+    await t.step(
+      'every replication slot in use: said by name, retried until one frees (B382)',
+      async () => {
+        const db = postgres(url, { prepare: false, onnotice: () => {} });
+        const client: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: url,
+          metadata,
+          subscribe: { throttle: 0 },
+        } as never);
+        const other: Loose = createClient({
+          cache: CACHE_OPTIONS,
+          connection: url,
+          metadata,
+        } as never);
+        // Other consumers' idle slots take every free one (slots are the
+        // cluster's, so the count is the server's).
+        const [{ free }] = await db<{ free: number }[]>`
+          select current_setting('max_replication_slots')::int
+            - (select count(*) from pg_replication_slots)::int as free
+        `;
+        const taken = Array.from(
+          { length: free },
+          (_, i) => `cosmo_e2e_taken_${i}`,
+        );
+        try {
+          for (const name of taken) {
+            await db`select pg_create_logical_replication_slot(${name}, 'pgoutput')`;
+          }
+          const errors: Error[] = [];
+          const seen: { data: { body: string }[] }[] = [];
+          const live = client.note.findMany({ subscribe: true });
+          live.on('error', (error: Error) => errors.push(error));
+          live.on(
+            'data',
+            (rows: { data: { body: string }[] }) => seen.push(rows),
+          );
+          await until(() => errors.length > 0, 'the slot error');
+          assertContains(errors[0].message, 'every replication slot is in use');
+          assertContains(errors[0].message, 'max_replication_slots');
+          assertContains(errors[0].message, 'pg_replication_slots');
+          assert(
+            !('code' in errors[0]),
+            `cosmo's words, not the raw 53400: ${errors[0]}`,
+          );
+          // A live query gone before the background start fires leaves it
+          // nothing to stream for: the other client stops asking.
+          const gone = other.note.findMany({ subscribe: true });
+          await new Promise<void>((resolve) =>
+            gone.on('error', () => {
+              gone.destroy();
+              resolve();
+            })
+          );
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          assert(
+            other.$metrics().live.setupFailures === 1,
+            `no background start without a live query: ${
+              JSON.stringify(other.$metrics().live)
+            }`,
+          );
+          // Still full: the background starts keep failing, counted.
+          await until(
+            () => client.$metrics().live.setupFailures >= 3,
+            'background starts',
+          );
+          // A slot frees: the next background start takes it, and the live
+          // query sees a write without anyone asking again.
+          await db`select pg_drop_replication_slot(${taken.pop()!})`;
+          await untilStreaming(db);
+          await db`INSERT INTO notes (body) VALUES ('after a slot freed')`;
+          await until(
+            () =>
+              seen.some((rows) =>
+                rows.data.some((row) => row.body === 'after a slot freed')
+              ),
+            'the live query to stream once a slot freed',
+          );
+          live.destroy();
+        } finally {
+          await client.$disconnect();
+          await other.$disconnect();
+          await db`
+            select pg_drop_replication_slot(slot_name) from pg_replication_slots
+            where slot_name = any(${taken})
+          `;
+          await db.end();
+        }
+      },
+    );
   });
 });
 
@@ -323,4 +414,31 @@ test('live setup: the server errors that are settings or grants', () => {
   ) {
     assert(setupError(error) === undefined, `retryable: ${error.message}`);
   }
+});
+
+test('live setup: the start failures that pass on their own (B382, B394)', () => {
+  const coded = (code: string, message: string) =>
+    Object.assign(new Error(message), { code });
+  assertContains(
+    transientSetup(coded('53400', 'all replication slots are in use'))!
+      .message,
+    'every replication slot is in use',
+  );
+  for (
+    const error of [
+      coded('53300', 'number of requested standby connections exceeds'),
+      coded('57P01', 'terminating connection due to administrator command'),
+      coded('CONNECTION_CLOSED', 'write CONNECTION_CLOSED'),
+    ]
+  ) {
+    assertContains(
+      transientSetup(error)!.message,
+      'cosmo: replication stream lost',
+    );
+  }
+  assert(
+    transientSetup(coded('42704', 'publication "x" does not exist')) ===
+      undefined,
+    'a failure that repeats is not retried in the background',
+  );
 });

@@ -221,6 +221,17 @@ export type CursorFindManyQuery<
   Model,
   Lang extends string = string,
   HasI18n extends boolean = false,
+> = CursorPaging<Model, Lang, HasI18n> & {
+  // A row (its unique key, inclusive — `skip: 1` steps past it) or values
+  // (`{ after: { …order keys, …primary key } }`, exclusive; B275).
+  cursor: UniqueWhere<Model> | ValueCursor<Model>;
+};
+
+/** The cursor mode without its cursor. */
+type CursorPaging<
+  Model,
+  Lang extends string,
+  HasI18n extends boolean,
 > =
   & QueryCommon<Model, Lang, HasI18n>
   & PartitionPruning<Model>
@@ -233,9 +244,6 @@ export type CursorFindManyQuery<
     orderBy: Omit<OrderBy<Model>, '$sql'>;
     subscribe?: SubscribeKnob;
     distinct?: DistinctKey<Model>[];
-    // A row (its unique key, inclusive — `skip: 1` steps past it) or values
-    // (`{ after: { …order keys, …primary key } }`, exclusive; B275).
-    cursor: UniqueWhere<Model> | ValueCursor<Model>;
     // Signed, as in Prisma: negative walks backward from the cursor.
     take: number;
     skip?: number;
@@ -257,6 +265,13 @@ export type FindManyQuery<
 // the offset one admitting Prisma's `take` / `skip` so the query still matches
 // an arm — then `CursorlessPaging` refuses them, its error on `take` itself. Against the two arms alone, the failed match reported the
 // literal's first key instead (`where` "is not assignable to undefined").
+//
+// A third arm takes the "first page has no cursor" shape (B386):
+// `cursor: c === undefined ? undefined : { id: c }`, or a cursor spread in
+// only when there is one. It matched neither mode, and the error named the
+// literal's first key (`where`); here it matches, and `CursorlessPaging`
+// refuses it on `take`, where the fix is. The mode's other rules hold in it
+// (a required `orderBy` without `$sql`, no `page`).
 export type FindManyArgs<
   Model,
   Lang extends string = string,
@@ -266,7 +281,11 @@ export type FindManyArgs<
     & OffsetPaging<Model, Lang, HasI18n, TopScope<Model>>
     & { take?: unknown; skip?: unknown }
   )
-  | CursorFindManyQuery<Model, Lang, HasI18n>;
+  | CursorFindManyQuery<Model, Lang, HasI18n>
+  | (
+    & CursorPaging<Model, Lang, HasI18n>
+    & { cursor?: UniqueWhere<Model> | ValueCursor<Model> | undefined }
+  );
 
 /** `take` / `skip` without a `cursor` (B223), refused on the key.
  * @internal */

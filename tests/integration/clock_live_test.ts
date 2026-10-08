@@ -101,8 +101,18 @@ test('live queries over the clock: subscribe.every (B303)', async (t) => {
         await t.step('a malformed interval is refused', async () => {
           await assertThrows(
             () => client.comment.count({ subscribe: { every: 0 } }),
-            '`subscribe.every` is an interval in milliseconds, a positive number — got 0',
+            '`subscribe.every` is an interval in milliseconds, a positive number at most 2147483647 (about 24.8 days, the longest a timer runs) — got 0',
             'zero',
+          );
+          await assertThrows(
+            () => client.comment.count({ subscribe: { every: 2 ** 31 } }),
+            '— got 2147483648',
+            'past what a timer keeps (B385)',
+          );
+          await assertThrows(
+            () => client.comment.count({ subscribe: { throttle: '100' } }),
+            '`subscribe.throttle` is a non-negative number of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs) — got "100"',
+            'a per-query throttle (B385)',
           );
         });
       } finally {
