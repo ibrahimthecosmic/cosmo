@@ -141,7 +141,7 @@ export type Scalar =
   | GeometryTag
   | GeographyTag
   | Json<JsonPure>
-  | ScalarList<PGScalar>;
+  | ScalarListTag; // was ScalarList<PGScalar> until B368
 ```
 
 ### Operator sets (`operators.ts`)

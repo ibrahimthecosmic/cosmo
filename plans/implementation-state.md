@@ -45,11 +45,13 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing. The twenty-first round (randomized schemas, upgrading from v0.16.0,
-porting from TypeORM; B353–B363) merged on `main` 2026-10-07, after the
-twentieth (generic user code, the database's own history, a frozen process, real
-hand-written queries, libraries around cosmo, files from another OS; B340–B352),
-the nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
+Nothing. The twenty-second round (randomized live queries, runtime error
+messages, a memory-starved host, every Postgres type; B365–B378) merged on
+`main` 2026-10-08, after the twenty-first (randomized schemas, upgrading from
+v0.16.0, porting from TypeORM; B353–B363), B364, the twentieth (generic user
+code, the database's own history, a frozen process, real hand-written queries,
+libraries around cosmo, files from another OS; B340–B352), the nineteenth
+(B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
 `CHANGELOG.md`'s `Unreleased`. It moved the driver pin to fork **v3.8.15**
 (B344, tagged and pushed) and added `os-smoke.yml` (B352: the unit suite and a
 CLI smoke on macOS and Windows), whose jobs first run when `main` reaches GitHub
@@ -61,10 +63,10 @@ with it (and moves their lockfiles to fork v3.8.15). The 1.0 exit rule discussed
 with the user: release after two rounds in a row whose findings could all ship
 as a 1.x patch or minor — rounds 18, 19 and 20 could not (round 20 makes a
 conditionally selected key optional in the row, B342), and neither could 21
-(B354 renames inherited-name columns, B360 narrows a json payload type). `main`
-now calls itself `0.17.0-dev` (B363). B364 (TS2589 on `patch` over an unnarrowed
-`Json<JsonPure>`) landed after it; the backlog is empty — the next round of
-assessments refills it.
+(B354 renames inherited-name columns, B360 narrows a json payload type), nor 22
+(B368 retypes re-pulled array columns, B370 widens a delta row). `main` calls
+itself `0.17.0-dev` (B363). The backlog is empty: next is another assessment
+round, or the release.
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to

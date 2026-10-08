@@ -453,9 +453,18 @@ type EnumClass<T> = [EnumTag] extends [T] ? never
   : Unwrap<T> extends infer Label extends string ? `enum:${Label}`
   : never;
 
-/** A list element's class: `ScalarList` is bounded by `PGScalar`. */
+/** What a `ScalarList` holds (core.ts, B368). */
+type ListElement = JsonPure | Date | Uint8Array;
+
+/** A list element's class (B368: the tagged string families first — fully
+ * unwrapped they are bare strings). A JSON element has none. */
 type ElementClass<E> = E extends UuidTag ? 'uuid'
   : E extends EnumTag ? EnumClass<E>
+  : E extends DecimalTag ? 'numeric'
+  : E extends IntervalTag ? 'interval'
+  : E extends TimeTag ? 'time'
+  : E extends BytesTag ? 'bytes'
+  : E extends Date ? 'date'
   : E extends string ? 'string'
   : E extends boolean ? 'boolean'
   : E extends NumericPure ? 'numeric'
@@ -498,7 +507,9 @@ type ToOneMarker =
  * primitives; a to-many relation's are rows. */
 type ColumnKey<Model> = {
   [K in keyof Model]-?: NonNullable<Model[K]> extends readonly unknown[]
-    ? NonNullable<Model[K]> extends readonly (PGScalar | null)[] ? K : never
+    ? NonNullable<Model[K]> extends
+      readonly (PGScalar | Date | Uint8Array | null)[] ? K
+    : never
     : NonNullable<Model[K]> extends ToOneMarker ? never
     : K;
 }[keyof Model];
@@ -740,7 +751,7 @@ export type WhereCondition<
           | (U extends PGScalar ? U
             : never)
       : [T] extends [ScalarListTag]
-        ? Unwrap<T, ScalarList<PGScalar>> extends ScalarList<infer Type>
+        ? Unwrap<T, ScalarList<ListElement>> extends ScalarList<infer Type>
           ? ScalarListOperators<
             Unwrap<Type>,
             Kit<S, RefClass<T>>,
@@ -814,7 +825,12 @@ export type WhereCondition<
         // for primitive carriers, since an object literal would be read as the
         // operator object at runtime. Vector filters by distance only.
       : [T] extends [OpaqueTag]
-        ? [Unwrap<T, OpaqueTag>] extends [OpaqueTag<infer PgType>] ?
+        ? [Unwrap<T, OpaqueTag>] extends [OpaqueTag<infer PgType>]
+          // A type Postgres has no `=` for (B374): `isNull` alone — the
+          // identity ops take no value (`never`).
+          ? [PgType] extends [UnorderablePgType | `${UnorderablePgType}[]`]
+            ? OpaqueOperators<never>
+          :
             | OpaqueOperators<U, Kit<S, `opaque:${BaseType<PgType>}`>>
             | (U extends PGScalar
               ? U | Kit<S, `opaque:${BaseType<PgType>}`>['eq']
@@ -1093,8 +1109,8 @@ export type OrderByScalar<
 > = {
   [Key in keyof _ScalarPart]?: Unwrap<
     NonNullable<_ScalarPart[Key]>,
-    ScalarList<PGScalar>
-  > extends ScalarList<PGScalar> ? SortDir | SortInput
+    ScalarList<ListElement>
+  > extends ScalarList<ListElement> ? SortDir | SortInput
     // NonNullable rescue as in the geo/tsvector/custom branches below: a
     // Nullable Json column is `X | null` here, and the null member would
     // otherwise dodge the Till check and fall through to plain SortDir.
@@ -1598,7 +1614,7 @@ export type UpdatePayload<
       ? [NonNullable<Model[Key]>] extends [CodecTag] ? _ScalarPart[Key]
       : Unwrap<
         NonNullable<Model[Key]>,
-        ScalarList<PGScalar>
+        ScalarList<ListElement>
       > extends ScalarList<infer Type> ?
           | ScalarListUpdate<Unwrap<Type>, ListDataRefs<Model, Key>>
           | Extract<_ScalarPart[Key], null>

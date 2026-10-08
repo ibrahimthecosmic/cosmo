@@ -416,7 +416,11 @@ export type Nullable<Type> = Type | null;
 // below already use.
 type Tagged<Type, TypeTag> = (Type & TypeTag) | Extract<Type, null>;
 export type Auto<Type> = Tagged<Type, AutoTag>;
-export type ScalarList<Type extends PGScalar> = Type[] & ScalarListTag;
+// A list's element (B368): a primitive, a `Date` (date and timestamp lists),
+// a `Uint8Array` (bytea) or a JSON document (json/jsonb lists).
+export type ScalarList<Type extends JsonPure | Date | Uint8Array> =
+  & Type[]
+  & ScalarListTag;
 export type Numeric<
   Num extends NumericPure = NumericPure,
   N = NumericPure<Num>,
@@ -637,7 +641,9 @@ export type Scalar =
   | OpaqueTag
   | VectorTag
   | Json<JsonPure>
-  | ScalarList<PGScalar>;
+  // Every list joins by its bare tag: a list of Dates or documents is no
+  // `PGScalar[]`.
+  | ScalarListTag;
 
 // ---------------------- Utils ----------------------
 
@@ -934,9 +940,9 @@ export type Unwrap<Wrapped, Till = never> = [Wrapped] extends [Till] ? Wrapped
     : _Wrapped extends VectorTag<infer D>
       ? _Wrapped extends infer U & VectorTag<D> ? Unwrap<U, Till> : _Wrapped
     : _Wrapped extends infer U & Tag ? Unwrap<U, Till>
-    : _Wrapped extends Array<infer U>
-      ? U extends infer X & Tag ? Unwrap<X, Till>[]
-      : _Wrapped
+      // A list's elements unwrap one by one (B368): an enum list's labels are
+      // a union of tagged members, which no single `infer X & Tag` matches.
+    : _Wrapped extends Array<infer U> ? Unwrap<U, Till>[]
     : _Wrapped extends infer X & Tag ? Unwrap<X, Till>
     : Wrapped
   : Wrapped;

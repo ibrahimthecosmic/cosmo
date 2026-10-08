@@ -549,12 +549,19 @@ clients wants next is what _moved_. The two row surfaces — offset `findMany` a
 cursor `findMany` — therefore emit a **`delta`** right after every `data`:
 
 ```ts
-{ added: Row[]; changed: Row[]; removed: PrimaryKeyWhere<Model>[] }
+{
+  added: (Row & PrimaryKey)[];
+  changed: (Row & PrimaryKey)[];
+  removed: PrimaryKey[];
+}
 ```
 
 with the same settled flag as the `data` it follows. Rows are the member's own
 emitted objects (post projection); `removed` names departed rows by primary key
-alone, as a unique selector.
+alone, as a unique selector. A projection that leaves the key out gets it back
+in `added` and `changed` (B370): two identical projected rows were otherwise
+indistinguishable, and a `changed` entry could not say which copy it replaced.
+`data` stays exactly the projection.
 
 - **Opt-in by listener.** Nothing is computed or retained until something calls
   `on('delta')`; a subscription whose consumer never asked pays one boolean per
@@ -768,7 +775,9 @@ alone, as a unique selector.
   through this client marks them stale; external refreshes are invisible,
   documented limitation).
 - **`transactions.md`**: a subscription never adopts a transaction connection;
-  live queries are client-scope.
+  live queries are client-scope. `subscribe` on a transaction's client throws
+  (`invalid-state`, B373): it used to open a client-scope subscription whose
+  first read raced the transaction's own uncommitted state.
 
 ## Runtime notes
 

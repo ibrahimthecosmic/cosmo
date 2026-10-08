@@ -566,8 +566,10 @@ class Extractor {
     // narrowed it) is the `scalars` codec's business
     // (specs/extensible-scalars.md).
     const decode = cached.decode;
-    if (decode.startsWith('enum:')) {
-      this.usedEnums.add(decode.slice('enum:'.length));
+    // An enum list's labels are the enum's too (B368).
+    const element = decode.replace(/^scalarList:/, '');
+    if (element.startsWith('enum:')) {
+      this.usedEnums.add(element.slice('enum:'.length));
     }
     const srid = this.sridOf(nonNull) ?? cached.srid;
     const dims = this.dimsOf(nonNull) ?? cached.dims;

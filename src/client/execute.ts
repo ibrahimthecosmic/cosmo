@@ -125,6 +125,9 @@ export interface Op {
   /** Outside `queryTimeout` — `$refresh`, which runs as long as the view
    * takes to build and has no signal to opt in with. */
   untimed?: boolean;
+  /** A write's query: a rejected value's message names the payload column
+   * it went to (errors.ts#rejectedColumn, B372). */
+  query?: Record<string, unknown>;
 }
 
 /** Await one dispatched statement: time it, count it, map a rejection to
@@ -174,10 +177,16 @@ export async function runStatement<T extends unknown[]>(
   } catch (raised) {
     failed = true;
     error = connectionLost(
-      remap?.(raised) ?? mapError(core.schema, raised, op.model),
+      remap?.(raised) ?? mapError(core.schema, raised, op),
       op,
       core.ended !== undefined,
     );
+    // Built here, inside the caller's await, so the stack reaches the call
+    // site (B371): a deadline's error rather than in the timer that fired
+    // it, and a pass-through with the caller's frames and the statement.
+    if (timeout !== undefined && error === timeout.signal.reason) {
+      error = (error as TimeoutReason).error();
+    } else if (isPostgresError(error)) passThrough(error, op);
     if (core.ended !== undefined) {
       error = aborted(core.ended, error);
       if (!(error instanceof TransactionAbortedError)) {
@@ -212,6 +221,54 @@ export async function runStatement<T extends unknown[]>(
   }
   if (failed) throw error;
   return rows!;
+}
+
+/** What a `queryTimeout` deadline aborts with: the `QueryTimeoutError`'s
+ * facts, taken when the timer fired, for `runStatement` to build the error
+ * from inside the caller's await (B371). */
+interface TimeoutReason {
+  error(): QueryTimeoutError;
+}
+
+/** A driver error cosmo does not map (a trigger's `RAISE`, a missing
+ * function, a permission): the driver's own object — its class, `name`,
+ * `code` and fields are the pass-through contract — named for the
+ * statement it failed (`model`, `verb`) and with the caller's frames on its
+ * stack, which otherwise ends in the driver's socket handler (B371). Taken
+ * after an `await`, so V8's async frames lead to the call site; a cost on
+ * the failure path only. */
+function passThrough(raised: Error, op: Op): void {
+  Object.assign(raised, { model: op.model, verb: op.verb });
+  appendCaller(raised, new Error());
+}
+
+/** The driver's server error — never a caller's abort reason, which is
+ * theirs and stays untouched. */
+function isPostgresError(error: unknown): error is Error {
+  return error instanceof Error && error.name === 'PostgresError';
+}
+
+/** `error`'s stack with the frames of `here` below its first line — taken
+ * inside an async function after an `await`, so they lead to the code that
+ * awaited — appended once, skipping any it already holds. */
+export function appendCaller(error: Error, here: Error): Error {
+  // The driver redefines a server error's `stack` read-only, but leaves it
+  // configurable — so it is redefined, never assigned. A stack that is
+  // neither is left as it is.
+  const own = Object.getOwnPropertyDescriptor(error, 'stack');
+  if (own?.writable === false && own.configurable === false) return error;
+  const stack = String(error.stack);
+  const frames = String(here.stack).split('\n').slice(2)
+    .filter((frame) => !stack.includes(frame));
+  if (frames.length > 0) {
+    Object.defineProperty(error, 'stack', {
+      value: `${stack}\n${frames.join('\n')}`,
+      writable: true,
+      configurable: true,
+      enumerable: own?.enumerable ?? false,
+    });
+  }
+  return error;
 }
 
 /** A connection failure in cosmo's words (B298, specs/errors.md
@@ -394,17 +451,21 @@ function deadline(
     // the one its connection's backend works on (timing, above).
     const started =
       (statement as unknown as { startedAt?: number }).startedAt! > 0;
-    controller.abort(
-      new QueryTimeoutError({
-        model: op.model,
-        verb: op.verb,
-        timeoutMs: ms,
-        started,
-        pool: started || core.transaction === true
-          ? undefined
-          : poolMetrics(core.sql),
-      }),
-    );
+    const pool = started || core.transaction === true
+      ? undefined
+      : poolMetrics(core.sql);
+    // The facts now; the error itself in the awaiting function (B371).
+    const reason: TimeoutReason = {
+      error: () =>
+        new QueryTimeoutError({
+          model: op.model,
+          verb: op.verb,
+          timeoutMs: ms,
+          started,
+          pool,
+        }),
+    };
+    controller.abort(reason);
   }, ms);
   (timer as { unref?: () => void }).unref?.();
   return { signal: controller.signal, clear: () => clearTimeout(timer) };
@@ -514,7 +575,7 @@ export async function* runCursor(
     // one the hook and the caller both see.
     error = signal?.aborted === true
       ? signal.reason
-      : remap?.(raised) ?? mapError(core.schema, raised, op.model);
+      : remap?.(raised) ?? mapError(core.schema, raised, op);
     throw error;
   } finally {
     signal?.removeEventListener('abort', onAbort);

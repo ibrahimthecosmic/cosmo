@@ -95,8 +95,8 @@ test('extensible scalars: Opaque pass-through and Vector, pull → generate → 
         const text = readFileSync(base, 'utf8');
         assertContains(text, "handle: Unique<Opaque<'citext'>>;");
         assertContains(text, "path: Opaque<'ltree'>;");
-        // An array of an unmapped element type passes through whole.
-        assertContains(text, "aliases: Nullable<Opaque<'citext[]'>>;");
+        // A citext[] is a list of its text (B368).
+        assertContains(text, 'aliases: Nullable<ScalarList<string>>;');
         assertContains(text, 'embedding: Nullable<Vector<3>>;');
         assertContains(text, 'anyVec: Vector;');
         // The fixture's xml column, previously `unknown` + comment.
@@ -113,7 +113,10 @@ test('extensible scalars: Opaque pass-through and Vector, pull → generate → 
           const columns = metadata.models.document.columns;
           assert(columns.handle.decode === 'opaque', 'citext decode');
           assert(columns.handle.pgType === 'citext', 'citext pgType');
-          assert(columns.aliases.decode === 'opaque', 'citext[] decode');
+          assert(
+            columns.aliases.decode === 'scalarList:string',
+            'citext[] decode',
+          );
           assert(columns.aliases.pgType === 'citext[]', 'citext[] pgType');
           // Narrowed to Opaque<'ltree', string[]> in the entry: still opaque.
           assert(columns.path.decode === 'opaque', 'ltree stays opaque');
@@ -210,11 +213,7 @@ test('extensible scalars: Opaque pass-through and Vector, pull → generate → 
               ['Readme', 'Api', 'Orphan'],
               'citext as text',
             );
-            same(
-              docs[0].aliases,
-              '{README,Read-Me}',
-              'citext[] as literal text',
-            );
+            same(docs[0].aliases, ['README', 'Read-Me'], 'citext[] as a list');
             same(
               docs.map((d: Loose) => d.embedding),
               [[1, 0, 0], [0, 1, 0], null],
@@ -425,15 +424,15 @@ test('extensible scalars: Opaque pass-through and Vector, pull → generate → 
               data: {
                 path: ['docs', 'howto'],
                 embedding: null,
-                aliases: '{g,h}',
+                aliases: ['g', 'h'],
               },
             });
             same(updated.path, ['docs', 'howto'], 'updated path');
             same(updated.embedding, null, 'nulled vector');
             same(
               updated.aliases,
-              '{g,h}',
-              'text-carried array written as text',
+              ['g', 'h'],
+              'a citext list written as a list',
             );
             await rejects(
               () =>

@@ -5,7 +5,7 @@
 import type { Sql } from 'postgres';
 import type { CompiledSql, QueryPromise } from '../types/results.ts';
 import { CosmoError } from './errors.ts';
-import { anySignal, type SelfWriteContext } from './execute.ts';
+import { anySignal, appendCaller, type SelfWriteContext } from './execute.ts';
 
 const ADOPT = Symbol('cosmo.adopt');
 
@@ -34,7 +34,7 @@ export function queryPromise<R>(
   signal?: AbortSignal,
 ): QueryPromise<R> {
   let started: Promise<R> | undefined;
-  const start = () => (started ??= run(undefined, undefined, signal));
+  const start = () => (started ??= dispatch(run, signal));
   const promise = {
     toSQL: describe,
     then: (
@@ -64,6 +64,43 @@ export function queryPromise<R>(
     },
   };
   return promise as unknown as QueryPromise<R>;
+}
+
+/** Dispatch `run` on the client's own connection. A read the read cache
+ * answers compiles before its first `await`, so its refusal throws here
+ * rather than rejecting — it rejects the query's promise all the same. */
+function dispatch<R>(
+  run: (
+    sql?: Sql,
+    selfWrite?: SelfWriteContext,
+    signal?: AbortSignal,
+  ) => Promise<R>,
+  signal: AbortSignal | undefined,
+): Promise<R> {
+  let running: Promise<R>;
+  try {
+    running = run(undefined, undefined, signal);
+  } catch (error) {
+    running = Promise.reject(error);
+  }
+  return running.catch(atCaller);
+}
+
+/** A failed dispatch, with the frames of the code that awaited the query
+ * appended to a cosmo error's stack (B371): a refusal is raised while the
+ * query compiles, synchronously inside the first `then`, whose stack holds
+ * only cosmo's frames. Nothing runs on success — a `catch` reaction, not an
+ * async wrapper, which cost a hot read-cache hit 11 %.
+ *
+ * V8 records the async frames of an error built inside an async function by
+ * walking the promise it is awaited through. This one's promise gets its
+ * reaction — the dispatch's derived promise, then the caller's `await` —
+ * only once the job adopting it has run, which is queued behind the first
+ * `await`: the frames are taken after the second. */
+async function atCaller(error: unknown): Promise<never> {
+  await null;
+  await null;
+  throw error instanceof CosmoError ? appendCaller(error, new Error()) : error;
 }
 
 /** Batch-$transaction adoption: dispatch `query` on the transaction's

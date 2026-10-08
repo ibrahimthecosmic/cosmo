@@ -562,12 +562,30 @@ something else.
 
 ## Arrays: `ScalarList`
 
-`ScalarList<T>` (a Postgres array of `text`/`uuid`/numeric/boolean elements —
-the `PGScalar` bound) is what the blog's own `Post.tags` already is
-(`Auto<ScalarList<string>>` in `models.base.ts`). The decode family is
-`scalarList:<inner>`; arrays of a type `ScalarList` doesn't cover (a geo type, a
-range, an element `ScalarList` can't carry) are the `Opaque` pass-through
-instead — see [Opaque columns and vectors](extensible-scalars.md).
+`ScalarList<T>` is a Postgres array, and what the blog's own `Post.tags` already
+is (`Auto<ScalarList<string>>` in `models.base.ts`). The decode family is
+`scalarList:<inner>`, and each element reads as the scalar column of its type
+would:
+
+| Element type                                 | `pull` writes                    | Reads as                      |
+| -------------------------------------------- | -------------------------------- | ----------------------------- |
+| `text`, `varchar`, `char`, `uuid`            | `ScalarList<string>`             | `string[]`                    |
+| `inet`, `cidr`, `macaddr`, `citext`          | `ScalarList<string>`             | `string[]` (the type's text)  |
+| the integers and floats; `bigint`; `boolean` | `ScalarList<number>` / `bigint`… | `number[]` / `bigint[]` / …   |
+| an enum                                      | `ScalarList<Enum<Mood>>`         | `Mood[]` (the labels)         |
+| `date`, `timestamp`, `timestamptz`           | `ScalarList<Date>`               | `Date[]` (the scalar's rules) |
+| `numeric`                                    | `ScalarList<Decimal>`            | `string[]` (exact)            |
+| `interval`; `time`, `timetz`                 | `ScalarList<Interval>` / `Time`  | `string[]`                    |
+| `bytea`                                      | `ScalarList<Bytes>`              | `Uint8Array[]`                |
+| `json`, `jsonb`                              | `ScalarList<JsonPure>`           | the parsed documents          |
+| a domain over any of these (`posint[]`)      | its base's list                  | its base's elements           |
+
+Before B368 every element type past the first four rows was `Opaque<'x[]'>` and
+read as the array literal (`"{red,NULL}"`); a re-pull changes those columns'
+types. Arrays of a type no list carries (a composite, a range, a geometry, an
+`Opaque` type) stay the `Opaque` pass-through — see
+[Opaque columns and vectors](extensible-scalars.md). An element of a `json[]`
+list compares with nothing (`json` has no `=`): only `jsonb[]` filters.
 
 ```ts
 import process from 'node:process';
@@ -598,12 +616,14 @@ await client.post.findMany({
 await client.post.findMany({ where: { tags: { length: { gt: 3 } } } });
 ```
 
-Postgres does not enforce an array column's declared dimensions: a `bigint[]`
-also holds `{{1,2},{3,4}}`, and any array may carry a lower bound other than 1
-(`[0:1]={7,8}`). A multi-dimensional value reads as nested JS arrays, though the
-type still says `T[]`, and a write or a list filter takes one back as long as it
-is rectangular. A lower bound is dropped on read, as `to_jsonb` drops it, so
-`[0:1]={7,8}` reads as `[7, 8]` and a copy stores `{7,8}`.
+A column declared with more than one dimension (`int[][]`) pulls as a list of
+arrays, `ScalarList<number[]>` (B376): `pull` reads the dimensions the DDL
+wrote. Postgres does not enforce them, though: an `int[]` also holds
+`{{1,2},{3,4}}`, and any array may carry a lower bound other than 1
+(`[0:1]={7,8}`). Such a value reads as nested JS arrays whatever the type says,
+and a write or a list filter takes one back as long as it is rectangular. A
+lower bound is dropped on read, as `to_jsonb` drops it, so `[0:1]={7,8}` reads
+as `[7, 8]` and a copy stores `{7,8}`.
 
 Updates take a whole-array replacement, or an ops object: `push` (append —
 `array_cat`, one element or many), `remove` (drop all occurrences —

@@ -450,22 +450,27 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     const current = new Map<string, { key: Rec; hash: string | null }>();
     const added: Rec[] = [];
     const changed: Rec[] = [];
+    // An entry always names its row (B370): a projection that leaves the key
+    // out gets it back in `added` / `changed` — `data` stays the projection.
+    const pk = this.model.meta.primaryKey;
+    const keyless = rows.length > 0 && pk.some((prop) => !(prop in rows[0]));
     for (let i = 0; i < rows.length; i++) {
       const key = keys[i];
+      const entry = keyless ? { ...key, ...rows[i] } : rows[i];
       const id = canonical(key);
       // deno-coverage-ignore-start -- a primary key is a scalar column, so it
       // always has a canonical form; the guard keeps a row with none out of
       // the baseline (reported added every time) rather than dropping it.
       if (id === undefined) {
-        added.push(rows[i]);
+        added.push(entry);
         continue;
       }
       // deno-coverage-ignore-stop
       const hash = payloadHash(rows[i]);
       current.set(id, { key, hash });
       const before = previous?.get(id);
-      if (before === undefined) added.push(rows[i]);
-      else if (hash === null || before.hash !== hash) changed.push(rows[i]);
+      if (before === undefined) added.push(entry);
+      else if (hash === null || before.hash !== hash) changed.push(entry);
     }
     const removed: Rec[] = [];
     if (previous !== null) {
@@ -477,13 +482,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     this.send('delta', { added, changed, removed }, settled);
   }
 
+  /** Compile `this.query`'s registration. Everything that can refuse the
+   * query runs before the first assignment, so a refused patch leaves the
+   * subscription on its old registration (B366). */
   protected buildTables(): Map<string, TableReg> {
     const footprint = this.compile(this.query, 'reg').footprint!;
-    // (Re)registration lands at the floor — there is no result yet
-    // (specs/subscription-membership.md "Registration and resync").
-    this.epoch++;
-    this.synced = new Map();
-    this.eligible = new Set();
     // Root where, nested include wheres, and first-hop join-key propagation
     // (specs/subscription-index.md "Include precision").
     const equality = extractLiveEquality(
@@ -491,6 +494,11 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       this.model,
       this.query,
     );
+    // (Re)registration lands at the floor — there is no result yet
+    // (specs/subscription-membership.md "Registration and resync").
+    this.epoch++;
+    this.synced = new Map();
+    this.eligible = new Set();
     // Keyed refresh (specs/subscriptions.md): a change is only ever traced
     // back to one result row on the query's ROOT table, and only while that
     // table plays exactly one role — a second scope on it (a self-relation
@@ -1108,8 +1116,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     }
     this.carryPaging(merged);
     this.validate(merged);
-    this.send('patch', merged);
-    this.move(merged);
+    this.move(merged, merged);
   }
 
   reload(): void {
@@ -1147,16 +1154,31 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * new filter or order makes it meaningless. */
   protected carryPaging(_merged: Rec): void {}
 
+  /** Kind-specific state that follows an accepted move. */
+  protected moved(): void {}
+
   /** Swap to a new query (patch, page navigation): atomically re-register
    * the recompiled footprint (and re-key the share group — the query is the
    * key), then answer immediately outside the window. */
-  protected move(query: Rec): void {
+  protected move(query: Rec, patch?: Rec): void {
+    // Compile first: a query the runtime refuses throws here and leaves the
+    // subscription on its old query, still refreshing (B366).
+    const previous = this.query;
+    this.query = query;
+    let tables: Map<string, TableReg>;
+    try {
+      tables = this.buildTables();
+    } catch (error) {
+      this.query = previous;
+      throw error;
+    }
+    if (patch !== undefined) this.send('patch', patch);
     this.forget(); // patch/navigation always answers
     this.streak = undefined; // and starts a new retry streak (B149)
     this.live.shares.leave(this.group, this.id);
-    this.query = query;
     this.group = this.live.shares.join(this.model, this.kind, this);
-    this.tables = this.buildTables();
+    this.tables = tables;
+    this.moved();
     this.live.engine.swap(this);
     this.send('loading');
     this.live.engine.runNow(this);
@@ -1329,7 +1351,6 @@ abstract class PaginatedLive extends BaseLive {
         message: `cosmo: jump(${page}) — pages are 1-based integers`,
       });
     }
-    this.page = page;
     const query: Rec = { ...this.query, page };
     delete query.offset;
     this.move(query);
@@ -1364,9 +1385,8 @@ abstract class PaginatedLive extends BaseLive {
     this.jump(this.pages);
   }
 
-  protected override move(query: Rec): void {
-    this.page = pageOf(query);
-    super.move(query);
+  protected override moved(): void {
+    this.page = pageOf(this.query);
   }
 
   /** An offset surface keeps its `pageSize` and returns to page 1. */

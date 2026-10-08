@@ -350,9 +350,9 @@ test('schema shapes: pull, generate and query the awkward ones', async (t) => {
       assertContains(block[0], '  sort: Nullable<Enum<Order>>;');
       assertContains(block[0], '  level: Nullable<Enum<ArchiveLevel>>;');
       assertContains(block[0], '  email: Nullable<string>;');
-      // An enum array passes through as its text, as every enum array does
-      // (`mood[]` too), under the spelling a scalars codec keys on.
-      assertContains(block[0], `  roles: Nullable<Opaque<'"Role"[]'>>;`);
+      // An enum array is a list of its labels (B368), the quoted spelling
+      // resolved like the scalar's.
+      assertContains(block[0], '  roles: Nullable<ScalarList<Enum<Role>>>;');
     });
 
     await t.step('a generated column is Generated, not Auto', () => {

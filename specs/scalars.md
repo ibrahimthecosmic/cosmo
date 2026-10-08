@@ -129,7 +129,7 @@ export type Scalar =
   | Date
   | Bytes
   | Json<JsonPure>
-  | ScalarList<PGScalar>;
+  | ScalarListTag; // every list, by its bare tag (B368)
 ```
 
 **Recipe rule:** a new family whose carrier is `string`, `number`, or `boolean`
@@ -322,9 +322,9 @@ parse; that is the caller's configuration, and `docs/raw-sql.md` says so.
 Built 2026-09-27: `valueExpr` / `valueDecoder` key on
 `decode.ts#isNaiveTimestamp` (a `timestamp…without time zone` pgType), and a
 `groupBy` key on such a column groups by the column and projects its text, so
-`orderBy` and `having` on it read a grouped column. A `timestamp[]` column is
-`opaque` as `pull` maps it (Postgres text either way). The `scalarList:date`
-branch applies only to a hand-written artifact.
+`orderBy` and `having` on it read a grouped column. A `timestamp[]` column is a
+`ScalarList<Date>` as `pull` maps it since B368 (it was `opaque` before), read
+through the `scalarList:date` branch.
 
 **Breaking, in the changelog:** a non-UTC deployment reading naive timestamps
 sees every value move by its offset, to the value it wrote. Docs:

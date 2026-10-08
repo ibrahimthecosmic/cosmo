@@ -254,6 +254,16 @@ function anyList(
     : sql`${env.expr} ${eq} any(${list})`;
 }
 
+/** One `jsonb[]` / `json[]` element as the array literal carries it: its
+ * document text — the `JsonNull` sentinel the document `null`, a bare
+ * `null` the SQL NULL element. */
+export function jsonElement(value: unknown, at: Path): unknown {
+  if (value === null) return null;
+  if (value === JsonNull) return 'null';
+  refuseUnserializable(value, at);
+  return JSON.stringify(value);
+}
+
 /** A list's elements, each checked against `family` (B139, B144). Runs
  * inside the parameter transform: the statement cache keys a list as one
  * value, so a hit binds elements no compile has seen. A number on a date
@@ -748,8 +758,24 @@ function opaqueValue(env: OpEnv, value: unknown, at: Path): Fragment {
   }${env.ctx.sql.unsafe(`::${paramCast(env.column)}`)}`;
 }
 
+/** Equality on a type Postgres has no `=` for — the geometric types and
+ * `xml`, or an array of one (B374): the types offer the identity ops on
+ * every Opaque column, and the comparison was a raw `42883`. `groupBy`'s
+ * wording. A `json` column never reaches it (jsonEquality has its own); a
+ * `json[]` an older `pull` carried as Opaque has no `=` either. */
+function refuseNoEquality(env: OpEnv, at: Path): void {
+  if (!unorderable(env.column)) return;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${
+      subjectAt(env.ctx, env.model, at)
+    }: Postgres has no equality operator for ${env.column.pgType}`,
+  });
+}
+
 const opaqueOps: Roster = {
   eq: (env, value, at) => {
+    refuseNoEquality(env, at);
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, false);
     return env.ctx.sql`${env.expr} ${
@@ -757,6 +783,7 @@ const opaqueOps: Roster = {
     } ${opaqueValue(env, value, at)}`;
   },
   neq: (env, value, at) => {
+    refuseNoEquality(env, at);
     const ref = refAt(env, value, at, 'equality');
     if (ref !== undefined) return equalRef(env, ref, true);
     return env.ctx.sql`${env.expr} ${
@@ -774,6 +801,7 @@ const opaqueOps: Roster = {
 function opaqueList(negate: boolean): OpBuilder {
   const build = inList(negate, (env) => opaqueText(env.ctx, env.column));
   return (env, value, at) => {
+    refuseNoEquality(env, at);
     if (env.column.pgType.endsWith('[]')) {
       throw new CosmoError({
         reason: 'invalid-query',
@@ -1120,9 +1148,17 @@ const rangeOps: Roster = {
 function listCompare(operator: string, equality?: 'eq' | 'neq'): OpBuilder {
   const byValue = listOf((env, value, at) => {
     const family = env.column.decode;
-    const elements = family.startsWith('scalarList:')
-      ? checkedElements(env, family.slice('scalarList:'.length), at, true)
-      : (value: unknown) => value as unknown[];
+    const element = family.slice('scalarList:'.length);
+    // A JSON element is a document: its text, an array one never a
+    // dimension.
+    const elements = !family.startsWith('scalarList:')
+      ? (value: unknown) => value as unknown[]
+      : element === 'json'
+      ? (value: unknown) =>
+        (value as unknown[]).map((item, index) =>
+          jsonElement(item, [...at, index])
+        )
+      : checkedElements(env, element, at, true);
     return env.ctx.sql`${env.expr} ${env.ctx.sql.unsafe(operator)} ${
       param(env.ctx, at, value, {
         transform: (value) => arrayLiteral(elements(value)),
@@ -1130,6 +1166,8 @@ function listCompare(operator: string, equality?: 'eq' | 'neq'): OpBuilder {
     }${env.ctx.sql.unsafe(`::${paramCast(env.column)}`)}`;
   });
   return (env, value, at) => {
+    // A `json[]` compares no elements: json has no `=` (B368).
+    jsonEquality(env, at);
     const ref = refAt(
       env,
       value,
@@ -1274,27 +1312,33 @@ export function jsonParam(
     // The document `null` (B360): the text `null`, which the column's cast
     // reads as JSON — the driver sends a JS `null` as SQL NULL, json or not.
     if (value === JsonNull) return ctx.sql.typed('null', UNKNOWN_OID);
-    const found = jsonUnserializable(value);
-    if (found !== undefined && found.value === JsonNull) {
-      throw new CosmoError({
-        reason: 'invalid-query',
-        message: `cosmo: \`${
-          showPath([...at, ...found.at])
-        }\`: JsonNull is a whole document — inside one, the JSON null is a plain null`,
-      });
-    }
-    if (found !== undefined) {
-      throw new CosmoError({
-        reason: 'invalid-query',
-        message: `cosmo: \`${
-          showPath([...at, ...found.at])
-        }\`: a JSON value cannot hold ${
-          showValue(found.value)
-        } — JSON has no bigint or function (convert it first, e.g. a bigint to a string)`,
-      });
-    }
+    refuseUnserializable(value, at);
     return ctx.sql.json(value as never);
   };
+}
+
+/** A JSON value holding what JSON cannot (a bigint, a function) or the
+ * `JsonNull` sentinel below its top, refused by its path. */
+function refuseUnserializable(value: unknown, at: Path): void {
+  const found = jsonUnserializable(value);
+  if (found !== undefined && found.value === JsonNull) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath([...at, ...found.at])
+      }\`: JsonNull is a whole document — inside one, the JSON null is a plain null`,
+    });
+  }
+  if (found !== undefined) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath([...at, ...found.at])
+      }\`: a JSON value cannot hold ${
+        showValue(found.value)
+      } — JSON has no bigint or function (convert it first, e.g. a bigint to a string)`,
+    });
+  }
 }
 
 /** A JSON scalar's text, or NULL unless it is a JSON `type` (B235): the

@@ -33,6 +33,7 @@ import { JsonNull } from './json-null.ts';
 import {
   arrayLiteral,
   geoExpr,
+  jsonElement,
   jsonParam,
   opaqueText,
   rangeLiteral,
@@ -49,7 +50,28 @@ function cast(ctx: Ctx, pgType: string): Fragment {
   return ctx.sql.unsafe(`::${pgType}`);
 }
 
-const arrayParam = (value: unknown) => arrayLiteral(value as unknown[]);
+/** A list value's array literal under its element family: a JSON element is
+ * its document text (an array element there is a document, not a
+ * dimension); every other element is itself. */
+function listLiteral(
+  column: ColumnMeta,
+): (value: unknown, at?: Path) => string {
+  if (elementFamily(column) !== 'json') {
+    return (value) => arrayLiteral(value as unknown[]);
+  }
+  return (value, at = []) =>
+    arrayLiteral(
+      (value as unknown[]).map((item, index) =>
+        jsonElement(item, [...at, index])
+      ),
+    );
+}
+
+/** A list column's element family: `scalarList:<element>`, or — on an
+ * artifact written by hand — the column's own. */
+function elementFamily(column: ColumnMeta): string {
+  return column.decode.replace(/^scalarList:/, '');
+}
 
 // ---------------------- column references ----------------------
 
@@ -231,8 +253,9 @@ function segmentsOf(path: string | PatchSegment[]): PatchSegment[] {
  * a `Date`, bytes and the rest render as `arrayLiteral` renders them).
  * Undefined for geometry and geography, which write an expression. */
 interface Encoding {
-  param?: (value: unknown) => unknown;
-  text?: (value: unknown) => unknown;
+  /** `at` is the value's path, for a list's element refusals. */
+  param?: (value: unknown, at?: Path) => unknown;
+  text?: (value: unknown, at?: Path) => unknown;
   /** A family that binds the bare value, which must be a single value. */
   plain: boolean;
   /** A scalar list: the value is an array of the element family. */
@@ -256,9 +279,14 @@ function encodingOf(ctx: Ctx, column: ColumnMeta): Encoding | undefined {
     const literal = vectorLiteral(column);
     return { param: literal, text: literal, plain: false };
   }
-  // Scalar lists render as array literals cast to the column's array type.
-  if (column.pgType.endsWith('[]')) {
-    return { param: arrayParam, text: arrayParam, plain: false, list: true };
+  // Scalar lists render as array literals cast to the column's array type —
+  // a domain over an array included, whose base type is the list (B369).
+  if (
+    family.startsWith('scalarList:') ||
+    typesOf(ctx.schema)(column).endsWith('[]')
+  ) {
+    const literal = listLiteral(column);
+    return { param: literal, text: literal, plain: false, list: true };
   }
   if (
     family === 'json' &&
@@ -311,7 +339,7 @@ function checkShape(
       } are update ops — this position takes a value (specs/mutation-payloads.md)`,
     });
   }
-  if (encoding?.param === arrayParam) {
+  if (encoding?.list === true) {
     // `arrayLiteral` walks the value; a bare element died in `values.map`.
     // (`push`/`remove` DO take a bare element — they never come through
     // here, they bind their own param.)
@@ -378,11 +406,11 @@ function checkElements(
   at: Path,
   bare = false,
 ): void {
-  // A list's family is `scalarList:<element>`; a list column of another
-  // family (an artifact written by hand) checks its elements as its own.
-  const element = column.decode.replace(/^scalarList:/, '');
+  const element = elementFamily(column);
+  // A JSON element that is an array is one document, not a dimension.
+  const flat = bare || element === 'json';
   // A multi-dimensional value (B147) is rectangular, its leaves checked.
-  const ragged = bare ? undefined : raggedAt(values);
+  const ragged = flat ? undefined : raggedAt(values);
   if (ragged !== undefined) {
     throw new CosmoError({
       reason: 'invalid-query',
@@ -393,7 +421,7 @@ function checkElements(
   }
   const leaf = (value: unknown, path: Path): void => {
     if (value === null || refKeyOf(value) !== undefined) return;
-    if (!bare && Array.isArray(value)) {
+    if (!flat && Array.isArray(value)) {
       value.forEach((inner, index) => leaf(inner, [...path, index]));
     } else refuseFamily(ctx, column, element, value, path);
   };
@@ -676,7 +704,7 @@ function checkedParam(
   if (encoding.list === true) {
     return (value) => {
       checkElements(ctx, column, value as unknown[], at);
-      return transform!(value);
+      return transform!(value, at);
     };
   }
   if (column.decode === 'json' && transform !== undefined) {
@@ -754,7 +782,7 @@ export function batchColumn(
         refuseFamily(ctx, column, column.decode, value, at);
       }
       if (text === rangeLiteral) return rangeLiteral(value, at);
-      return text === undefined ? value : text(value);
+      return text === undefined ? value : text(value, at);
     },
   };
 }
@@ -819,7 +847,14 @@ function listUpdate(
   refs: DataRefs,
 ): Fragment {
   const { sql } = ctx;
-  const elementType = paramCast(column).replace(/\[\]$/, '');
+  // A domain over an array (B369) casts its elements to the base's.
+  const listType = paramCast(column);
+  const elementType =
+    (listType.endsWith('[]') ? listType : typesOf(ctx.schema)(column)).replace(
+      /\[\]$/,
+      '',
+    );
+  const literal = listLiteral(column);
   // A reference reaches the ops below only on a column with a class.
   const own = () => classOf(column)!;
   const element = () => own().slice('list:'.length);
@@ -845,15 +880,20 @@ function listUpdate(
     const removes = Array.isArray(ops.remove)
       ? ops.remove.map((element, index) => [element, [...at, 'remove', index]])
       : [[ops.remove, [...at, 'remove']]];
-    const family = column.decode.slice('scalarList:'.length);
-    const date = family === 'date' ? dateParam(ctx, column) : undefined;
+    const family = elementFamily(column);
     for (const [element, elementAt] of removes as [unknown, Path][]) {
       if (element !== null) {
         refuseFamily(ctx, column, family, element, elementAt);
       }
-      const bound = date === undefined || element === null
+      // A JSON element binds as a document, as a json column's value does.
+      const transform = family === 'date'
+        ? dateParam(ctx, column)
+        : family === 'json'
+        ? jsonParam(ctx, elementAt)
+        : undefined;
+      const bound = transform === undefined || element === null
         ? param(ctx, elementAt, element)
-        : param(ctx, elementAt, element, { transform: date });
+        : param(ctx, elementAt, element, { transform });
       expr = sql`array_remove(${expr}, ${bound}${cast(ctx, elementType)})`;
     }
   }
@@ -880,12 +920,14 @@ function listUpdate(
     expr = sql`array_cat(coalesce(${expr}, '{}'), ${
       param(ctx, pushAt, ops.push, {
         transform: (value) => {
+          // An array is the list form — on a JSON list too, where pushing
+          // one array document is `push: [[…]]`.
           if (Array.isArray(value)) {
             checkElements(ctx, column, value, pushAt);
-            return arrayLiteral(value);
+            return literal(value, pushAt);
           }
           checkElements(ctx, column, [value], pushAt, true);
-          return arrayLiteral([value]);
+          return literal([value], pushAt);
         },
       })
     }${cast(ctx, paramCast(column))})`;

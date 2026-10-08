@@ -665,7 +665,12 @@ export function buildModelClient(
   model: RuntimeModel,
   live: LiveContext,
 ): Rec {
-  const op = (verb: string): Op => ({ model: model.key, verb });
+  const op = (verb: string, query?: Rec): Op =>
+    query === undefined ? { model: model.key, verb } : {
+      model: model.key,
+      verb,
+      query,
+    };
   /** The client's tenancy as the query's reserved `$scope` member
    * (specs/tenant-scopes.md), stamped after intake — which refuses the key
    * from a caller — so the compile and the statement cache both see it. */
@@ -843,7 +848,7 @@ export function buildModelClient(
         const run = async (on: Sql | undefined) => {
           const result = await executeSingular(
             core,
-            op(verb),
+            op(verb, query),
             mutation(verb, query, on, compile, selfWrite),
             query.ifVersion as number | undefined,
             signal,
@@ -913,7 +918,7 @@ export function buildModelClient(
         const selfWrite = sql === undefined ? core.selfWrite : adopted;
         const { count, images } = await executeCount(
           core,
-          op(verb),
+          op(verb, query),
           mutation(verb, query, sql, compile, selfWrite),
           signal,
         );
@@ -956,7 +961,7 @@ export function buildModelClient(
           for (const data of chunks) {
             const result = await executeCount(
               core,
-              op(verb),
+              op(verb, { ...query, data }),
               statementOf(data, on, selfWrite),
               signal,
             );
@@ -1101,12 +1106,29 @@ export function buildModelClient(
     }
   };
 
+  /** A live query never runs inside `$transaction` (docs/live-queries.md):
+   * its first read would see the transaction's uncommitted state and it
+   * would outlive the transaction (B373). */
+  const subscribe = (
+    query: Rec,
+    kind: Parameters<typeof createSubscription>[3],
+  ) => {
+    if (core.transaction === true) {
+      throw new CosmoError({
+        reason: 'invalid-state',
+        message:
+          `cosmo: ${model.key}.${kind}: \`subscribe\` on a transaction's client — a live query never runs inside \`$transaction\`; open it on the root client (\`client.${model.key}.${kind}({ …, subscribe: true })\`)`,
+      });
+    }
+    return createSubscription(live, model, query, kind);
+  };
+
   const client: Rec = {
     findOne: (raw: Rec = {}) => {
       const query = scoped(intake(model, 'findOne', raw));
       lockGuard('findOne', query);
       if (isSubscribeQuery(query)) {
-        return createSubscription(live, model, query, 'findOne');
+        return subscribe(query, 'findOne');
       }
       const compile = (sql?: Sql) =>
         compiled(
@@ -1173,7 +1195,7 @@ export function buildModelClient(
       }
       pageMode(model, query);
       if (isSubscribeQuery(query)) {
-        return createSubscription(live, model, query, 'findMany');
+        return subscribe(query, 'findMany');
       }
       const compile = (sql?: Sql) =>
         compiled(
@@ -1268,7 +1290,7 @@ export function buildModelClient(
     count: (raw: Rec = {}) => {
       const query = scoped(intake(model, 'count', raw));
       if (isSubscribeQuery(query)) {
-        return createSubscription(live, model, query, 'count');
+        return subscribe(query, 'count');
       }
       const compile = (sql?: Sql) =>
         compiled(
@@ -1304,7 +1326,7 @@ export function buildModelClient(
     aggregate: (raw: Rec = {}) => {
       const query = scoped(intake(model, 'aggregate', raw));
       if (isSubscribeQuery(query)) {
-        return createSubscription(live, model, query, 'aggregate');
+        return subscribe(query, 'aggregate');
       }
       const compile = (sql?: Sql) =>
         compiled(
@@ -1341,7 +1363,7 @@ export function buildModelClient(
     groupBy: (raw: Rec) => {
       const query = scoped(intake(model, 'groupBy', raw));
       if (isSubscribeQuery(query)) {
-        return createSubscription(live, model, query, 'groupBy');
+        return subscribe(query, 'groupBy');
       }
       const compile = (sql?: Sql) =>
         compiled(

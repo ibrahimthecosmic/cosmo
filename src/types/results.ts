@@ -431,12 +431,23 @@ export type SubscriptionEvents<Q, R> = {
 // whenever a `delta` listener is attached; the first delta a listener sees
 // lists every row as `added`. Groups have no row identity, so a live
 // `groupBy` carries the `PaginatedResult` surface without the event
-// (`Key = never`).
+// (`Key = never`). An `added` / `changed` row always carries its key, even
+// when the projection leaves it out (B370): a consumer applies a delta by key.
 export interface Delta<Row, Key> {
-  added: Row[];
-  changed: Row[];
+  added: KeyedRow<Row, Key>[];
+  changed: KeyedRow<Row, Key>[];
   removed: Key[];
 }
+
+/** A delta row with its key (B370): the row as it is when the projection
+ * holds the key, else the row and the key's columns — the selector's
+ * required members (its other columns are never-blocked). */
+type KeyedRow<Row, Key> = Row extends KeyColumns<Key> ? Row
+  : Row & KeyColumns<Key>;
+
+type KeyColumns<Key> = {
+  [K in keyof Key as undefined extends Key[K] ? never : K]: Key[K];
+};
 
 export type DeltaEvents<Row, Key> = [Key] extends [never] ? Record<never, never>
   : { delta: (delta: Delta<Row, Key>, last: boolean) => void };

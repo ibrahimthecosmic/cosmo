@@ -17,7 +17,7 @@ export interface MappedType {
   imports: string[];
   decode: DecodeFamily;
   srid?: number;
-  /** `vector(n)` dimensions. */
+  /** `vector(n)` dimensions, or a multi-dimensional list's (B376). */
   dims?: number;
 }
 
@@ -87,23 +87,35 @@ function spellings(name: string): string[] {
 const NUMBER = { source: 'Numeric<number>', imports: ['Numeric'] };
 const BIGINT = { source: 'Numeric<bigint>', imports: ['Numeric'] };
 
-/** Scalar element mapping for array columns — `ScalarList` is bounded by
- * `PGScalar` (string | number | bigint | boolean). */
-const ARRAY_ELEMENTS: Record<string, { source: string; decode: string }> =
+/** The element carriers a `ScalarList` takes, per element decode family
+ * (B368): the scalar's own carrier where it is a primitive or a `Date` /
+ * `Uint8Array`, the tagged family where a reference class depends on the tag
+ * (`Decimal`, `Interval`, `Time`, `Enum`). The driver hands uuids back as
+ * strings; the `UUID` brand has no list form (B57). */
+const LIST_ELEMENTS: Record<string, { source: string; imports: string[] }> =
   lookup({
-    'text': { source: 'string', decode: 'string' },
-    'character varying': { source: 'string', decode: 'string' },
-    'character': { source: 'string', decode: 'string' },
-    'smallint': { source: 'number', decode: 'number' },
-    'integer': { source: 'number', decode: 'number' },
-    'real': { source: 'number', decode: 'number' },
-    'double precision': { source: 'number', decode: 'number' },
-    'bigint': { source: 'bigint', decode: 'bigint' },
-    'boolean': { source: 'boolean', decode: 'boolean' },
-    // The driver hands uuids back as strings, which is what `ScalarList`'s
-    // `PGScalar` bound takes; the `UUID` brand has no list form (B57).
-    'uuid': { source: 'string', decode: 'string' },
+    string: { source: 'string', imports: [] },
+    uuid: { source: 'string', imports: [] },
+    number: { source: 'number', imports: [] },
+    bigint: { source: 'bigint', imports: [] },
+    boolean: { source: 'boolean', imports: [] },
+    date: { source: 'Date', imports: [] },
+    decimal: { source: 'Decimal', imports: ['Decimal'] },
+    bytes: { source: 'Bytes', imports: ['Bytes'] },
+    json: { source: 'JsonPure', imports: ['JsonPure'] },
+    interval: { source: 'Interval', imports: ['Interval'] },
+    time: { source: 'Time', imports: ['Time'] },
   });
+
+/** Element types with no family of their own that a list still carries as
+ * their text (B368): what the driver hands back for each element. */
+const TEXT_ELEMENTS: ReadonlySet<string> = new Set([
+  'inet',
+  'cidr',
+  'macaddr',
+  'macaddr8',
+  'citext',
+]);
 
 const RANGES: Record<string, { source: string; flavor: string }> = lookup({
   int4range: { source: 'Int4Range', flavor: 'int4' },
@@ -126,20 +138,25 @@ function baseName(pgType: string): string {
 export function mapPgType(
   pgType: string,
   registry: TypeRegistry,
+  arrayDims = 1,
 ): MappedType {
   // Arrays: `elem[]` (format_type spells every dimensionality as one `[]`).
   if (pgType.endsWith('[]')) {
     const inner = pgType.slice(0, -2);
-    const element = ARRAY_ELEMENTS[baseName(inner)];
+    const element = listElement(inner, registry);
     if (element !== undefined) {
+      // A multi-dimensional column (B376) is a list of arrays: `int[][]` is
+      // `ScalarList<number[]>`, read nested.
       return {
-        source: `ScalarList<${element.source}>`,
-        imports: ['ScalarList'],
+        source: `ScalarList<${element.source}${'[]'.repeat(arrayDims - 1)}>`,
+        imports: ['ScalarList', ...element.imports],
         decode: `scalarList:${element.decode}` as DecodeFamily,
+        ...(arrayDims > 1 ? { dims: arrayDims } : {}),
       };
     }
-    // An array of an unmapped element type: ScalarList is bounded by
-    // PGScalar, so the whole array passes through as its literal text.
+    // An array of an element type no list carries (a composite, a range, a
+    // geometry, an opaque type): the whole array passes through as its
+    // literal text.
     return opaque(pgType);
   }
 
@@ -249,6 +266,33 @@ export function mapPgType(
   if (named !== undefined) return namedType(named, pgType, registry);
 
   return opaque(pgType);
+}
+
+/** A list's element, mapped as the scalar it is — an enum by name, a
+ * domain through its base (`posint[]` is a list of numbers) — or undefined
+ * when no list carries it. */
+function listElement(
+  inner: string,
+  registry: TypeRegistry,
+): { source: string; imports: string[]; decode: string } | undefined {
+  const base = baseName(inner);
+  if (TEXT_ELEMENTS.has(base.replace(/^.*\./, ''))) {
+    return { source: 'string', imports: [], decode: 'string' };
+  }
+  const scalar = mapPgType(inner, registry);
+  if (scalar.decode.startsWith('enum:')) {
+    return {
+      source: scalar.source,
+      imports: scalar.imports,
+      decode: scalar.decode,
+    };
+  }
+  const element = LIST_ELEMENTS[scalar.decode];
+  if (element === undefined) return undefined;
+  // A uuid element is a string to the runtime too (its class is `uuid` by
+  // the column's pgType, refs.ts#classOf).
+  const decode = scalar.decode === 'uuid' ? 'string' : scalar.decode;
+  return { ...element, decode };
 }
 
 /** One registry entry as a mapped type: an enum by name, a domain through

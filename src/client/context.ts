@@ -872,7 +872,7 @@ function stringsFor(separator: string, width: number): TemplateStringsArray {
 export function joinFragments(
   ctx: Ctx,
   fragments: readonly Fragment[],
-  separator: ', ' | ' and ' | ' or ' | ' ' | ' union all ',
+  separator: ', ' | ' and ' | ' or ' | ' ' | ' union all ' | ' || ',
 ): Fragment {
   // A caller with nothing to join has a condition it forgot to fold: the
   // logical blocks fold to TRUE/FALSE first (foldLogic), every other list is
@@ -903,6 +903,27 @@ export function joinFragments(
     level = next;
   }
   return level[0];
+}
+
+/** Key/value pairs per `jsonb_build_object` call: Postgres caps a function
+ *  call at 100 arguments (FUNC_MAX_ARGS), two per pair (B365). */
+const OBJECT_PAIRS = 50;
+
+/** A jsonb object from `'key'::text, value` pairs; past OBJECT_PAIRS it is
+ *  `jsonb_build_object(…) || jsonb_build_object(…)`, the same object. */
+export function jsonObject(ctx: Ctx, pairs: readonly Fragment[]): Fragment {
+  if (pairs.length === 0) return ctx.sql`'{}'::jsonb`;
+  const chunks: Fragment[] = [];
+  for (let start = 0; start < pairs.length; start += OBJECT_PAIRS) {
+    chunks.push(
+      ctx.sql`jsonb_build_object(${
+        joinFragments(ctx, pairs.slice(start, start + OBJECT_PAIRS), ', ')
+      })`,
+    );
+  }
+  return chunks.length === 1
+    ? chunks[0]
+    : ctx.sql`(${joinFragments(ctx, chunks, ' || ')})`;
 }
 
 export function allOf(ctx: Ctx, preds: Fragment[]): Fragment | undefined {
@@ -1054,8 +1075,18 @@ export function showValue(value: unknown): string {
     if (value instanceof Uint8Array) return 'bytes';
     return 'an object';
   }
+  // A request value reaches a refusal as it came (B377): past SHOWN_CHARS
+  // the message carries its start and its length, not the whole of it.
+  if (type === 'string' && (value as string).length > SHOWN_CHARS) {
+    return `${JSON.stringify(`${(value as string).slice(0, SHOWN_CHARS)}…`)} (${
+      (value as string).length
+    } characters)`;
+  }
   return JSON.stringify(value) ?? String(value);
 }
+
+/** The most of a string a refusal echoes (B377). */
+const SHOWN_CHARS = 64;
 
 /** A value's path in the query object as a caller wrote it —
  * `include.posts.where.title.contains`. Array steps read as `[0]`. */
