@@ -7,19 +7,30 @@
 import type { Sql } from 'postgres';
 import { insideCallback, refuseOuterScope } from './callback-scope.ts';
 import { adoptQueryPromise } from './query-promise.ts';
-import type { Ended, SelfWriteContext, SelfWriteImages } from './execute.ts';
+import {
+  appendFrames,
+  type Ended,
+  type SelfWriteContext,
+  type SelfWriteImages,
+} from './execute.ts';
 import { nearestName, showValue } from './context.ts';
 import {
   ConcurrencyError,
   ConnectionError,
   CosmoError,
   mapError,
+  QueryCancelledError,
   TransactionAbortedError,
 } from './errors.ts';
 import { isConnectionError } from './replicas.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { Counters } from './metrics.ts';
-import { clearTimeout, setTimeout } from '../runtime/timers.ts';
+import {
+  clearTimeout,
+  MAX_TIMER_MS,
+  setTimeout,
+  TIMER_BOUND,
+} from '../runtime/timers.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -298,7 +309,7 @@ function revalidated(error: unknown): boolean {
  * keeping the plan-cache error as `cause` (`../postgres/FORK.md`). The
  * statement that was never prepared still raises it directly, so both
  * spellings mean the same thing here. */
-function staleCachedPlan(error: unknown): boolean {
+export function staleCachedPlan(error: unknown): boolean {
   if (revalidated(error)) return true;
   return revalidated((error as { cause?: unknown } | null)?.cause);
 }
@@ -323,7 +334,21 @@ function transactionLost(
   committing: boolean,
 ): unknown {
   if (error instanceof CosmoError || !isConnectionError(error)) {
-    return mapError(schema, error);
+    const mapped = mapError(schema, error);
+    // COMMIT answered with an error committed nothing: cancelled at its
+    // start it leaves the transaction aborted — the driver closes such a
+    // connection (B380), which rolls it back — and cancelled later it rolled
+    // back already. The bare "the server cancelled the statement" left
+    // whether it landed to guess.
+    if (committing && mapped instanceof QueryCancelledError) {
+      return new QueryCancelledError({
+        message: `cosmo: $transaction: COMMIT was cancelled — ${
+          (error as Error).message
+        } (SQLSTATE 57014) — nothing in the transaction was committed`,
+        cause: error as Error,
+      });
+    }
+    return mapped;
   }
   const raised = error as Error & { code?: unknown };
   const code = String(raised.code);
@@ -336,6 +361,24 @@ function transactionLost(
     cause: raised,
     retryable: certain,
   });
+}
+
+/** A `retry.delay` function's answer, held to what a timer keeps (B385):
+ * past it the wait was no wait at all. */
+function boundedDelay(
+  delay: (attempt: number) => number,
+): (attempt: number) => number {
+  return (attempt) => {
+    const wait = delay(attempt);
+    if (wait > MAX_TIMER_MS) {
+      refuse(
+        'retry.delay',
+        `returned a wait for attempt ${attempt} longer than a timer runs (2147483647 ms, about 24.8 days)`,
+        wait,
+      );
+    }
+    return wait;
+  };
 }
 
 /** The default retry budget and backoff (B210): ten attempts, waiting a
@@ -374,11 +417,12 @@ export function retryPlan(knob: true | RetryOptions | undefined): Retry {
   }
   const delay = options.delay ?? jitteredDelay;
   if (
-    typeof delay !== 'function' && !(Number.isFinite(delay) && delay >= 0)
+    typeof delay !== 'function' &&
+    !(Number.isFinite(delay) && delay >= 0 && delay <= MAX_TIMER_MS)
   ) {
     refuse(
       'retry.delay',
-      'must be a non-negative number of milliseconds or a function of the attempt number',
+      `must be a non-negative number of milliseconds, ${TIMER_BOUND}, or a function of the attempt number`,
       delay,
     );
   }
@@ -387,7 +431,7 @@ export function retryPlan(knob: true | RetryOptions | undefined): Retry {
   }
   return {
     attempts,
-    delay: typeof delay === 'function' ? delay : () => delay,
+    delay: typeof delay === 'function' ? boundedDelay(delay) : () => delay,
     on: options.on ?? RETRYABLE,
   };
 }
@@ -723,10 +767,7 @@ function rolledBack(ended: Ended): TransactionAbortedError {
  * to. */
 function withCaller(error: unknown, site: Error): unknown {
   if (!(error instanceof Error)) return error;
-  const frames = site.stack!.slice(site.stack!.indexOf('\n') + 1);
-  const stack = String(error.stack);
-  if (!stack.includes(frames)) error.stack = `${stack}\n${frames}`;
-  return error;
+  return appendFrames(error, site.stack!.split('\n').slice(1));
 }
 
 async function manualTransaction(
@@ -858,7 +899,10 @@ async function manualTransaction(
   // A supplied name lands in the SQL verbatim (quoted); omitted names are
   // generated (specs/transactions.md). Quoting keeps any string safe, so the
   // check is for what quoting cannot mend: `5` died in `replaceAll`, and ''
-  // is Postgres's zero-length identifier error.
+  // is Postgres's zero-length identifier error. Postgres also cuts a name to
+  // 63 bytes, so two names sharing those were one savepoint — rolling back
+  // to one rolled back to the other, silently — and a NUL broke the
+  // protocol message, aborting the transaction (B384).
   client.$savepoint = async (name?: unknown) => {
     if (name !== undefined && (typeof name !== 'string' || name === '')) {
       throw new CosmoError({
@@ -867,6 +911,20 @@ async function manualTransaction(
           showValue(name)
         }`,
       });
+    }
+    if (typeof name === 'string') {
+      const bytes = new TextEncoder().encode(name).length;
+      const rule = name.includes('\0')
+        ? 'must not contain a NUL character'
+        : bytes > 63
+        ? `is ${bytes} bytes in UTF-8; Postgres keeps 63 of a name, so two that share those would be one savepoint — use a shorter one`
+        : undefined;
+      if (rule !== undefined) {
+        throw new CosmoError({
+          reason: 'invalid-query',
+          message: `cosmo: $savepoint name ${rule}, got ${showValue(name)}`,
+        });
+      }
     }
     if (ending !== undefined) return dead('$savepoint');
     const ident = quoteIdent(

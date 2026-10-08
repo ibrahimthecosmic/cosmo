@@ -9,6 +9,17 @@
 
 type Handle = ReturnType<typeof globalThis.setTimeout>;
 
+/** The longest delay a timer keeps: 2^31 − 1 ms, about 24.8 days. Past it
+ * every runtime fires at once (Node and Deno with a TimeoutOverflowWarning),
+ * so `queryTimeout: Number.MAX_SAFE_INTEGER` failed every query on the spot
+ * and a 30-day `retry.delay` retried immediately (B385). Every millisecond
+ * option that reaches a timer is refused above it. */
+export const MAX_TIMER_MS = 2_147_483_647;
+
+/** The refusal's tail for a duration past `MAX_TIMER_MS`. */
+export const TIMER_BOUND =
+  'at most 2147483647 (about 24.8 days, the longest a timer runs)';
+
 const host = globalThis;
 const realSetTimeout = host.setTimeout;
 const realClearTimeout = host.clearTimeout;

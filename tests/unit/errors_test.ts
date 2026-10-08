@@ -1056,3 +1056,135 @@ test('errors: appendCaller appends the frames a stack lacks', () => {
     'and not enumerable',
   );
 });
+
+test('errors: a value an input function refused is a DataError, not syntax (B388)', () => {
+  // `ltree` / `hstore` / `tsquery` refuse a bad value with 42601 or 42622 —
+  // and no position, which an error in the statement's own text carries.
+  for (
+    const [code, message] of [
+      ['42601', 'ltree syntax error at character 3'],
+      ['42622', 'label string is too long'],
+    ]
+  ) {
+    const mapped = map({ code, message });
+    assert(mapped instanceof DataError, `${code} is a DataError`);
+    assertEq(
+      (mapped as DataError).message,
+      `cosmo: invalid data for Postgres — ${message} (SQLSTATE ${code})`,
+      `${code} message`,
+    );
+    assertEq((mapped as DataError).code, code, 'the code kept');
+  }
+  // A syntax error in the text names its position: cosmo's own bug, passed
+  // through.
+  const own = pg({
+    code: '42601',
+    message: 'syntax error at or near "x"',
+    position: '14',
+  });
+  assert(mapError(SCHEMA, own) === own, 'a positioned 42601 passes through');
+});
+
+test('errors: a type change is drift only when the catalog confirms it (B389)', async () => {
+  const { typeDrift } = await import('../../src/client/errors.ts');
+  const wire = pg({
+    code: '42883',
+    message: 'operator does not exist: text > integer',
+  });
+  /** A catalog with `idle` connections that answers `rows` (or fails). */
+  const catalog = (
+    rows: { tbl: string; col: string; type: string }[] | Error,
+    idle = 1,
+  ) => {
+    let reads = 0;
+    const read = () => {
+      reads++;
+      return rows instanceof Error
+        ? Promise.reject(rows)
+        : Promise.resolve(rows);
+    };
+    return Object.assign(read, {
+      stats: () => ({ idle }),
+      reads: () => reads,
+    }) as unknown as Loose;
+  };
+  const users = (type: string) => [
+    { tbl: 'public.users', col: 'id', type: 'integer' },
+    { tbl: 'public.users', col: 'age', type },
+    // `email` is not in the database at all: a 42703's business, not this.
+  ];
+  // A changed type: drift, naming it and both types.
+  const drift = await typeDrift(SCHEMA, catalog(users('text')), wire, 'user');
+  assert(drift instanceof SchemaDriftError, 'drift');
+  assertEq((drift as SchemaDriftError).prop, 'age', 'the prop');
+  assertEq((drift as SchemaDriftError).code, '42883', 'the code kept');
+  assert(
+    (drift as Error).message.includes(
+      'user.age is text in the database, integer in the metadata artifact',
+    ),
+    (drift as Error).message,
+  );
+  // Nothing differs, the read fails, no connection is idle, the model is
+  // unknown, or the code is another: the error as it came.
+  for (
+    const [label, source, error, model] of [
+      ['unchanged', catalog(users('integer')), wire, 'user'],
+      ['a failed read', catalog(new Error('gone')), wire, 'user'],
+      ['nothing idle', catalog(users('text'), 0), wire, 'user'],
+      ['an unknown model', catalog(users('text')), wire, '$raw'],
+      ['another code', catalog(users('text')), pg({ code: '42601' }), 'user'],
+    ] as const
+  ) {
+    assert(
+      await typeDrift(SCHEMA, source, error, model) === error,
+      `${label}: passed through`,
+    );
+  }
+  // The schema-qualified spelling (`cast`) is the same type.
+  const qualified = structuredClone(METADATA);
+  qualified.models.user.columns.role.cast = 'public.role';
+  const roles = [{ tbl: 'public.users', col: 'role', type: 'public.role' }];
+  assert(
+    await typeDrift(schemaFor(qualified), catalog(roles), wire, 'user') ===
+      wire,
+    'the cast spelling matches',
+  );
+  // A shadow column is not the model's to vouch for: its type is skipped.
+  const user = SCHEMA.models.user;
+  const shadowed = {
+    ...SCHEMA,
+    models: {
+      ...SCHEMA.models,
+      user: { ...user, shadowProps: new Set([...user.shadowProps, 'age']) },
+    },
+  };
+  assert(
+    await typeDrift(shadowed, catalog(users('text')), wire, 'user') === wire,
+    'a shadow column is skipped',
+  );
+});
+
+test('errors: an exhausted sequence says the id space is gone (B394)', () => {
+  const mapped = mapError(
+    SCHEMA,
+    pg({
+      code: '2200H',
+      message:
+        'nextval: reached maximum value of sequence "users_id_seq" (2147483647)',
+    }),
+    { model: 'user', verb: 'create' },
+  );
+  assert(mapped instanceof DataError, 'still a DataError');
+  assertEq(
+    (mapped as DataError).message,
+    'cosmo: user.create: the id space is exhausted — nextval: reached maximum value of sequence "users_id_seq" (2147483647) (SQLSTATE 2200H) — the row is fine; widen the key column and its sequence to bigint (ALTER TABLE … ALTER COLUMN … TYPE bigint, ALTER SEQUENCE … AS bigint)',
+    'the message',
+  );
+  assertEq(
+    (map({ code: '2200H', message: 'm' }) as DataError).message.startsWith(
+      'cosmo: the id space is exhausted',
+    ),
+    true,
+    'without an op',
+  );
+});

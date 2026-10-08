@@ -715,6 +715,18 @@ test('B22 relay', async (t) => {
         });
         assert(bytes.code === 2, 'a bad byte count is refused');
         assertContains(bytes.err, '--replay-bytes must be a positive integer');
+        // A duration past what a timer keeps fired at once (B385).
+        for (const flag of ['--stall-timeout', '--failback-after']) {
+          const long = await runCli(['relay', flag, '2592000000'], {
+            cwd: dir,
+            env,
+          });
+          assert(long.code === 2, `${flag}: a 30-day duration is refused`);
+          assertContains(
+            long.err,
+            `${flag} must be at most 2147483647 (about 24.8 days, the longest a timer runs)`,
+          );
+        }
         const unset = await runCli(['relay'], {
           cwd: dir,
           env: { ...env, COSMO_RELAY_TOKEN: undefined },

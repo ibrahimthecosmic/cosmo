@@ -45,30 +45,26 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing. The twenty-second round (randomized live queries, runtime error
-messages, a memory-starved host, every Postgres type; B365–B378) merged on
-`main` 2026-10-08, after the twenty-first (randomized schemas, upgrading from
-v0.16.0, porting from TypeORM; B353–B363), B364, the twentieth (generic user
-code, the database's own history, a frozen process, real hand-written queries,
-libraries around cosmo, files from another OS; B340–B352), the nineteenth
-(B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
-`CHANGELOG.md`'s `Unreleased`. It moved the driver pin to fork **v3.8.15**
-(B344, tagged and pushed) and added `os-smoke.yml` (B352: the unit suite and a
-CLI smoke on macOS and Windows), whose jobs first run when `main` reaches GitHub
-— check them then. The release waits: the user's call (2026-10-07) is to
-accumulate a few more assessment rounds before cutting v0.17.0. When it is cut
-it ships a format 4 artifact and cache version 3 (its upgrading note says to
-re-run `pull` then `generate`), and the examples' re-pin must regenerate them
-with it (and moves their lockfiles to fork v3.8.15). The 1.0 exit rule discussed
-with the user: release after two rounds in a row whose findings could all ship
-as a 1.x patch or minor — rounds 18, 19 and 20 could not (round 20 makes a
-conditionally selected key optional in the row, B342), and neither could 21
-(B354 renames inherited-name columns, B360 narrows a json payload type), nor 22
-(B368 retypes re-pulled array columns, B370 widens a delta row). `main` calls
-itself `0.17.0-dev` (B363). The twenty-third round (eight lenses; B379–B394) is
-filed and decided in `plans/backlog.md`: build all 16 in the order its section
-intro gives, starting with B381 and the fork release (v3.8.16) that carries
-B379, B380 and B387. It cannot ship as a 1.x patch.
+Nothing. The twenty-third round (randomized aggregates and concurrency,
+injection fuzz, DDL under a warm app, sharing the database, a year compressed,
+an agent writing the app, the suite mutated; B379–B394) merged on `main`
+2026-10-08, after the twenty-second (B365–B378), the twenty-first (B353–B363),
+B364, the twentieth (B340–B352), the nineteenth (B328–B339), the eighteenth
+(B318–B327) and B316/B317 — all under `CHANGELOG.md`'s `Unreleased`. It moved
+the driver pin to fork **v3.8.17** (v3.8.16 for B379/B380/B387, then v3.8.17 for
+B382; both tagged and pushed). `os-smoke.yml` (B352: the unit suite and a CLI
+smoke on macOS and Windows) first runs when `main` reaches GitHub — check its
+jobs then. The release waits: the user's call (2026-10-07) is to accumulate a
+few more assessment rounds before cutting v0.17.0. When it is cut it ships a
+format 4 artifact and cache version 3 (its upgrading note says to re-run `pull`
+then `generate`), and the examples' re-pin must regenerate them with it (and
+moves their lockfiles to fork v3.8.17). The 1.0 exit rule discussed with the
+user: release after two rounds in a row whose findings could all ship as a 1.x
+patch or minor — rounds 18 to 23 could not (round 23 refuses input accepted
+before and reclassifies pass-through errors, B384/B385/B388/B389/B392/B393).
+`main` calls itself `0.17.0-dev` (B363). The backlog is empty: the next round's
+lenses are the user's pick (the lenses already run are the section headings of
+`plans/history/backlog-landed.md`).
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to
@@ -85,7 +81,9 @@ the committed cache).
    for anything breaking), bump `package.json#version` and `src/version.ts` from
    the `-dev` to the release (a unit test holds them equal; the artifacts'
    `generatedBy` need no regenerate — `generate --check` does not compare it),
-   commit, annotated tag, push both; CI must go green on the tag.
+   and move every install line in `docs/` and the README to the new tag (a unit
+   test holds them to the newest release in `CHANGELOG.md`, B390); commit,
+   annotated tag, push both; CI must go green on the tag.
 4. Re-pin `examples/blog` to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.
 5. In that commit too, bump `package.json#version` and `src/version.ts` to the

@@ -23,6 +23,7 @@ import {
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 import { nearestName } from '../client/names.ts';
 import { VERSION } from '../version.ts';
+import { MAX_TIMER_MS, TIMER_BOUND } from '../runtime/timers.ts';
 import { pull, type PullOptions } from './pull.ts';
 // `generate` is loaded where it runs (B202): it reaches the TypeScript
 // compiler (extract.ts), ~280 ms and ~70 MB that `migrate status`, `seed`
@@ -412,22 +413,21 @@ export async function main(args: string[]): Promise<number> {
             config.relay?.txBytes ?? RELAY_DEFAULTS.txBytes,
           ha: values.ha === true || config.relay?.ha === true,
           acquireIntervalMs:
-            byteFlag(values['acquire-interval'], '--acquire-interval') ??
+            msFlag(values['acquire-interval'], '--acquire-interval') ??
               config.relay?.acquireInterval,
-          graceMs: byteFlag(values.grace, '--grace') ?? config.relay?.grace,
+          graceMs: msFlag(values.grace, '--grace') ?? config.relay?.grace,
           takeoverGraceMs:
-            byteFlag(values['takeover-grace'], '--takeover-grace') ??
+            msFlag(values['takeover-grace'], '--takeover-grace') ??
               config.relay?.takeoverGrace,
-          stallTimeoutMs:
-            byteFlag(values['stall-timeout'], '--stall-timeout') ??
-              config.relay?.stallTimeout,
+          stallTimeoutMs: msFlag(values['stall-timeout'], '--stall-timeout') ??
+            config.relay?.stallTimeout,
           stepDownHoldMs:
-            byteFlag(values['step-down-hold'], '--step-down-hold') ??
+            msFlag(values['step-down-hold'], '--step-down-hold') ??
               config.relay?.stepDownHold,
           priority: integerFlag(values['ha-priority'], '--ha-priority') ??
             config.relay?.priority,
           failbackAfterMs:
-            integerFlag(values['failback-after'], '--failback-after', 0) ??
+            msFlag(values['failback-after'], '--failback-after', 0) ??
               config.relay?.failbackAfter,
           log: console.error,
         });
@@ -928,6 +928,22 @@ function byteFlag(value: string | undefined, flag: string): number | undefined {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed < 1) {
     throw new UsageError(`cosmo relay: ${flag} must be a positive integer`);
+  }
+  return parsed;
+}
+
+/** A duration flag: a positive integer of milliseconds no longer than a
+ * timer runs (B385). */
+function msFlag(
+  value: string | undefined,
+  flag: string,
+  min?: number,
+): number | undefined {
+  const parsed = min === undefined
+    ? byteFlag(value, flag)
+    : integerFlag(value, flag, min);
+  if (parsed !== undefined && parsed > MAX_TIMER_MS) {
+    throw new UsageError(`cosmo relay: ${flag} must be ${TIMER_BOUND}`);
   }
   return parsed;
 }

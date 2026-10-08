@@ -264,8 +264,9 @@ export type Having<Model, By extends keyof Model = never> =
   & { [K in Exclude<ScalarKey<Model>, By>]?: never }
   & {
     _count?:
-      & { _all?: NumberOperators<number> | number }
-      & HavingAggOps<Model, ScalarKey<Model>, 'number'>;
+      // A count is never NULL: no `isNull` (B393).
+      & { _all?: CountOperators | number }
+      & HavingCountOps<Model, ScalarKey<Model>>;
     // Decimal keys compare Decimal-style (avg/sum of numeric is numeric);
     // UUID keys are excluded from _min/_max like the pickers.
     _avg?:
@@ -489,6 +490,15 @@ names neither the clause nor the reason.
   `orderBy` falls out of the same check: it is not in `by`, and a `groupBy` has
   no row to reach through. The live `groupBy` compiler groups identically and
   refuses identically.
+- **Four shapes only plain JS reached** (B393). An empty `by` is refused by name
+  (it was "internal: joinFragments over an empty list"); a picker value other
+  than `true` is refused (`_avg: { score: false }` computed the average —
+  admitting `false` later is additive, retracting it would not be); a key in
+  `having` that is neither a block nor a column is "not an aggregate block or a
+  column", with a did-you-mean over both, where it was "not one of the grouped
+  columns"; and `isNull` under a `_count` in `having` is refused through `NOT` /
+  `AND` / `OR` — a count is never NULL, so it compiled a constant. The types
+  drop `isNull` from the count operators too (`CountOperators`).
 
 The type layer covers both clauses. `Having<Model, By>` is
 `Pick<WhereCondition<Model>, By>` plus a `never` for every other scalar, and

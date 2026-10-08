@@ -473,7 +473,10 @@ their defaults, and their units. Every duration is in milliseconds, and the
 names say which way it flows: a duration you give is bare (`queryTimeout`,
 `statementTimeout`, `lockTimeout`, `$disconnect({ timeout })`,
 `subscribe.throttle`, `{ now: { plus } }`, `relay.stallTimeout`), and a duration
-cosmo reports carries `Ms` (`durationMs`, `queuedMs`, `lagMs`, `quietMs`). An
+cosmo reports carries `Ms` (`durationMs`, `queuedMs`, `lagMs`, `quietMs`). A
+duration that arms a timer is at most 2,147,483,647 ms, about 24.8 days — the
+longest a timer runs on every runtime; past it the timer fires at once, so a
+larger one is refused, and "no limit" is spelled by leaving the option out. An
 option that is refused today (an unknown key at any depth, a wrong kind of
 value) stays refused.
 

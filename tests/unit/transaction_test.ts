@@ -415,14 +415,24 @@ test('transaction intake: retry is true or its object, closed, each member its k
       [Number.NaN, 'NaN'],
       [Number.POSITIVE_INFINITY, 'Infinity'],
       ['25', '"25"'],
+      // 30 days: past what a timer keeps, it retried at once (B385).
+      [2_592_000_000, '2592000000'],
     ] as const
   ) {
     assertThrowsMessage(
       () => retryPlan({ delay: delay as number }),
-      `cosmo: $transaction retry.delay must be a non-negative number of milliseconds or a function of the attempt number, got ${shown}`,
+      `cosmo: $transaction retry.delay must be a non-negative number of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs), or a function of the attempt number, got ${shown}`,
       `delay ${shown}`,
     );
   }
+  // A function's answer is held to the same bound, when it is asked (B385).
+  const plan = retryPlan({ delay: (attempt) => attempt * 2 ** 30 });
+  assertEq(plan.delay(1), 2 ** 30, 'a wait a timer keeps');
+  assertThrowsMessage(
+    () => plan.delay(2),
+    'cosmo: $transaction retry.delay returned a wait for attempt 2 longer than a timer runs (2147483647 ms, about 24.8 days), got 2147483648',
+    'a wait past it',
+  );
   // It died as `retry.on is not a function`, in place of the error the
   // caller's transaction had actually hit.
   assertThrowsMessage(
@@ -539,6 +549,21 @@ test('transaction: a savepoint name is a non-empty string, and any string is quo
     'cosmo: $savepoint name must be a non-empty string, got ""',
     'Postgres’s zero-length identifier error, before',
   );
+  // Postgres keeps 63 bytes of a name: two sharing those were one savepoint,
+  // and rolling back to one rolled back to the other (B384).
+  const long = 'a'.repeat(62) + 'é';
+  await rejects(
+    tx.$savepoint(long),
+    `cosmo: $savepoint name is 64 bytes in UTF-8; Postgres keeps 63 of a name, so two that share those would be one savepoint — use a shorter one, got "${long}"`,
+    'past 63 bytes',
+  );
+  await rejects(
+    tx.$savepoint('a\0b'),
+    'cosmo: $savepoint name must not contain a NUL character, got "a\\u0000b"',
+    'a NUL broke the protocol message',
+  );
+  await tx.$savepoint('a'.repeat(63));
+  assertEq(calls.at(-1), `savepoint "${'a'.repeat(63)}"`, '63 bytes is fine');
   await tx.$savepoint('before "import"');
   assertEq(calls.at(-1), 'savepoint "before ""import"""', 'quoted');
   await tx.$savepoint();

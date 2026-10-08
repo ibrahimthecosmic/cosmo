@@ -123,6 +123,9 @@ export interface Check {
   /** Projected as its boolean failure, not a count: a gated or non-connect
    * check on the runtime-checked path. */
   flag?: boolean;
+  /** connect: the op that named the row, when it was `set` (B394) — the
+   * refusal said `connect` for a `set` target that was not there. */
+  op?: 'set';
   /** overlap: the two ops and the model whose row they both reach. */
   ops?: readonly [string, string];
   model?: string;
@@ -263,6 +266,7 @@ function addCheck(
   expected: number,
   label: string,
   hint?: string,
+  op?: 'set',
 ): void {
   pushCheck(
     chain,
@@ -273,6 +277,7 @@ function addCheck(
       label,
       alias: `__chk${chain.checks.length}`,
       ...(hint === undefined ? {} : { hint }),
+      ...(op === undefined ? {} : { op }),
     },
     ctx.sql`(select count(*) from ${ident(ctx.sql, cte)}) <> ${
       ctx.sql.unsafe(String(expected))
@@ -835,7 +840,7 @@ function resolveConnect(
   ctx: Ctx,
   chain: Chain,
   target: RuntimeModel,
-  connect: { where: Rec; create?: unknown },
+  connect: { where: Rec; create?: unknown; op?: 'set' },
   at: { where: Path; create: Path },
   label: string,
   guards: Fragment[],
@@ -857,7 +862,7 @@ function resolveConnect(
     } where ${joinFragments(ctx, preds, ' and ')}`,
   );
   if (connect.create === undefined) {
-    addCheck(ctx, chain, sel, 1, label, tenantHint(ctx, target));
+    addCheck(ctx, chain, sel, 1, label, tenantHint(ctx, target), connect.op);
     const held = allOf(ctx, [...gate]);
     if (held !== undefined) {
       gateChecks(ctx, chain, chain.checks.length - 1, held);
@@ -1519,6 +1524,7 @@ function connectByFk(
     1,
     label,
     hints.length === 0 ? undefined : hints.join(', or '),
+    verb === 'set' ? 'set' : undefined,
   );
   // With no parent row the root reports the miss, not the connect.
   gateChecks(ctx, chain, chain.checks.length - 1, parent);
@@ -2969,7 +2975,7 @@ function applyUpdateRelationOp(
         ctx,
         chain,
         target,
-        { where },
+        { where, op: 'set' },
         { where: setAt, create: setAt },
         label,
         guards,

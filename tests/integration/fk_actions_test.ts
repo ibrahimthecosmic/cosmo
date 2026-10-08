@@ -9,6 +9,7 @@
 import { test } from '../runtime.ts';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import postgres from 'postgres';
 import { createClient } from '../../src/mod.ts';
 import { assertSame } from './asserts.ts';
 import {
@@ -264,6 +265,39 @@ test('foreign-key actions: returned rows read the state the write left (B320)', 
             [[], []],
             'each deleted post, its comments gone',
           );
+        },
+      );
+
+      await t.step(
+        'the re-read rides a column type change (B383)',
+        async () => {
+          // The write and its re-read run in a transaction of cosmo's own,
+          // where the driver cannot re-prepare a plan an `ALTER COLUMN …
+          // TYPE` made stale: the caller opened none and has no `retry` to
+          // turn on, so cosmo runs it again, once. One connection, so the
+          // plan the ALTER invalidates is the one the delete uses.
+          const one = createClient({
+            connection: postgres(url, { max: 1 }),
+            metadata,
+          } as any) as any;
+          const remove = () =>
+            one.post.delete({ where: { id: 10 }, include: { Comments: true } });
+          try {
+            // Twice: a shape prepares from its second use (B158).
+            for (let i = 0; i < 2; i++) {
+              await reset();
+              await remove();
+            }
+            await reset();
+            await db
+              .$execute`alter table posts alter column title type varchar(200)`;
+            const post = await remove();
+            assertSame(post.title, 'mine', 'the delete and its re-read');
+            assertSame(post.Comments, [], 'the re-read ran');
+          } finally {
+            await db.$execute`alter table posts alter column title type text`;
+            await one.$disconnect();
+          }
         },
       );
     } finally {

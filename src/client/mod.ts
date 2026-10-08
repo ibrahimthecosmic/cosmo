@@ -67,7 +67,12 @@ import {
 } from './verify.ts';
 
 import { type CosmoWarning, prefixOf, type Warn, warner } from './warnings.ts';
-import { clearTimeout, setTimeout } from '../runtime/timers.ts';
+import {
+  clearTimeout,
+  MAX_TIMER_MS,
+  setTimeout,
+  TIMER_BOUND,
+} from '../runtime/timers.ts';
 export {
   CheckViolationError,
   ConcurrencyError,
@@ -611,6 +616,7 @@ export function createClient<
     verify,
     settings,
     name: options.name,
+    catalog: sql,
     warn,
   };
   const live: LiveContext = {
@@ -665,6 +671,7 @@ export function createClient<
         verify,
         settings,
         name: options.name,
+        catalog: sql,
         warn,
         ...(ended === undefined ? {} : { ended }),
         ...(tenant === undefined ? {} : { tenant }),
@@ -825,12 +832,13 @@ function disconnectOptions(opts: unknown): void {
   closedOption('$disconnect', 'options', opts, ['timeout']);
   if (
     timeout !== undefined &&
-    !(typeof timeout === 'number' && Number.isFinite(timeout) && timeout >= 0)
+    !(typeof timeout === 'number' && Number.isFinite(timeout) &&
+      timeout >= 0 && timeout <= MAX_TIMER_MS)
   ) {
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: $disconnect: \`timeout\` is milliseconds, a non-negative number — got ${
+        `cosmo: $disconnect: \`timeout\` is milliseconds, a non-negative number ${TIMER_BOUND} — leave it out to wait without limit — got ${
           showValue(timeout)
         }`,
     });

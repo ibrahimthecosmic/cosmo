@@ -156,6 +156,27 @@ every later statement to the dead connection. A statement pipelined behind the
 cancelled one fails with it rather than hanging; the one after runs on a fresh
 connection.
 
+Rejecting at the abort hands the connection back while the CancelRequest — a
+second TCP connection to the postmaster — may still be in flight, and its signal
+lands on whatever the backend runs when it arrives: the next borrower's
+statement (B379; 1–9 innocent transactions per thousand failed `57014` beside
+aborted ones). The driver closes that window (fork v3.8.16): a connection with a
+CancelRequest in flight sends nothing more until the request's socket has closed
+— the postmaster has signalled the backend by then, and a backend idle when the
+signal lands discards it — and one still open after `cancel_timeout` loses the
+connection. A connection running a `cancellable()` statement is full, never
+busy, so nothing is written behind it either: a statement pipelined there went
+out before its cancel existed. The wait is one local round trip, on the abort
+path only.
+
+A cancel that lands at the start of a `COMMIT` (or a `ROLLBACK`) fails it with
+`57014` and leaves the session in its transaction, aborted (B380). The driver
+closes such a connection — `begin`'s at the end of its scope, a `reserve()`d one
+when it is released inside a transaction — so the server rolls the transaction
+back, rather than keeping it reserved for good or pooling it to fail every later
+statement with `25P02`. cosmo's `$transaction` rejects with a
+`QueryCancelledError` that says nothing was committed.
+
 ### A client-wide deadline (`queryTimeout`)
 
 `createClient({ queryTimeout: ms })` gives every statement that has no signal of

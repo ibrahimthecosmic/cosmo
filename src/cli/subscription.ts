@@ -316,7 +316,7 @@ async function reconcilePublication(
         qualified(table)
       } → dropped (no model covers it)${
         project === ''
-          ? ' — if another app on this database needs it, give each app a `project` in cosmo.json'
+          ? ' — if another app on this database needs it, give each cosmo app a `project` in cosmo.json, or give the other consumer a publication of its own (`--add-only` keeps tables you added)'
           : ''
       }`,
     );

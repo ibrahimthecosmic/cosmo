@@ -44,7 +44,7 @@ CosmoError
     ├── LockTimeoutError       55P03: a lock wait gave up
     ├── ReadOnlyError          25006: a write reached a read-only server
     ├── ConnectionError        the connection failed: ECONNREFUSED, CONNECTION_CLOSED, …
-    ├── SchemaDriftError       42703 / 42P01: the artifact names what the DB lacks
+    ├── SchemaDriftError       42703 / 42P01 / a changed type: the artifact and the DB disagree
     ├── ViewNotPopulatedError  55000: a materialized view never refreshed
     └── DataError              class 22: a value Postgres rejected
 ```
@@ -202,6 +202,19 @@ try {
 }
 ```
 
+A column whose **type** changed in place (`ALTER COLUMN … TYPE`) mostly keeps
+working: reads and writes ride a compatible change. One cosmo's SQL cannot run
+against — `qty int → text` under a `_sum` or an `increment` — fails `42883`
+(`function sum(text) does not exist`) or `42804`. On such a failure cosmo reads
+the model's column types from the catalog, and when one no longer has the
+artifact's type the error is a `SchemaDriftError` naming it:
+`ticket.number is
+text in the database, integer in the metadata artifact`. When
+none differs it is someone's bug, not drift, and the error passes through. The
+read goes through a pool connection that is idle right now, so a pool fully held
+by transactions never waits on itself; with none idle the error passes through
+as it came.
+
 The fix is in the message: `cosmo pull` then `cosmo generate`, and restart the
 app on the new artifact. Deploy order is worth knowing here — an instance that
 is still running on the old artifact keeps compiling the old column until it is
@@ -347,7 +360,10 @@ callback after the server ended the transaction is told so: its query
 
 - Anything raised by `$execute`: it is the driver's tagged template, cosmo never
   sees its statements — including its `42703`s, whose identifiers are yours.
-- SQLSTATE classes not listed above — `28000` authentication, `42601` syntax.
+- SQLSTATE classes not listed above — `28000` authentication, `42601` syntax in
+  the statement's text. A `42601` / `42622` with no position in the statement
+  came from a value's input function — a bad `ltree`, `lquery`, `hstore` or
+  `tsquery` from a request — and is a `DataError`, like every other bad value.
 
 Those keep the driver's shape: `error.code` is the SQLSTATE or the driver's
 string code, `error.name` is `PostgresError` for server errors. One raised by a

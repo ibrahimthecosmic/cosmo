@@ -85,6 +85,7 @@ import {
   type LiveContext,
 } from './subscription.ts';
 import { lookup } from './lookup.ts';
+import { staleCachedPlan } from './transaction.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -614,19 +615,38 @@ function liveUniqueGuard(model: RuntimeModel, verb: string, query: Rec): void {
 }
 
 /** A transaction of cosmo's own around several statements (a chunked
- * `createMany`). The statements mapped their own failures and pass through
- * `mapError` unchanged; a failure of BEGIN or COMMIT itself — a deferred
- * constraint checked at commit — maps here. */
-async function ownTransaction<R>(
+ * `createMany`, a write and its re-read). The statements mapped their own
+ * failures and pass through `mapError` unchanged; a failure of BEGIN or
+ * COMMIT itself — a deferred constraint checked at commit — maps here.
+ *
+ * A plan an `ALTER COLUMN … TYPE` made stale runs again (B383): the driver
+ * re-prepares such a statement by itself only outside a transaction, and
+ * the caller opened none here and has no `retry` to turn on. Nothing ran —
+ * the transaction rolled back — and the stale statement is gone with it, so
+ * the next attempt prepares it afresh. One attempt per stale statement: a
+ * write and its re-read are two, as are a chunked `createMany`'s full slices
+ * and its last one. */
+export async function ownTransaction<R>(
   core: ClientCore,
   body: (tx: Sql) => Promise<R>,
 ): Promise<R> {
+  const attempt = (left: number): Promise<R> =>
+    (core.sql.begin((tx) => body(tx as unknown as Sql)) as Promise<R>)
+      .catch((error) => {
+        if (left === 0 || !staleCachedPlan(error)) throw error;
+        return attempt(left - 1);
+      });
   try {
-    return await core.sql.begin((tx) => body(tx as unknown as Sql)) as R;
+    return await attempt(STALE_PLAN_RETRIES);
   } catch (error) {
     throw mapError(core.schema, error);
   }
 }
+
+/** How many times `ownTransaction` runs again on a stale plan: the two
+ * statements a re-read write or a chunked `createMany` prepares, and one
+ * spare. */
+const STALE_PLAN_RETRIES = 3;
 
 /** The bulk verbs after intake: a count cannot be projected, so `select` /
  * `omit` / `include` (and `continueOnError`) exist only under `stream`

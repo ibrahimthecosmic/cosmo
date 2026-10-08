@@ -102,7 +102,7 @@ test('two projects on one database (B263, B264)', async (t) => {
           const lines = await setup(metaB);
           assert(
             lines.includes(
-              'cosmo subscription-setup: public.a_things → dropped (no model covers it) — if another app on this database needs it, give each app a `project` in cosmo.json',
+              'cosmo subscription-setup: public.a_things → dropped (no model covers it) — if another app on this database needs it, give each cosmo app a `project` in cosmo.json, or give the other consumer a publication of its own (`--add-only` keeps tables you added)',
             ),
             lines.join('\n'),
           );

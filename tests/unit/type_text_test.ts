@@ -71,6 +71,8 @@ test('type text: every refusal says why, and a result hovers as its columns', ()
   said('custom_in_data', 'not writable: a Custom column');
   said('generated_in_data', 'not writable: Postgres computes this column');
   said('number_column_string', 'RefEqOperand<"$ref"');
+  said('cursor_maybe_undefined', 'take needs a cursor; offset pages are page');
+  said('cursor_spread', 'take needs a cursor; offset pages are page');
   for (const [name, messages] of errors) {
     for (const message of messages) {
       assert(
@@ -80,7 +82,7 @@ test('type text: every refusal says why, and a result hovers as its columns', ()
       assert(!message.includes('$outer?:'), `${name} spells a reference out`);
     }
   }
-  assertEq(errors.size, 6, 'every mistake, and only those, is an error');
+  assertEq(errors.size, 8, 'every mistake, and only those, is an error');
 
   for (const [name, text] of hovers) {
     for (const machinery of ['UnwrapModel', 'ScalarPart', 'IncludeResult']) {

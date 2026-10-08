@@ -1002,6 +1002,9 @@ function rangeElementText(value: unknown): string {
   return `"${text.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 }
 
+/** The four ways a range includes its ends. */
+const RANGE_BOUND_PAIRS = new Set(['[)', '[]', '(]', '()']);
+
 /** A range value's literal. `at` is where it sits in the query: a bound
  * holding an Invalid Date is refused there (B148), where it was the
  * driver's raw `RangeError: Invalid time value`. */
@@ -1025,6 +1028,17 @@ export function rangeLiteral(value: unknown, at: Path = []): string {
     }
   }
   const bounds = range.bounds ?? '[)';
+  // Spliced into the literal as written: `bounds: "'"` reached Postgres as
+  // `'"1","5"undefined`, a DataError with JavaScript's `undefined` in it
+  // (B392).
+  if (!RANGE_BOUND_PAIRS.has(bounds)) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: \`${
+        showPath([...at, 'bounds'])
+      }\` is one of [) [] (] (), got ${showValue(bounds)}`,
+    });
+  }
   const lower = range.lower === null ? '' : rangeElementText(range.lower);
   const upper = range.upper === null ? '' : rangeElementText(range.upper);
   return `${bounds[0]}${lower},${upper}${bounds[1]}`;

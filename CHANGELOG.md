@@ -11,7 +11,10 @@ the database's own history, a frozen process, real hand-written queries,
 libraries around cosmo, and files from another OS; then the twenty-first's
 (B353–B363): randomized schemas, upgrading from v0.16.0, and porting from
 TypeORM; then the twenty-second's (B365–B378): randomized live queries, runtime
-error messages read, a memory-starved host, and every Postgres type.
+error messages read, a memory-starved host, and every Postgres type; then the
+twenty-third's (B379–B394): randomized aggregates and concurrency, injection
+fuzz, DDL under a warm app, sharing the database, a year compressed, an agent
+writing the app, and the suite mutated.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -70,6 +73,20 @@ client. On an `Opaque` geometric or `xml` column, `eq` / `neq` / `in` / `notIn`
 no longer type-check (B374) — Postgres has no `=` for them, and the runtime
 refuses them by name.
 
+The driver fork moves to **v3.8.17** (B379, B380, B382, B387). Some input
+accepted until now is refused, each because it was silently wrong: a
+`$savepoint` name past 63 bytes or holding a NUL (B384), a duration past
+2,147,483,647 ms — `queryTimeout: Number.MAX_SAFE_INTEGER` among them; leave the
+option out for no limit — (B385), a range `bounds` other than `[]` `[)` `(]`
+`()` (B392), an empty `groupBy` `by`, a picker value other than `true`
+(`_avg: { score: false }`) and an unknown block in `having` (B393). `isNull` on
+a `_count` in `having` no longer type-checks (B393): a count is never null. Two
+errors that passed through now map: a value an extension type's input function
+refuses (`ltree`, `hstore`, `tsquery`: `42601` / `42622` with no position) is a
+`DataError` (B388), and a `42883` / `42804` on a column whose type changed under
+the client is a `SchemaDriftError` naming it (B389) — code that matched the raw
+`PostgresError` codes there sees the cosmo class.
+
 ### Added
 
 - **`relay.txBytes` (`--tx-bytes`, default 4 MiB)** (B330): the encoded change
@@ -127,6 +144,33 @@ refuses them by name.
 
 ### Changed
 
+- **Durations are bounded by what a timer keeps** (B385): every millisecond
+  option that reaches a timer — `queryTimeout`, `retry.delay` and its function's
+  answer, `subscribe.throttle` and `every`, the `$disconnect` timeout, the read
+  replicas' `cooldown` and `lsnTimeout`, and the relay's durations — is refused
+  above 2,147,483,647 (about 24.8 days). Past it every runtime fires at once:
+  `queryTimeout: Number.MAX_SAFE_INTEGER` failed every query on the spot as a
+  timeout. A per-query `subscribe.throttle` is checked at all now; `'100'`
+  reached the timer as a string.
+- **Extension-type input errors are `DataError`s** (B388): `42601` / `42622`
+  with no position in the statement come from a value's input function (a bad
+  `ltree` or `hstore` from a request), not cosmo's SQL — an app paging on "cosmo
+  emitted bad SQL" paged on user input. A positioned one still passes through.
+  `$execute` is unchanged.
+- **A type change is drift** (B389): on a compiled statement's `42883` /
+  `42804`, cosmo reads the model's column types from the catalog — through an
+  idle pool connection, on the error path only — and a column that no longer has
+  the artifact's type makes it a `SchemaDriftError` naming the column and both
+  types. When none differs, or no connection is idle, the error passes through.
+- **Messages that misdirected** (B391, B394): an unknown relation or column that
+  is no typo away lists the names that contain it and the model's own names when
+  short, before the stale-artifact advice; sequence exhaustion (`2200H`) says
+  the id space is gone and to widen to `bigint`; a through-relation `set` naming
+  a missing row says `set`, not `connect`; and `subscription-setup` dropping a
+  table another consumer added suggests a publication of its own (`--add-only`
+  keeps tables you added).
+- **A maybe-undefined cursor is refused on `take`** (B386): the "first page has
+  no cursor" shape blamed `where`. `docs/querying.md` shows the two-call form.
 - **Arrays are lists of every element family** (B368): `ScalarList` takes enum,
   date and timestamp, numeric, json, bytea, interval, time and inet-family
   elements, and a domain's base; reads go through the four decode paths (direct,
@@ -198,6 +242,46 @@ refuses them by name.
 
 ### Fixed
 
+- **An abort cancelled another request's statement** (B379). An `AbortSignal` on
+  a read, a write or a `$transaction` sent a CancelRequest and returned the
+  connection to the pool at once; the signal landed on whatever the next
+  borrower ran — 1–9 innocent transactions per thousand failed `57014` beside
+  aborted ones. The driver now sends nothing more on a connection until its
+  CancelRequest has landed, and writes nothing behind a cancellable statement.
+- **A cancel that landed on COMMIT stranded or poisoned a connection** (B380).
+  The session stayed in its transaction, aborted: the callback and batch forms
+  kept the connection reserved for good (a lost pool slot; `$disconnect()`
+  hung), and the manual form put it back in the pool, where every later `BEGIN`
+  failed `25P02` — once 7,076 times in a row. Such a connection is closed now,
+  which rolls the transaction back, and the error says nothing was committed.
+- **Every raw error leaving `$transaction` was a `TypeError`** (B381): appending
+  the caller's frames assigned the driver's read-only `stack`. A `$execute`
+  error, a trigger's `RAISE`, an unmapped SQLSTATE keep their class and code
+  again.
+- **Replication slots exhausted by other consumers killed live queries for the
+  process's life** (B382): the failure was raw, never retried, and replayed to
+  every later `subscribe`. It is a `CosmoError` naming `max_replication_slots`,
+  counted in `setupFailures`, retried in the background on the stream's backoff,
+  and a new `subscribe` tries again. A walsender shortage (`53300`) reaches the
+  `error` event only as "replication stream lost" (B394).
+- **A singular write's re-read failed `25P02` after an in-place column type
+  change** (B383): the write and its re-read run in cosmo's own transaction,
+  where the driver cannot re-prepare a stale plan. Cosmo runs it again, once per
+  stale statement; chunked `createMany` shares it.
+- **`$savepoint` names past 63 bytes were one savepoint** (B384): Postgres
+  truncates names, so rolling back to one rolled back to the other. Such names,
+  and names holding a NUL, are refused.
+- **Range `bounds` reached Postgres unchecked** (B392): `bounds: "'"` failed as
+  a DataError with JavaScript's `undefined` in its message.
+- **Four aggregate intake gaps** (B393): an empty `by` failed as an internal
+  error; `_avg: { score: false }` computed the average; `having: { _median }`
+  was "not one of the grouped columns";
+  `having: { _count: { _all: { isNull:
+  true } } }` compiled a constant.
+- **The stream's reconnect backoff overflowed** (B387) past 25 attempts: four
+  immediate retries in every 32 and a `TimeoutNegativeWarning`.
+- **The getting-started guide installed v0.14.0** (B390); a unit test holds
+  every install line to the newest release.
 - **A model read with more than 50 columns could not be included or live**
   (B365): every live query on it and every to-one include of it failed with a
   raw `54023`, "cannot pass more than 100 arguments to a function". A row object

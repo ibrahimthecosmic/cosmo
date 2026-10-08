@@ -189,7 +189,7 @@ test('client options: `connection` is one of its three forms', () => {
         connection: { primary: URL, replicas: [], cooldown: -1 },
         metadata: METADATA,
       },
-      'cosmo: createClient: `connection.cooldown` must be a non-negative number of milliseconds, got -1',
+      'cosmo: createClient: `connection.cooldown` must be a non-negative number of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs), got -1',
     ],
     [
       'lsnInterval: 0 is a poll loop with no wait in it',
@@ -303,12 +303,12 @@ test('client options: a number that arms a timer or a cap is in range', () => {
     [
       'throttle: -1 — the live path then ran on a negative timer',
       { connection: URL, metadata: METADATA, subscribe: { throttle: -1 } },
-      'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, got -1',
+      'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs), got -1',
     ],
     [
       "throttle: 'x'",
       { connection: URL, metadata: METADATA, subscribe: { throttle: 'x' } },
-      'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, got "x"',
+      'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs), got "x"',
     ],
     [
       'throttle: Infinity is a window that never ends',
@@ -317,12 +317,30 @@ test('client options: a number that arms a timer or a cap is in range', () => {
         metadata: METADATA,
         subscribe: { throttle: Infinity },
       },
-      'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, got Infinity',
+      'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs), got Infinity',
     ],
     [
       'queryTimeout: 0 — every statement would time out at once (B196)',
       { connection: URL, metadata: METADATA, queryTimeout: 0 },
-      'cosmo: createClient: `queryTimeout` must be a positive integer, got 0',
+      'cosmo: createClient: `queryTimeout` must be a positive integer of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs) — leave it out for no limit, got 0',
+    ],
+    [
+      'queryTimeout: MAX_SAFE_INTEGER, "no limit", failed every query at once (B385)',
+      {
+        connection: URL,
+        metadata: METADATA,
+        queryTimeout: Number.MAX_SAFE_INTEGER,
+      },
+      'cosmo: createClient: `queryTimeout` must be a positive integer of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs) — leave it out for no limit, got 9007199254740991',
+    ],
+    [
+      'throttle: 30 days, past what a timer keeps (B385)',
+      {
+        connection: URL,
+        metadata: METADATA,
+        subscribe: { throttle: 2_592_000_000 },
+      },
+      'cosmo: createClient: `subscribe.throttle` must be a non-negative number of milliseconds, at most 2147483647 (about 24.8 days, the longest a timer runs), got 2592000000',
     ],
     [
       'concurrency: 0 — no refresh would ever be admitted',
@@ -831,7 +849,7 @@ test('client options: an instance of upstream postgres is refused by name (B163)
   // Upstream's instance: a function with options, none of the fork's.
   const upstream = Object.assign(() => {}, { options: { host: ['h'] } });
   const message =
-    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.15) and build the instance from it, or hand createClient the connection URL";
+    "is a postgres() instance from upstream postgres, not cosmo's driver fork — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.17) and build the instance from it, or hand createClient the connection URL";
   assertThrowsMessage(
     () => createClient({ connection: upstream, metadata: METADATA } as never),
     `cosmo: createClient: \`connection\` ${message}`,
@@ -855,7 +873,7 @@ test('client options: an instance of the fork before v3.8.7 is refused (B169, B1
   });
   assertThrowsMessage(
     () => createClient({ connection: older, metadata: METADATA } as never),
-    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.15) and build the instance from it, or hand createClient the connection URL",
+    "cosmo: createClient: `connection` is a postgres() instance from a release of cosmo's driver fork before v3.8.7 — install it (pnpm add postgres@github:ibrahimthecosmic/postgres#v3.8.17) and build the instance from it, or hand createClient the connection URL",
     'the connection',
   );
   // The installed fork passes.

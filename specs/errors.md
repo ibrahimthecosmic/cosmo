@@ -94,9 +94,9 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── ReadOnlyError          25006   the server refused a write (B150)
       ├── TransactionAbortedError 25P02  an earlier statement aborted the transaction (B224)
       ├── ConnectionError        errno | driver code | 08xxx | 57P01–3   the connection failed (B298)
-      ├── SchemaDriftError       42703 | 42P01 | 22P02 (enum)  prop?, column?, relation?
+      ├── SchemaDriftError       42703 | 42P01 | 22P02 (enum) | 42883 / 42804 (a changed type)  prop?, column?, relation?
       ├── ViewNotPopulatedError  55000   a materialized view never refreshed (B118)
-      └── DataError              22xxx (data exception class)
+      └── DataError              22xxx (data exception class) | 42601 / 42622 with no position
 ```
 
 Field rules:
@@ -196,8 +196,26 @@ Field rules:
   fresh connection, outside a reserved scope, so a process thawed past
   `idle_session_timeout` does not fail its first read. `25P03` is never re-sent:
   the transaction it ended is gone.
+- A `DataError` is also a `42601` / `42622` that carries no `position` (B388):
+  an error in a statement's own text names where it sits, one a value's input
+  function raised — a bad `ltree`, `lquery`, `hstore` or `tsquery` from a
+  request — does not (verified on Postgres 13 and 18). Every statement cosmo
+  compiles parses, so the positionless one is the value's fault; a positioned
+  one is cosmo's own bug and passes through. Sequence exhaustion (`2200H`) stays
+  a `DataError` but says what it is (B394): the id space is gone, widen the key
+  and its sequence to `bigint`.
 - `SchemaDriftError` (`42703`, `42P01`) is the artifact naming something the
-  database does not have. So is a `22P02` "invalid input value for enum" whose
+  database does not have. A `42883` (no such operator or function) or `42804` (a
+  type mismatch) on a compiled statement is drift when the catalog confirms it
+  (B389): every operator cosmo emits is valid for the artifact's types, so
+  `runStatement` reads the column types of the op's model and the models its
+  relations reach (`errors.ts#typeDrift`), and a column whose `format_type` is
+  neither the artifact's `pgType` nor its `cast` makes the error a
+  `SchemaDriftError` naming the column and both types. It reads through a pool
+  connection idle at that moment — waiting for one could wait on the very
+  connection the failed transaction holds — and when none is idle, nothing
+  differs, or the read fails, the error passes through unchanged (B374 was
+  cosmo's own `42883`). So is a `22P02` "invalid input value for enum" whose
   label the artifact's enum lists (B215): renamed or dropped since `generate`,
   so an old build's every query naming it fails; the message names the enum and
   the label. A label the artifact does not list either is the caller's own bad

@@ -936,6 +936,35 @@ test('infinity: reads as the extreme Dates and binds back (B148)', () => {
     ['["2026-01-01T00:00:00.000Z","infinity")'],
     'a range bound',
   );
+  // `bounds` other than the four pairs was spliced into the literal: a
+  // DataError naming `undefined`, from Postgres (B392). Refused by path, in
+  // a write and in a filter.
+  assertEq(
+    refused(
+      () =>
+        client.row.create({
+          data: { period: { lower: new Date(0), upper: null, bounds: "'" } },
+        }).toSQL(),
+      'bounds in a write',
+    ),
+    'cosmo: `data.period.bounds` is one of [) [] (] (), got "\'"',
+    'the write',
+  );
+  assertEq(
+    refused(
+      () =>
+        client.row.findMany({
+          where: {
+            period: {
+              overlaps: { lower: new Date(0), upper: null, bounds: '[[' },
+            },
+          },
+        }).toSQL(),
+      'bounds in a filter',
+    ),
+    'cosmo: `where.period.overlaps.bounds` is one of [) [] (] (), got "[["',
+    'the filter',
+  );
   // Anything else past JavaScript's range is still an Invalid Date, refused
   // by name — a range bound too, where it was a raw RangeError.
   assertEq(

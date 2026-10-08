@@ -213,6 +213,13 @@ overload.
   a deploy that alters a column's type while instances are running is the case
   for turning `retry` on.
 
+  The transactions cosmo opens itself — a singular write that re-reads its
+  returned tree after a foreign-key action, a `createMany` past one statement's
+  slice — have no `retry` for the caller to turn on, so they run again on the
+  same predicate by themselves (B383; `model-client.ts#ownTransaction`): once
+  per stale statement, because each attempt drops only the plan it failed on — a
+  write and its re-read are two — up to three more attempts.
+
 Every attempt is a whole transaction: its own `BEGIN` with the same options, its
 own `SET LOCAL` timeouts, a fresh `BaseClient` over the connection `sql.begin`
 reserved for it, and its own self-write image buffer — a failed attempt's images
@@ -311,10 +318,15 @@ stripped into shape:
   `{ attemps: 5 }` retried three; `attempts: 1` is the spelling for one attempt.
   `delay` is a non-negative number of milliseconds or a function, `on` a
   function — a string there died as `retry.on is not a function`, in place of
-  the error the transaction had hit.
-- **A savepoint name is a non-empty string.** Quoting makes any string safe; a
-  number died in `replaceAll`, and `''` is Postgres's zero-length identifier
-  error.
+  the error the transaction had hit. A `delay`, or what its function returns for
+  an attempt, is at most 2,147,483,647 ms (B385): past it the runtime's timer
+  fires at once, and a 30-day backoff retried immediately.
+- **A savepoint name is a non-empty string of at most 63 UTF-8 bytes, with no
+  NUL.** Quoting makes any string safe; a number died in `replaceAll`, and `''`
+  is Postgres's zero-length identifier error. Postgres keeps 63 bytes of a name,
+  so two names sharing those were one savepoint and `rollback()` on one rolled
+  back to the other, silently; a NUL broke the protocol message and aborted the
+  transaction (B384).
 
 A refused transaction never reached `BEGIN`, so `$metrics().transactions` does
 not count it.

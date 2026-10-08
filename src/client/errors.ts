@@ -7,6 +7,7 @@
 // error passes through untouched.
 import type { ValidationIssue } from '../types/validators.ts';
 import type { PoolMetrics, SchemaDifference } from '../types/client.ts';
+import type { Sql } from 'postgres';
 import type { RuntimeModel, RuntimeSchema } from './schema.ts';
 
 /** Why cosmo refused, on an error it raised as the base `CosmoError`
@@ -609,6 +610,9 @@ interface Wire {
   table_name?: string;
   column_name?: string;
   constraint_name?: string;
+  /** Where in the statement's text a syntax error sits — set for an error
+   * in the SQL itself, absent for one a value's input function raised. */
+  position?: string;
 }
 
 /** `Key (a, "B c")=(…)` → `['a', 'B c']`; undefined when the detail is
@@ -703,6 +707,90 @@ function schemaDrift(
     table: match[3] ?? info.table,
     prop: one?.prop,
     column,
+  });
+}
+
+/** `42883` (no such operator or function) and `42804` (a type mismatch) on
+ * a statement cosmo compiled (B389). Every operator cosmo emits is valid for
+ * the artifact's types, so these mean a column's type changed under the
+ * client — `qty int → text` failed every query raw with `operator does not
+ * exist: text > numeric`, where a renamed column is drift. Confirmed, never
+ * guessed: the catalog is read for the op's model and the models its
+ * relations reach (an error path only), and a column whose type differs
+ * from the artifact's `pgType` makes the error a `SchemaDriftError` naming
+ * the column and both types. When none differs the error is cosmo's own
+ * bug, or the database's, and passes through unchanged (B374 was one).
+ * `catalog` is the client's pool, never a transaction's connection, which
+ * the failure has aborted — and it is read only through a connection that
+ * is idle right now, which the read takes at once: waiting for one could
+ * wait on the very connection the failed transaction holds (a pool of one,
+ * or every slot held by transactions that hit the same change). With none
+ * idle the error passes through as it came. */
+export async function typeDrift(
+  schema: RuntimeSchema,
+  catalog: Sql,
+  error: unknown,
+  opModel: string,
+): Promise<unknown> {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code !== '42883' && code !== '42804') return error;
+  const root = schema.models[opModel];
+  if (root === undefined) return error;
+  // The op's model and the ones its relations reach (a polymorphic
+  // relation names no single target).
+  const models = new Set([
+    root,
+    ...Object.values(root.meta.relations)
+      .map((relation) => schema.models[relation.target])
+      .filter((target) => target !== undefined),
+  ]);
+  const tables = [...models].map((model) =>
+    `${model.meta.schema}.${model.meta.table}`
+  );
+  if (catalog.stats().idle === 0) return error;
+  let rows: { tbl: string; col: string; type: string }[];
+  try {
+    rows = await catalog<{ tbl: string; col: string; type: string }[]>`
+      select n.nspname || '.' || c.relname as tbl, a.attname as col,
+             pg_catalog.format_type(a.atttypid, a.atttypmod) as type
+      from pg_catalog.pg_attribute a
+      join pg_catalog.pg_class c on c.oid = a.attrelid
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+      where n.nspname || '.' || c.relname = any(${tables})
+        and a.attnum > 0 and not a.attisdropped
+    `;
+  } catch {
+    return error;
+  }
+  const actual = new Map(rows.map((row) => [`${row.tbl}\0${row.col}`, row]));
+  const drifted: string[] = [];
+  let first: { model: string; prop: string; column: string } | undefined;
+  for (const model of models) {
+    const table = `${model.meta.schema}.${model.meta.table}`;
+    for (const [prop, column] of Object.entries(model.meta.columns)) {
+      if (column.custom !== undefined || model.shadowProps.has(prop)) continue;
+      const found = actual.get(`${table}\0${column.column}`);
+      if (
+        found === undefined || found.type === column.pgType ||
+        found.type === column.cast
+      ) continue;
+      first ??= { model: model.key, prop, column: column.column };
+      drifted.push(
+        `${model.key}.${prop} is ${found.type} in the database, ${column.pgType} in the metadata artifact`,
+      );
+    }
+  }
+  if (first === undefined) return error;
+  const wire = error as Error & Wire;
+  return new SchemaDriftError({
+    code: code as string,
+    message: `cosmo: a column's type changed under this client — ${
+      drifted.join('; ')
+    } (${wire.message}, SQLSTATE ${code}) — re-run \`cosmo pull\` + \`cosmo generate\``,
+    model: first.model,
+    prop: first.prop,
+    column: first.column,
+    cause: wire,
   });
 }
 
@@ -1116,6 +1204,15 @@ export function mapError(
             JSON.stringify(wire.constraint_name)
           } violated on ${label(model, table, op)}`,
       });
+    case '2200H':
+      // A sequence at its maximum (B394): every insert fails as "invalid
+      // data", but the data is fine — the id space is gone.
+      return new DataError({
+        ...info,
+        message: `cosmo: ${
+          op === undefined ? '' : `${op.model}.${op.verb}: `
+        }the id space is exhausted — ${wire.message} (SQLSTATE 2200H) — the row is fine; widen the key column and its sequence to bigint (ALTER TABLE … ALTER COLUMN … TYPE bigint, ALTER SEQUENCE … AS bigint)`,
+      });
     case '57014':
       return new QueryCancelledError({
         ...info,
@@ -1157,12 +1254,19 @@ export function mapError(
           code === '40001' ? 'serialization failure' : 'deadlock detected'
         }) — retry the transaction`,
       });
-    default:
+    default: {
       if (code === '22P02') {
         const drift = enumDrift(schema, wire, info);
         if (drift !== undefined) return drift;
       }
-      if (code.startsWith('22')) {
+      // A syntax error with no position in the statement was raised by a
+      // value's input function — an `ltree`, `lquery`, `hstore` or
+      // `tsquery` from the request (B388). Every statement cosmo compiles
+      // parses, and an error in its text names the position: that one still
+      // passes through, as cosmo's own bug. (`$execute` never reaches here.)
+      const syntax = (code === '42601' || code === '42622') &&
+        wire.position === undefined;
+      if (code.startsWith('22') || syntax) {
         const column = op === undefined
           ? undefined
           : rejectedColumn(schema, wire, op);
@@ -1176,5 +1280,6 @@ export function mapError(
         });
       }
       return error;
+    }
   }
 }

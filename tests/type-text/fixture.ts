@@ -30,3 +30,21 @@ export async function mistakes() {
   // ERROR number_column_string
   await client.user.findMany({ where: { id: '1' } });
 }
+
+// The first page with no cursor (B386): it blamed `where`, which was fine.
+export async function firstPage(after: number | undefined) {
+  await client.user.findMany({
+    where: { name: 'x' },
+    orderBy: { id: 'asc' },
+    // ERROR cursor_maybe_undefined
+    take: 10,
+    cursor: after === undefined ? undefined : { id: after },
+  });
+  await client.user.findMany({
+    where: { name: 'x' },
+    orderBy: { id: 'asc' },
+    // ERROR cursor_spread
+    take: 10,
+    ...(after === undefined ? {} : { cursor: { id: after }, skip: 1 }),
+  });
+}

@@ -306,7 +306,14 @@ try {
 The `catch` is safe even when `$commit()` itself fails — a deferred constraint,
 a serialization failure. A failed COMMIT has already rolled the transaction
 back, so the `$rollback()` after it resolves and sends nothing; so does a second
-`$rollback()`.
+`$rollback()`. One cancelled at its start (a DBA's `pg_cancel_backend`, a
+pooler) leaves the session in its transaction instead; cosmo closes that
+connection, which rolls it back, and the `QueryCancelledError` says nothing was
+committed.
+
+A savepoint name is yours, quoted as written, up to 63 bytes in UTF-8 — what
+Postgres keeps of a name. A longer one is refused rather than cut: two names
+sharing their first 63 bytes would be one savepoint.
 
 Once `$commit` or `$rollback` has been called, the transaction is over and its
 connection is back in the pool, serving other requests. Everything on the ended

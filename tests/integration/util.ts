@@ -208,6 +208,10 @@ export interface FaultProxy {
   /** `replication`: only Postgres replication connections (their startup
    * message carries `replication`); `app`: every other one. */
   stall(which?: 'all' | 'replication' | 'app'): void;
+  /** Rewrites what a client sends before the server sees it: each chunk
+   * goes through it (B380 swaps a COMMIT for a statement that cancels
+   * itself). Unset, chunks pass unchanged. */
+  rewrite: ((chunk: Uint8Array) => Uint8Array) | undefined;
   close(): Promise<void>;
 }
 
@@ -239,7 +243,7 @@ export async function faultProxy(
       if (pair.stalled) return;
       if (!pair.asking) proxy.turns++;
       pair.asking = true;
-      upstream.write(chunk);
+      upstream.write(proxy.rewrite ? proxy.rewrite(chunk as Buffer) : chunk);
     });
     upstream.on('data', (chunk) => {
       if (pair.stalled) return;
@@ -262,6 +266,7 @@ export async function faultProxy(
   const proxy: FaultProxy = {
     port: (server.address() as net.AddressInfo).port,
     turns: 0,
+    rewrite: undefined,
     stall(which = 'all') {
       for (const pair of pairs) {
         if (

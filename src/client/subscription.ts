@@ -56,8 +56,10 @@ import {
 } from './share.ts';
 import {
   clearInterval,
+  MAX_TIMER_MS,
   queueMicrotask,
   setInterval,
+  TIMER_BOUND,
 } from '../runtime/timers.ts';
 
 /** The model-client read verb a live surface's statement reports under
@@ -236,18 +238,32 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       throttle?: number;
       every?: number;
     };
-    this.throttle = typeof knob === 'object' && knob.throttle !== undefined
-      ? knob.throttle
-      : live.throttle;
-    const every = typeof knob === 'object' ? knob.every : undefined;
+    const throttle = typeof knob === 'object' ? knob.throttle : undefined;
+    // Unchecked, `throttle: '100'` reached the timer as a string, and a
+    // duration past what a timer keeps fired at once (B385).
     if (
-      every !== undefined &&
-      (typeof every !== 'number' || !Number.isFinite(every) || every <= 0)
+      throttle !== undefined &&
+      !(Number.isFinite(throttle) && throttle >= 0 && throttle <= MAX_TIMER_MS)
     ) {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          `cosmo: ${model.key}: \`subscribe.every\` is an interval in milliseconds, a positive number — got ${
+          `cosmo: ${model.key}: \`subscribe.throttle\` is a non-negative number of milliseconds, ${TIMER_BOUND} — got ${
+            showValue(throttle)
+          } (specs/subscriptions.md)`,
+      });
+    }
+    this.throttle = throttle ?? live.throttle;
+    const every = typeof knob === 'object' ? knob.every : undefined;
+    if (
+      every !== undefined &&
+      (typeof every !== 'number' || !Number.isFinite(every) || every <= 0 ||
+        every > MAX_TIMER_MS)
+    ) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message:
+          `cosmo: ${model.key}: \`subscribe.every\` is an interval in milliseconds, a positive number ${TIMER_BOUND} — got ${
             showValue(every)
           } (specs/subscriptions.md)`,
       });
