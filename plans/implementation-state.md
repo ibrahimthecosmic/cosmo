@@ -62,14 +62,14 @@ must last through 1.x, the upgrade to 1.0 executed, defaults and config fuzzed;
 B413–B423) is the last before it. It is filed in `plans/backlog.md` and decided
 (the section's **Decided** paragraph gives the build order; B414, B416 and B421
 carry their own decisions), and is next, from a fresh session: build all eleven
-in one pass on one branch, run the full gate, then cut 1.0.0 by the ritual
-below. It ships a format 4 artifact and cache version 3 (its upgrading note says
-to re-run `pull` then `generate`), and the examples' re-pin must regenerate them
-with it (and moves their lockfiles to fork v3.8.18). The two-clean-rounds exit
-rule is retired by that decision. The policy lines `docs/compatibility.md`
-states (a support window narrows only in a major; derived names stick to the
-committed cache) were confirmed as written the same day (the round's "Settled"
-paragraph).
+in one pass on the `round26` branch (it holds the filing), run the full gate,
+then cut 1.0.0 by the ritual below. It ships a format 4 artifact and cache
+version 3 (its upgrading note says to re-run `pull` then `generate`), and the
+examples' re-pin must regenerate them with it (and moves their lockfiles to fork
+v3.8.18). The two-clean-rounds exit rule is retired by that decision. The policy
+lines `docs/compatibility.md` states (a support window narrows only in a major;
+derived names stick to the committed cache) were confirmed as written the same
+day (the round's "Settled" paragraph).
 
 ## Cutting a release
 
