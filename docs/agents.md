@@ -1,9 +1,8 @@
 # cosmo for coding agents
 
 The map for an agent working in a project that uses cosmo. Read this first, then
-open **one** guide file for the question at hand. Every guide file is small
-(about 3k tokens or less): open the file named for the question rather than
-reading a whole directory.
+open **one** guide file for the question at hand: each is about 3k tokens or
+less, so open the one named for the question, not a whole directory.
 
 cosmo is a type-first Postgres ORM for TypeScript (Node ≥ 26, Deno, Bun). The
 database is the source of truth: you write SQL migrations, `cosmo pull` turns
@@ -22,9 +21,6 @@ the client runs on.
   the schema. Do not read them.
 - `node_modules/cosmo/` — read `docs/` only. `src/` and `dist/` hold the same
   code twice, and the guides answer what the types would.
-
-`specs/` (the exact contracts) lives in the repository, not the package; the
-guides link there when a rule needs its full statement.
 
 ## Changing the schema
 
@@ -48,7 +44,12 @@ script — never `npx cosmo`: without one, it fetches an unrelated npm package.
 
 ```ts
 import process from 'node:process';
-import { createClient, NotFoundError, UniqueViolationError } from 'cosmo';
+import {
+  createClient,
+  ForeignKeyError,
+  NotFoundError,
+  UniqueViolationError,
+} from 'cosmo';
 import { metadata, type Models } from './cosmo.metadata.ts';
 import { custom } from './custom.ts';
 
@@ -77,9 +78,10 @@ const recent = await db.post.findMany({
 });
 const counted = await db.author.findMany({
   include: { _count: { select: { Posts: true } } },
+  orderBy: { Posts: { _count: 'desc' } }, // by a relation's count
 });
 
-// Keyset pages for an API: hand out the token, take it back.
+// Keyset pages: hand out the token, take it back.
 const end = recent[recent.length - 1];
 const token = db.post.cursorOf({ publishedAt: end.publishedAt, id: end.id });
 const next = await db.post.findMany({
@@ -87,6 +89,16 @@ const next = await db.post.findMany({
   take: 20,
   orderBy: { publishedAt: 'desc' },
 });
+
+// Live: the same read plus `subscribe: true`, re-emitted on change.
+const live = db.post.findMany({
+  include: { _count: { select: { Comments: true } } },
+  orderBy: { publishedAt: 'desc' },
+  pageSize: 10,
+  subscribe: true,
+});
+live.on('data', ({ data }) => console.log(data.length));
+live.destroy(); // stop; then `db.$disconnect()` to exit
 
 // Aggregates.
 const total = await db.post.count({ where: { authorId: 1 } });
@@ -130,6 +142,7 @@ try {
   await db.author.create({ data: { email: 'dup@example.com', name: 'D' } });
 } catch (error) {
   if (error instanceof UniqueViolationError) error.props; // ['email']
+  else if (error instanceof ForeignKeyError) error.kind; // 'missing' | 'referenced'
   else if (error instanceof NotFoundError) error.model;
   else throw error;
 }
