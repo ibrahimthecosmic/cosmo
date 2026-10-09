@@ -65,6 +65,9 @@ export interface CosmoConfig {
      * waits as long as it takes). A transactional file that trips it is
      * retried (B236). */
     lockTimeout?: number;
+    /** Each statement's `statement_timeout`, milliseconds (default `0`: no
+     * cap, whatever the server's or the role's own, B411). */
+    statementTimeout?: number;
   };
   /** `cosmo relay` (specs/relay.md "Step 2"). */
   relay?: {
@@ -136,7 +139,7 @@ const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
   ['models', ['base', 'entry']],
   ['pull', ['exclude']],
   ['subscription', ['tenantKey']],
-  ['migrations', ['dir', 'table', 'lockTimeout']],
+  ['migrations', ['dir', 'table', 'lockTimeout', 'statementTimeout']],
   ['relay', [
     'listen',
     'slot',
@@ -316,6 +319,13 @@ function parseConfig(text: string, path: string): CosmoConfig {
       (!Number.isSafeInteger(m.lockTimeout) || (m.lockTimeout as number) < 0)
     ) {
       bad('migrations.lockTimeout');
+    }
+    if (
+      m.statementTimeout !== undefined &&
+      (!Number.isSafeInteger(m.statementTimeout) ||
+        (m.statementTimeout as number) < 0)
+    ) {
+      bad('migrations.statementTimeout');
     }
   }
   if (config.relay !== undefined) {

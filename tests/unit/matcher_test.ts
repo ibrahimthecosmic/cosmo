@@ -5,10 +5,11 @@
 // prove it safe, and every unknowable value degrades to candidacy.
 import { test } from '../runtime.ts';
 import type { RelationInfo, TransactionChange } from 'postgres';
-import { assertEq, SCHEMA } from './util.ts';
+import { assert, assertEq, SCHEMA } from './util.ts';
 import {
   buildTableInfos,
   matchChange,
+  rowIdentity,
   rowKey,
   type TableInfo,
   type TableReg,
@@ -983,5 +984,66 @@ test('rowKey: one string per identity, undefined when a value has none', () => {
     rowKey(() => ({}), metaOf, ['title']),
     undefined,
     'an object has no canonical string form',
+  );
+});
+
+test('rowIdentity: exact per family, doubt where a carrier lost bits (B405)', () => {
+  const col = (decode: string, pgType: string, extra: Rec = {}) =>
+    ({ column: 'k', decode, pgType, nullable: false, ...extra }) as never;
+  const numeric = col('decimal', 'numeric');
+  const int8 = col('bigint', 'bigint');
+  const zoned = col('date', 'timestamp with time zone');
+  const naive = col('date', 'timestamp without time zone');
+  const day = col('date', 'date');
+  const id = (column: ColumnMeta, value: unknown, exact = true) =>
+    rowIdentity(column, value, exact);
+  // numeric: its text, scale and all; a number came out of a JSON parse.
+  assertEq(id(numeric, '9007199254740993'), 'x:9007199254740993', 'text');
+  assert(
+    id(numeric, '9007199254740993') !== id(numeric, '9007199254740992'),
+    'past 2^53, apart',
+  );
+  assertEq(id(numeric, 9007199254740992), undefined, 'a number doubts');
+  // int8: a bigint or a string; a number only while it is exact.
+  assertEq(id(int8, 9007199254740993n), 'n:9007199254740993', 'a bigint');
+  assertEq(id(int8, '9007199254740993'), 'n:9007199254740993', 'a string');
+  assertEq(id(int8, 42), 'n:42', 'a safe integer');
+  assertEq(id(int8, 2 ** 60), undefined, 'an unsafe number doubts');
+  // Timestamps: the text, through cosmo's parser, keeps microseconds.
+  const a = id(zoned, '2024-01-01 00:00:00.000100+00');
+  const b = id(zoned, '2024-01-01 00:00:00.000200+00');
+  assert(a !== undefined && b !== undefined && a !== b, `µs apart: ${a} ${b}`);
+  assertEq(
+    id(zoned, '2024-01-01T02:00:00.0001+02:00'),
+    a,
+    'one instant, two spellings',
+  );
+  assert(
+    id(naive, '2024-01-01 00:00:00.000100') !==
+      id(naive, '2024-01-01 00:00:00.000200'),
+    'naive, µs apart',
+  );
+  const decoded = new Date(Date.UTC(2024, 0, 1));
+  assertEq(id(zoned, decoded), 'date:1704067200000', 'a Date cosmo decoded');
+  assertEq(id(zoned, decoded, false), undefined, 'a wire Date doubts');
+  assertEq(id(zoned, 'not a time'), undefined, 'unparseable text doubts');
+  assertEq(id(zoned, new Date(NaN)), undefined, 'an Invalid Date doubts');
+  // A date: its day, whichever carrier.
+  assertEq(id(day, '2024-01-02'), 'd:2024-01-02', 'a day as text');
+  assertEq(
+    id(day, new Date(Date.UTC(2024, 0, 2)), false),
+    undefined,
+    'a wire Date doubts on a date too',
+  );
+  assertEq(id(day, new Date(Date.UTC(2024, 0, 2))), 'd:2024-01-02', 'Date');
+  // Everything else is normalizeEq's key, exact there.
+  assertEq(id(col('number', 'integer'), 7), 'n:7', 'int4');
+  assertEq(id(col('string', 'text'), 'a'), 's:a', 'text');
+  assertEq(id(col('boolean', 'boolean'), true), 'b:true', 'bool');
+  assertEq(id(numeric, null), '\0null', 'null');
+  assertEq(
+    id(col('decimal', 'numeric', { codec: 'money' }), '1'),
+    undefined,
+    'a codec column has none',
   );
 });

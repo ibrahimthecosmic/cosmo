@@ -45,6 +45,10 @@ export interface MigrateOptions extends MigrationOptions {
    * as long as it takes). A transactional file that trips it is retried, up
    * to five attempts; a file's `-- cosmo: lock-timeout` wins. */
   lockTimeout?: number;
+  /** Each statement's `statement_timeout`, milliseconds (default `0`: no
+   * cap, whatever the server's or the role's own); a file's
+   * `-- cosmo: statement-timeout` wins. */
+  statementTimeout?: number;
   /** The lines `cosmo migrate` prints, one per call. Silent by default. */
   log?: (line: string) => void;
 }
@@ -149,15 +153,19 @@ function connection(
  * `cause`, its file rolled back. */
 export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   const target = connection(options, 'migrate');
-  const { lockTimeout } = options;
-  if (
-    lockTimeout !== undefined &&
-    (!Number.isSafeInteger(lockTimeout) || lockTimeout < 0)
+  const { lockTimeout, statementTimeout } = options;
+  for (
+    const [name, value, zero] of [
+      ['lockTimeout', lockTimeout, 'waits'],
+      ['statementTimeout', statementTimeout, 'runs'],
+    ] as const
   ) {
-    throw new MigrationError({
-      message:
-        'cosmo migrate: `lockTimeout` must be a whole number of milliseconds (0 waits as long as it takes)',
-    });
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new MigrationError({
+        message:
+          `cosmo migrate: \`${name}\` must be a whole number of milliseconds (0 ${zero} as long as it takes)`,
+      });
+    }
   }
   const log = options.log ?? (() => {});
   const result = await applyMigrations({
@@ -168,6 +176,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
     repair: false,
     allowOutOfOrder: options.allowOutOfOrder === true,
     lockTimeout,
+    statementTimeout,
   });
   return {
     applied: result.applied,

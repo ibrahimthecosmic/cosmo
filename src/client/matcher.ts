@@ -7,6 +7,7 @@
 import type { RelationInfo } from 'postgres';
 import type { ColumnMeta } from '../types/metadata.ts';
 import type { RuntimeSchema } from './schema.ts';
+import { dateKey, dateParser } from './decode.ts';
 import {
   type ColumnSet,
   type EqPredicate,
@@ -282,13 +283,15 @@ function sameJson(a: unknown, b: unknown): boolean {
 }
 
 /** The key of the row a change touched, as the matcher and the result side
- * both spell it: each primary-key column's `normalizeEq` form, in metadata
- * order, joined by NUL. Undefined when any of them has no canonical form —
- * doubt, so the change names no row. */
+ * both spell it: each primary-key column's `rowIdentity`, in metadata order,
+ * joined by NUL. Undefined when any of them has no exact form — doubt, so
+ * the change names no row. `exactDates` says a `Date` among the values was
+ * decoded by cosmo, microseconds and all; the wire side's were not. */
 export function rowKey(
   read: (column: string) => unknown,
   metaOf: (column: string) => ColumnMeta | undefined,
   columns: readonly string[],
+  exactDates = true,
 ): string | undefined {
   const parts: string[] = [];
   for (const column of columns) {
@@ -297,11 +300,54 @@ export function rowKey(
     // construction on both sides; the guard is doubt, not a reachable state.
     if (meta === undefined) return undefined;
     // deno-coverage-ignore-stop
-    const key = normalizeEq(meta, read(column));
+    const key = rowIdentity(meta, read(column), exactDates);
     if (key === undefined) return undefined;
     parts.push(key);
   }
   return parts.join('\u0000');
+}
+
+/** One key column's value as a row identity (B405): a spelling two rows
+ * share only when they are one row. Not `normalizeEq`, which is an index
+ * key built to over-match — `Number` for a `numeric`, milliseconds for a
+ * timestamp — where two rows sharing a key are spliced as one. Undefined
+ * where the carrier may have lost what tells two keys apart, which turns
+ * the refresh full:
+ *
+ * - `numeric` only as text (the type's own output, scale included); a
+ *   number came out of a JSON parse;
+ * - `int8` as a bigint, a string, or a safe integer;
+ * - a timestamp parsed from its text by cosmo's own parser, or a `Date`
+ *   cosmo decoded (`exactDates`), keyed with its microseconds; a `date` by
+ *   its day;
+ * - every other family as `normalizeEq` keys it, which is exact there. */
+export function rowIdentity(
+  column: ColumnMeta,
+  value: unknown,
+  exactDates: boolean,
+): string | undefined {
+  if (value === null || value === undefined || column.codec !== undefined) {
+    return normalizeEq(column, value);
+  }
+  switch (column.decode) {
+    case 'decimal':
+      return typeof value === 'string' ? `x:${value}` : undefined;
+    case 'bigint':
+      return typeof value === 'number' && !Number.isSafeInteger(value)
+        ? undefined
+        : normalizeEq(column, value);
+    case 'date': {
+      let date: Date | undefined;
+      if (typeof value === 'string') date = dateParser(column.pgType)(value);
+      else if (value instanceof Date && exactDates) date = value;
+      if (date === undefined || Number.isNaN(date.getTime())) return undefined;
+      return column.pgType === 'date'
+        ? `d:${date.toISOString().split('T')[0]}`
+        : dateKey(date);
+    }
+    default:
+      return normalizeEq(column, value);
+  }
 }
 
 /** Whether a change leaves every row of the query's page where it is, and so
@@ -320,10 +366,15 @@ function keyedRow(
     return undefined;
   }
   if (touches(reg.place, changed, change.row!)) return undefined;
+  // The new image's wire text where the transport kept it: a parsed `Date`
+  // holds milliseconds, and the text tells rows µs apart (B405).
+  const text = imageTexts.get(change.old!)?.after;
   return rowKey(
-    (column) => change.row?.[column],
+    (column) =>
+      typeof text?.[column] === 'string' ? text[column] : change.row?.[column],
     (column) => info.byDbColumn.get(column),
     reg.rootPk,
+    false,
   );
 }
 

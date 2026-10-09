@@ -82,7 +82,8 @@ then `cosmo pull` and `cosmo generate`.
   "migrations": {
     "dir": "migrations", // default; relative to cosmo.json
     "table": "cosmo_migrations", // default
-    "lockTimeout": 5000 // default; ms a statement waits for a lock (0 = forever)
+    "lockTimeout": 5000, // default; ms a statement waits for a lock (0 = forever)
+    "statementTimeout": 0 // default; ms a statement may run (0 = no cap)
   }
 }
 ```
@@ -106,7 +107,17 @@ written after the last one. The trade is explicit: if statement 3 of 5 fails,
 statements 1 and 2 stay applied, no ledger row is written, and the file stays
 pending. Re-running re-executes statements 1 and 2, so write them idempotently
 (`IF NOT EXISTS`). The error message says exactly which statements ran. In a
-no-transaction file you may also write your own `BEGIN`/`COMMIT`.
+no-transaction file you may also write your own `BEGIN`/`COMMIT`. A file that
+leaves its `BEGIN` without a `COMMIT` fails by name (`left a transaction open`)
+and is rolled back, with nothing recorded: its ledger row would have joined that
+transaction and been rolled back with it. A failure inside your own `BEGIN`
+rolls back what that transaction ran, and the message says which statements
+before it stayed applied.
+
+A transactional file whose statement refuses a transaction block fails with a
+hint naming this directive. So does the other common shape error: an enum value
+added by `ALTER TYPE … ADD VALUE` cannot be used until the transaction that
+added it commits, so the hint says to move its first use into a later file.
 
 `IF NOT EXISTS` alone is not enough for a concurrent index. A
 `CREATE INDEX CONCURRENTLY` that fails (a duplicate under `UNIQUE`) or is
@@ -184,6 +195,21 @@ ALTER TABLE posts ALTER COLUMN body SET STORAGE external;
 Any other number there is that file's timeout in milliseconds. Naming the app's
 sessions (`?application_name=api-web`, [observability](observability.md)) makes
 the blocker line say which service holds the lock.
+
+## Long statements
+
+A production database or role often sets `statement_timeout` to stop runaway app
+queries. Migrations do not inherit it: each file runs with
+`statement_timeout = 0`, so an index build that took a minute in development
+does not die in production on a cap nobody set for it. `lock_timeout` still
+bounds the dangerous part, waiting on locks the app needs. To cap migrations
+anyway, set `migrations.statementTimeout` (milliseconds), or give one file its
+own:
+
+```sql
+-- cosmo: statement-timeout 600000
+CREATE INDEX posts_body_idx ON posts USING gin (to_tsvector('english', body));
+```
 
 ## Stopping a migration
 
@@ -284,9 +310,9 @@ same ledger and the same rules: one transaction per file with its ledger row,
 checksums, and out-of-order files refused unless `allowOutOfOrder: true`. Every
 input is an option, and no `cosmo.json` is read. `dir` defaults to `migrations`
 under the working directory, `table` to `cosmo_migrations`, `lockTimeout` to
-5000 ms, and `dryRun: true` returns the files a run would apply in `pending`.
-The call is silent unless you pass `log`, which receives the lines the CLI would
-print.
+5000 ms, `statementTimeout` to 0 (no cap), and `dryRun: true` returns the files
+a run would apply in `pending`. The call is silent unless you pass `log`, which
+receives the lines the CLI would print.
 
 A failure rejects with a `MigrationError`. When a statement failed, the error
 says where, and carries the database's error as `cause`:

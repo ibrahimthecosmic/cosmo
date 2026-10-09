@@ -193,7 +193,7 @@ test('parseDirectives: leading comment block only', () => {
   const unknown = attempt('-- cosmo: fast\nselect 1;');
   assertEq(
     unknown.message,
-    'unknown directive `-- cosmo: fast` (the directives are `no-transaction`, `squashes <first> .. <last>` and `lock-timeout <ms>`)',
+    'unknown directive `-- cosmo: fast` (the directives are `no-transaction`, `squashes <first> .. <last>`, `lock-timeout <ms>` and `statement-timeout <ms>`)',
     'unknown directive message',
   );
   assertEq(unknown.line, 1, 'unknown directive line');
@@ -215,6 +215,19 @@ test('parseDirectives: leading comment block only', () => {
       `refused ${bad}`,
     );
   }
+  // B411: a file's own statement_timeout, beside it.
+  assertEq(
+    parseDirectives(
+      '-- cosmo: statement-timeout 60000\n-- cosmo: lock-timeout 10\nselect 1;',
+    ),
+    { noTransaction: false, statementTimeout: 60000, lockTimeout: 10 },
+    'statement-timeout',
+  );
+  assertEq(
+    attempt('-- cosmo: statement-timeout 1m\nselect 1;').message,
+    '`-- cosmo: statement-timeout` takes milliseconds, a whole number (0 runs as long as it takes), got 1m',
+    'refused 1m',
+  );
   const late = attempt('select 1;\n-- cosmo: no-transaction\nselect 2;');
   assertEq(
     late.message,
@@ -409,6 +422,55 @@ test('identifiers: bare words folded, quoted ones as written, literals and comme
   ) {
     assert(!names.has(name), `skips ${name}`);
   }
+});
+
+test('splitStatements: non-ASCII dollar tags, string continuations (B410)', () => {
+  // A tag follows identifier rules: any byte from 0x80 up is a letter.
+  assertEq(
+    texts(
+      "create function f3() returns text language plpgsql as $é$ begin return 'x;y'; end $é$;\nselect 2;",
+    ),
+    [
+      "create function f3() returns text language plpgsql as $é$ begin return 'x;y'; end $é$",
+      'select 2',
+    ],
+    'a non-ASCII tag holds its body whole',
+  );
+  assertEq(
+    texts('select $tâg$a;b$tâg$, $日本$c;d$日本$;'),
+    ['select $tâg$a;b$tâg$, $日本$c;d$日本$'],
+    'non-ASCII inside and as the whole tag',
+  );
+  // A `$` after a non-ASCII letter is part of the identifier, no tag.
+  assertEq(texts('select é$x; select 1;'), ['select é$x', 'select 1'], 'é$');
+  // An E string continued across a newline keeps its escapes.
+  assertEq(
+    texts("select E'x'\n'\\';y';\nselect 2;"),
+    ["select E'x'\n'\\';y'", 'select 2'],
+    'an E continuation keeps backslash escapes',
+  );
+  assertEq(
+    texts("select E'x' -- c\n  -- more\n '\\';y';"),
+    ["select E'x' -- c\n  -- more\n '\\';y'"],
+    'comments between the segments',
+  );
+  // On one line it is no continuation: the second literal is plain, and
+  // its backslash escapes nothing.
+  assertEq(
+    texts("select E'x' 'a\\';\nselect 3;"),
+    ["select E'x' 'a\\'", 'select 3'],
+    'no newline, no continuation',
+  );
+  assertEq(
+    splitStatements("select E'a'\n\n'b';\nselect 2;").map((s) => s.line),
+    [1, 4],
+    'lines past a continuation',
+  );
+  assertEq(
+    [...identifiers('select Größe, É from t')].sort(),
+    ['from', 'größe', 'select', 't', 'É'].sort(),
+    'only ASCII letters fold',
+  );
 });
 
 test("split: pg_dump's \\restrict pair is skipped (B216)", () => {

@@ -11,6 +11,7 @@ import type { Fragment, Sql } from 'postgres';
 import type { BytesHandle } from '../types/core.ts';
 import type { ColumnMeta } from '../types/metadata.ts';
 import { BytesChangedError, CosmoError } from './errors.ts';
+import { UNKNOWN_OID } from './intake.ts';
 import { ident } from './names.ts';
 import { paramCast } from './qualify.ts';
 import type { Decoder } from './decode.ts';
@@ -190,8 +191,14 @@ class LazyBytesHandle implements BytesHandle {
       });
     }
     const { sql } = reader;
+    // Each key's text is bound untyped and parsed by its cast (B404): typed
+    // by the cast, the driver would serialize the string as that type — a
+    // `bool`'s 'true' as `f`, a timestamp through `Date` (microseconds
+    // lost), a `bytea` as the hex of the text's own characters.
     const match = keys.map(({ column: key, cast }, index) =>
-      sql`${ident(sql, key)} = ${this.#keys[index]}::${sql.unsafe(cast)}`
+      sql`${ident(sql, key)} = ${sql.typed(this.#keys[index], UNKNOWN_OID)}::${
+        sql.unsafe(cast)
+      }`
     );
     const statement = sql`select substring(${ident(sql, column)} from ${
       offset + 1
@@ -208,8 +215,11 @@ class LazyBytesHandle implements BytesHandle {
   }
 }
 
+/** A `slice()` bound as `Blob.slice` reads it (B412): a negative bound
+ * counts from the end, then both clamp to `[0, size]`. */
 function clamp(at: number, size: number): number {
-  return Math.min(Math.max(Math.trunc(at) || 0, 0), size);
+  const whole = Math.trunc(at) || 0;
+  return whole < 0 ? Math.max(size + whole, 0) : Math.min(whole, size);
 }
 
 function chunkOption(column: LazyColumn, options: { chunk?: number }): number {
@@ -240,15 +250,27 @@ export function isByteSource(value: unknown): value is ByteSource {
       ] === 'function';
 }
 
-/** The source's chunks, each checked to be bytes. A `ReadableStream` is
- * read through its reader, which every runtime has; anything else is
- * iterated. */
-async function* chunksOf(
-  source: ByteSource,
-  at: string,
-): AsyncGenerator<Uint8Array, void, undefined> {
-  const check = (chunk: unknown): Uint8Array => {
-    if (chunk instanceof Uint8Array) return chunk;
+/** A source read one chunk at a time, each checked to be bytes. A
+ * `ReadableStream` is read through its reader, which every runtime has;
+ * anything else is iterated. `close` is the failure path (B407): it cancels
+ * a stream with the reason and returns an iterator, neither awaited — a
+ * stalled source may never answer. */
+interface Pull {
+  next(): Promise<{ done: true } | { done: false; value: Uint8Array }>;
+  /** The source is done: let go of a stream's reader. */
+  release(): void;
+  close(reason: unknown): void;
+}
+
+function pullOf(source: ByteSource, at: string): Pull {
+  const check = (
+    result: { done?: boolean; value?: unknown },
+  ): { done: true } | { done: false; value: Uint8Array } => {
+    if (result.done === true) return { done: true };
+    if (result.value instanceof Uint8Array) {
+      return { done: false, value: result.value };
+    }
+    const chunk = result.value;
     throw new CosmoError({
       reason: 'invalid-query',
       message: `cosmo: ${at}: a byte source yields Uint8Array chunks, got ${
@@ -258,19 +280,20 @@ async function* chunksOf(
   };
   if ('getReader' in source && typeof source.getReader === 'function') {
     const reader = source.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return;
-        yield check(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
+    return {
+      next: () => reader.read().then(check),
+      release: () => reader.releaseLock(),
+      close: (reason) => void reader.cancel(reason).catch(() => {}),
+    };
   }
-  for await (const chunk of source as AsyncIterable<Uint8Array>) {
-    yield check(chunk);
-  }
+  const iterator = (source as AsyncIterable<Uint8Array>)[
+    Symbol.asyncIterator
+  ]();
+  return {
+    next: () => iterator.next().then(check),
+    release: () => {},
+    close: () => void Promise.resolve(iterator.return?.()).catch(() => {}),
+  };
 }
 
 /** Bytes as lowercase hex: `Uint8Array.prototype.toHex` (ES2026) where the
@@ -317,19 +340,33 @@ interface CopySink {
  * order (specs/lazy-bytes.md "Writes"): each line `n`, then the chunk as a
  * `bytea` hex literal. Memory stays flat — a line is written, and the sink's
  * backpressure awaited, before the next chunk is read. A source that fails
- * aborts the COPY, and its error is the one thrown. */
+ * aborts the COPY, and its error is the one thrown. So does `signal` (B407):
+ * every wait — on the source, on a drain, on the COPY's end — races it, and
+ * an abort destroys the sink (the COPY fails, its transaction with it) and
+ * rejects with the signal's reason. Any failure cancels the source. */
 export async function copyBytes(
   sql: Sql,
   table: string,
   source: ByteSource,
   at: string,
+  signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   const sink =
     await (sql`copy ${ident(sql, table)} (n, b) from stdin` as unknown as {
       writable(): Promise<CopySink>;
     }).writable();
   let failed: Error | undefined;
   sink.once('error', (error) => failed ??= error);
+  // An abort settles whichever wait is pending: one promise, raced by each.
+  let onAbort = () => {};
+  const stopped = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal!.reason);
+  });
+  stopped.catch(() => {});
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const until = <T>(promise: Promise<T>): Promise<T> =>
+    signal === undefined ? promise : Promise.race([promise, stopped]);
   // Whichever comes first settles the wait, and takes the other listener
   // with it: one left behind per drain would pile up over a long source.
   const drained = () =>
@@ -342,25 +379,39 @@ export async function copyBytes(
       sink.once('drain', settle);
       sink.once('error', settle);
     });
+  const pull = pullOf(source, at);
   let n = 0;
+  let done = false;
   try {
-    for await (const chunk of chunksOf(source, at)) {
+    // An abort that landed before the listener did.
+    signal?.throwIfAborted();
+    for (;;) {
+      const next = await until(pull.next());
+      if (next.done === true) break;
+      const chunk = next.value;
       for (let from = 0; from < chunk.length; from += COPY_LINE) {
         const line = `${n++}\t\\\\x${
           toHex(chunk.subarray(from, from + COPY_LINE))
         }\n`;
-        if (!sink.write(line)) await drained();
+        if (!sink.write(line)) await until(drained());
         if (failed !== undefined) throw failed;
       }
     }
+    done = true;
+    pull.release();
+    if (failed !== undefined) throw failed;
+    await until(
+      new Promise<void>((resolve, reject) => {
+        sink.once('finish', () => resolve());
+        sink.once('error', (error) => reject(error));
+        sink.end();
+      }),
+    );
   } catch (error) {
+    if (!done) pull.close(error);
     sink.destroy(error as Error);
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
-  if (failed !== undefined) throw failed;
-  await new Promise<void>((resolve, reject) => {
-    sink.once('finish', () => resolve());
-    sink.once('error', (error) => reject(error));
-    sink.end();
-  });
 }

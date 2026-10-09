@@ -726,11 +726,12 @@ declare const body: ReadableStream<Uint8Array>; // a request body, a file
 const row = await files.upload.findOne({ where: { id: 1 } });
 if (row !== null) {
   row.picture.size; // bytes, from the read; nothing else was fetched
-  const head = await row.picture.slice(0, 16); // [start, end), clamped
+  const head = await row.picture.slice(0, 16); // [start, end), as Blob.slice
+  const tail = await row.picture.slice(-16); // a negative bound counts from the end
   const whole = await row.picture.bytes();
   // Pull-driven: a chunk is read when the consumer asks for one.
   const chunks = row.picture.stream({ chunk: 4 * 1024 * 1024 });
-  void [head, whole, chunks];
+  void [head, tail, whole, chunks];
 }
 
 // A write takes a Uint8Array, or streams one in with flat client memory.
@@ -762,12 +763,27 @@ await files.upload.findMany({
   from that replica.
 - **A handle is not data.** `JSON.stringify` of a row holding one throws a
   `CosmoError` (`invalid-query`) naming the field. Read the bytes first, or
-  leave the column out of the `select`.
+  leave the column out of the `select`. `structuredClone`, and so `postMessage`
+  to a worker, cannot refuse it the same way: the handle arrives as a bare
+  `{ size }` that cannot read its bytes.
 - **Writes** take a `Uint8Array` anywhere, as any `bytea` column does. A
   `ReadableStream<Uint8Array>` or an `AsyncIterable<Uint8Array>` is taken by a
   top-level `create` or `update`, which writes the row and then `COPY`s the
   bytes in, all in one transaction. `createMany`, `upsert` and nested writes
   refuse a stream by name. The server's 1 GB field limit still applies.
+- **Triggers fire twice on a streamed write.** The row is written first (a
+  `create` with the column empty), then its bytes set by an `UPDATE`: row
+  triggers see `INSERT` with an empty value, then `UPDATE` with the bytes, and a
+  trigger that bumps `updated_at` or a version bumps it twice. No other session
+  sees the empty value; both statements share one transaction.
+- **A stalled source is cancelled.** The call's `signal` and `queryTimeout`
+  cover the whole streamed write, the `COPY` included: an abort or the deadline
+  aborts the `COPY`, rolls its transaction back and rejects with the signal's
+  reason or a `QueryTimeoutError`. Any failure cancels a `ReadableStream` source
+  and closes an `AsyncIterable`'s iterator.
+- **Concurrency in a `$transaction`.** A statement issued on the transaction
+  while a streamed write copies (a `Promise.all` beside it, a second streamed
+  write) waits for the `COPY` to end and then runs.
 - **Storage.** Chunked reads are cheap only on uncompressed out-of-line storage.
   `generate` warns when a `LazyBytes` column is not `STORAGE EXTERNAL` and names
   the `ALTER TABLE … ALTER COLUMN … SET STORAGE EXTERNAL` that fixes it for new

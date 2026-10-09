@@ -11,6 +11,7 @@ import {
   CosmoError,
   createClient,
   NotFoundError,
+  QueryTimeoutError,
 } from '../../src/mod.ts';
 import {
   assert,
@@ -47,6 +48,20 @@ create view upload_pictures as select id, picture from uploads;
 create table loose_blobs (b bytea);
 create table keyed_blobs (k bytea primary key);
 create table docs (id serial primary key);
+-- Handles over keys of every family the chunk statement binds (B404).
+create table flagged (flag bool, id int, body bytea, primary key (flag, id));
+create table odd_keys (
+  at timestamptz,
+  day date,
+  raw bytea,
+  doc jsonb,
+  ids int[],
+  n numeric,
+  body bytea,
+  primary key (at, day, raw, doc, ids, n)
+);
+alter table flagged alter column body set storage external;
+alter table odd_keys alter column body set storage external;
 create table docs_i18n (
   doc_id int not null references docs (id) on delete cascade,
   lang text not null,
@@ -94,8 +109,15 @@ export type Models = { doc: ModelEntry<Doc, DocI18n> };`,
 
 const entry = (importSource: string) => `
 import type { LazyBytes, ModelEntry, Nullable } from '${importSource}';
-import type { OwnersBase, UploadsBase } from './models.base.ts';
+import type {
+  FlaggedBase,
+  OddKeysBase,
+  OwnersBase,
+  UploadsBase,
+} from './models.base.ts';
 export interface Owner extends OwnersBase {}
+export interface Flagged extends FlaggedBase { body: Nullable<LazyBytes> }
+export interface OddKey extends OddKeysBase { body: Nullable<LazyBytes> }
 export interface Upload extends UploadsBase {
   picture: LazyBytes;
   thumb: Nullable<LazyBytes>;
@@ -103,6 +125,8 @@ export interface Upload extends UploadsBase {
 export type Models = {
   owner: ModelEntry<Owner>;
   upload: ModelEntry<Upload>;
+  flagged: ModelEntry<Flagged>;
+  oddKey: ModelEntry<OddKey>;
 };
 `;
 
@@ -264,7 +288,17 @@ ${body}
             picture.slice(MB - 3, 2 * MB + 9),
             'a slice',
           );
-          same(await row.picture.slice(-5, 1e12), picture, 'a slice clamped');
+          // Bounds as Blob.slice reads them (B412).
+          same(
+            await row.picture.slice(-5, 1e12),
+            picture.slice(-5),
+            'a negative start counts from the end',
+          );
+          same(
+            await row.picture.slice(0, -MB),
+            picture.slice(0, -MB),
+            'a negative end too',
+          );
           assertSame(
             (await row.picture.slice(9, 3)).length,
             0,
@@ -306,6 +340,43 @@ ${body}
           assertSame(empty.picture.size, 0, 'size 0');
           assertSame((await drain(empty.picture.stream())).length, 0, 'empty');
           await client.upload.delete({ where: { id: empty.id } });
+        },
+      );
+
+      await t.step(
+        'a handle reads its own row, whatever its key (B404)',
+        async () => {
+          // Both rows in one statement share an xmin: only the key tells them
+          // apart, and a bool key bound as its type read 'true' as false.
+          await admin`insert into flagged values
+          (true, 1, '\\xaaaa'), (false, 1, '\\xbbbb')`;
+          for (const row of await client.flagged.findMany({})) {
+            same(
+              await row.body.bytes(),
+              new Uint8Array(row.flag ? [0xaa, 0xaa] : [0xbb, 0xbb]),
+              `flag ${row.flag}`,
+            );
+          }
+          await admin`insert into odd_keys values
+          ('2024-05-05 10:00:00.123456+00', '2024-01-02', '\\x01ff',
+            '{"a": [1, "x"]}', '{1,2}', 12345678901234567890.5, '\\x0a'),
+          ('infinity', '-infinity', '\\x', 'null', '{}', 'NaN', '\\x0b')`;
+          const rows = await client.oddKey.findMany({});
+          assertSame(rows.length, 2, 'two rows');
+          for (const row of rows) {
+            const want = row.ids.length === 0 ? [0x0b] : [0x0a];
+            same(await row.body.bytes(), new Uint8Array(want), `${want}`);
+            same(
+              await drain(row.body.stream({ chunk: 1 })),
+              new Uint8Array(want),
+              `${want} streamed`,
+            );
+          }
+          // A streamed write reads its row back by the same key.
+          const written = await client.flagged.create({
+            data: { flag: true, id: 2, body: streamOf(pattern(70_000), 4096) },
+          });
+          same(await written.body.bytes(), pattern(70_000), 'a streamed write');
         },
       );
 
@@ -455,6 +526,154 @@ ${body}
         );
         await client.upload.delete({ where: { id: created.id } });
       });
+
+      await t.step(
+        'a stalled source settles under signal or queryTimeout (B407)',
+        async () => {
+          /** A stream that yields one chunk and then never another; what
+           * it was cancelled with. */
+          const stalled = () => {
+            const state: { cancelled?: unknown } = {};
+            let sent = false;
+            const stream = new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (sent) return new Promise<void>(() => {});
+                sent = true;
+                controller.enqueue(pattern(1000));
+              },
+              cancel(reason) {
+                state.cancelled = reason;
+              },
+            });
+            return { stream, state };
+          };
+          const count = async () =>
+            (await admin`select count(*)::int from uploads`)[0].count;
+          const copying = async () =>
+            (await admin`select count(*)::int from pg_stat_activity
+              where query like 'copy "cosmo_lazy_%' and state = 'active'`)[0]
+              .count;
+          const before = await count();
+          // A signal, in a transaction of its own.
+          const reason = new Error('the upload hung up');
+          const controller = new AbortController();
+          const one = stalled();
+          const started = Date.now();
+          const pending = client.upload.create({
+            data: { ownerId: 1, name: 'stall', picture: one.stream },
+            signal: controller.signal,
+          });
+          setTimeout(() => controller.abort(reason), 300);
+          const error = await thrown(() => pending);
+          assert(error === reason, `the signal's reason: ${error}`);
+          assert(Date.now() - started < 3000, 'settled promptly');
+          assertSame(one.state.cancelled, reason, 'the source cancelled');
+          // queryTimeout covers the whole streamed write.
+          const timed: Loose = createClient({
+            cache: CACHE_OPTIONS,
+            connection: url,
+            metadata,
+            queryTimeout: 400,
+          } as never);
+          try {
+            const two = stalled();
+            const at = Date.now();
+            const timeout = await thrown(() =>
+              timed.upload.create({
+                data: { ownerId: 1, name: 'stall', picture: two.stream },
+              })
+            );
+            assert(
+              timeout instanceof QueryTimeoutError &&
+                (timeout as Loose).timeoutMs === 400,
+              `a QueryTimeoutError: ${timeout}`,
+            );
+            assert(Date.now() - at < 3000, 'settled promptly');
+            assert(two.state.cancelled !== undefined, 'the source cancelled');
+            // Inside a $transaction: the abort fails the callback, and the
+            // transaction rolls back.
+            const three = stalled();
+            const inside = await thrown(() =>
+              timed.$transaction(async (tx: Loose) => {
+                await tx.upload.create({
+                  data: { ownerId: 1, name: 'stall', picture: three.stream },
+                });
+              })
+            );
+            assert(
+              inside instanceof QueryTimeoutError,
+              `in a transaction: ${inside}`,
+            );
+            // The pool is whole again: a read answers at once.
+            assertSame(await timed.owner.count({}), 1, 'the pool answers');
+          } finally {
+            await timed.$disconnect();
+          }
+          for (let n = 0; await copying() > 0; n++) {
+            assert(n < 100, 'a COPY still running');
+            await sleep(25);
+          }
+          assertSame(await count(), before, 'nothing written');
+          // A write that fails cancels its stream.
+          const bad = stalled();
+          const failing = new ReadableStream<unknown>({
+            start(controller) {
+              controller.enqueue('not bytes');
+            },
+            cancel(reason) {
+              bad.state.cancelled = reason;
+            },
+          });
+          const refused = await thrown(() =>
+            client.upload.create({
+              data: { ownerId: 1, name: 'bad', picture: failing },
+            })
+          );
+          assert(refused instanceof CosmoError, `refused: ${refused}`);
+          assertSame(bad.state.cancelled, refused, 'cancelled with the error');
+        },
+      );
+
+      await t.step(
+        'beside other statements in one $transaction (B408)',
+        async () => {
+          // A read issued while the COPY runs waits behind it on the
+          // transaction's connection; it used to fail with the driver's
+          // COPY_IN_PROGRESS.
+          const big = pattern(2 * MB + 1, 5);
+          const small = pattern(70_000, 9);
+          const ids = await client.$transaction(async (tx: Loose) => {
+            const [created, count, raw, second] = await Promise.all([
+              tx.upload.create({
+                data: {
+                  ownerId: 1,
+                  name: 'beside',
+                  picture: streamOf(big, 4096),
+                },
+                select: { id: true, picture: true },
+              }),
+              tx.upload.count({}),
+              tx.$execute`select 1 as one`,
+              tx.upload.create({
+                data: {
+                  ownerId: 1,
+                  name: 'beside2',
+                  picture: streamOf(small, 999),
+                },
+                select: { id: true, picture: true },
+              }),
+            ]);
+            same(await created.picture.bytes(), big, 'the first write');
+            same(await second.picture.bytes(), small, 'the second');
+            assert(typeof count === 'number', `the count: ${count}`);
+            assertSame(raw[0].one, 1, '$execute beside it');
+            return [created.id, second.id];
+          });
+          await client.upload.deleteMany({
+            where: { id: { in: ids } },
+          });
+        },
+      );
 
       await t.step('filters, and what never reads the value', async () => {
         assertSame(

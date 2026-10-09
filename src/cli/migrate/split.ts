@@ -35,11 +35,15 @@ export interface Directives {
   /** `-- cosmo: lock-timeout <ms>` (B236): this file's `lock_timeout`, over
    * `migrations.lockTimeout`; `0` waits for a lock as long as it takes. */
   lockTimeout?: number;
+  /** `-- cosmo: statement-timeout <ms>` (B411): this file's
+   * `statement_timeout`, over `migrations.statementTimeout`; `0`, the
+   * default, lets a statement run as long as it takes. */
+  statementTimeout?: number;
 }
 
 const DIRECTIVE = /^--\s*cosmo:\s*(\S.*?)\s*$/;
 const SQUASHES = /^squashes\s+(\S+)\s*\.\.\s*(\S+)$/;
-const LOCK_TIMEOUT = /^lock-timeout\s+(\S+)$/;
+const TIMEOUT = /^(lock|statement)-timeout\s+(\S+)$/;
 const withSql = (name: string) => name.endsWith('.sql') ? name : `${name}.sql`;
 
 /** Read the `-- cosmo: <name>` directives from the leading comment block —
@@ -67,23 +71,26 @@ export function parseDirectives(source: string): Directives {
       directives.squashes = { first, last };
       continue;
     }
-    const lock = LOCK_TIMEOUT.exec(match[1]);
-    if (lock !== null) {
-      if (!/^\d+$/.test(lock[1]) || !Number.isSafeInteger(Number(lock[1]))) {
+    const timeout = TIMEOUT.exec(match[1]);
+    if (timeout !== null) {
+      const [, kind, ms] = timeout;
+      if (!/^\d+$/.test(ms) || !Number.isSafeInteger(Number(ms))) {
         throw new SplitError(
-          `\`-- cosmo: lock-timeout\` takes milliseconds, a whole number (0 waits as long as it takes), got ${
-            lock[1]
-          }`,
+          `\`-- cosmo: ${kind}-timeout\` takes milliseconds, a whole number (0 ${
+            kind === 'lock' ? 'waits' : 'runs'
+          } as long as it takes), got ${ms}`,
           index + 1,
         );
       }
-      directives.lockTimeout = Number(lock[1]);
+      directives[kind === 'lock' ? 'lockTimeout' : 'statementTimeout'] = Number(
+        ms,
+      );
       continue;
     }
     if (match[1] !== 'no-transaction') {
       throw new SplitError(
         `unknown directive \`-- cosmo: ${match[1]}\` (the directives are ` +
-          '`no-transaction`, `squashes <first> .. <last>` and `lock-timeout <ms>`)',
+          '`no-transaction`, `squashes <first> .. <last>`, `lock-timeout <ms>` and `statement-timeout <ms>`)',
         index + 1,
       );
     }
@@ -101,7 +108,30 @@ export function parseDirectives(source: string): Directives {
   return directives;
 }
 
-const isIdentChar = (c: string): boolean => /[A-Za-z0-9_]/.test(c);
+/** Postgres's lexer counts every byte from 0x80 up as a letter in an
+ * identifier or a dollar-quote tag (B410): here, every code unit from
+ * U+0080 up. */
+const isIdentChar = (c: string): boolean => /[A-Za-z0-9_\u0080-\uffff]/.test(c);
+const IDENT_START = /[A-Za-z_\u0080-\uffff]/;
+const DOLLAR_TAG = /^\$([A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$/;
+
+/** Where a string continues after the quote that closed it, or -1: Postgres
+ * joins two string constants separated by whitespace holding a newline —
+ * `--` comments count as whitespace — and the continued segments keep the
+ * first one's kind, an `E` string's escapes included (B410). */
+function continuation(source: string, from: number): number {
+  let j = from;
+  let newlines = false;
+  for (;;) {
+    const c = source[j];
+    if (c === '\n' || c === '\r') newlines = true;
+    if (c !== undefined && /[ \t\f\v\n\r]/.test(c)) j++;
+    else if (c === '-' && source[j + 1] === '-') {
+      while (j < source.length && source[j] !== '\n') j++;
+    } else break;
+  }
+  return newlines && source[j] === "'" ? j + 1 : -1;
+}
 
 /** Split `source` into statements on top-level `;`, honoring `'…'` (with
  * `''`), `E'…'` (backslash escapes), `"…"` identifiers, dollar-quoted bodies,
@@ -213,9 +243,11 @@ export function splitStatements(source: string): Statement[] {
 
     if (c === '(') depth++;
     else if (c === ')' && depth > 0) depth--;
-    else if (/[A-Za-z_]/.test(c) && (i === 0 || !isIdentChar(source[i - 1]))) {
+    else if (IDENT_START.test(c) && (i === 0 || !isIdentChar(source[i - 1]))) {
       let end = i + 1;
-      while (end < n && /[A-Za-z0-9_$]/.test(source[end])) end++;
+      while (end < n && (isIdentChar(source[end]) || source[end] === '$')) {
+        end++;
+      }
       const word = source.slice(i, end).toUpperCase();
       if (atomic > 0) {
         if (word === 'CASE') atomic++;
@@ -249,9 +281,15 @@ export function splitStatements(source: string): Statement[] {
             i += 2;
             continue;
           }
-          closed = true;
           i++;
-          break;
+          const resumed = c === "'" ? continuation(source, i) : -1;
+          if (resumed === -1) {
+            closed = true;
+            break;
+          }
+          for (let j = i; j < resumed; j++) if (source[j] === '\n') newline();
+          i = resumed;
+          continue;
         }
         i++;
       }
@@ -266,7 +304,7 @@ export function splitStatements(source: string): Statement[] {
       continue;
     }
     if (c === '$' && (i === 0 || !isIdentChar(source[i - 1]))) {
-      const tagMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(source.slice(i));
+      const tagMatch = DOLLAR_TAG.exec(source.slice(i));
       if (tagMatch !== null) {
         const tag = tagMatch[0];
         const opened = line;
@@ -336,16 +374,19 @@ function stripLeadingComments(text: string): string {
 // Comments, string literals (plain, E'…', dollar-quoted), then a quoted
 // identifier (group 2) or a bare word (group 3).
 const TOKEN =
-  /--[^\n]*|\/\*[\s\S]*?\*\/|[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_][A-Za-z0-9_]*)?\$[\s\S]*?\$\1\$|"((?:[^"]|"")*)"|([A-Za-z_][A-Za-z0-9_$]*)/g;
+  /--[^\n]*|\/\*[\s\S]*?\*\/|[eE]'(?:[^'\\]|\\[\s\S]|'')*'|'(?:[^']|'')*'|\$([A-Za-z_\u0080-\uffff][A-Za-z0-9_\u0080-\uffff]*)?\$[\s\S]*?\$\1\$|"((?:[^"]|"")*)"|([A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*)/g;
 
-/** The names a statement mentions, as Postgres folds them: a bare word
- * lower-cased, a `"…"` identifier as written. Comments and literals are
+/** The names a statement mentions, as Postgres folds them: a bare word's
+ * ASCII letters lower-cased (a UTF-8 database folds no other), a `"…"`
+ * identifier as written. Comments and literals are
  * skipped; keywords come back too, since the caller only looks names up. */
 export function identifiers(text: string): Set<string> {
   const names = new Set<string>();
   for (const match of text.matchAll(TOKEN)) {
     if (match[2] !== undefined) names.add(match[2].replaceAll('""', '"'));
-    else if (match[3] !== undefined) names.add(match[3].toLowerCase());
+    else if (match[3] !== undefined) {
+      names.add(match[3].replace(/[A-Z]+/g, (upper) => upper.toLowerCase()));
+    }
   }
   return names;
 }

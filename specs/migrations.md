@@ -70,7 +70,8 @@ Decided by interview on 2026-09-04 (ledger: `plans/history/journal.md`).
   "migrations": {
     "dir": "migrations", // relative to cosmo.json; default "migrations"
     "table": "cosmo_migrations", // the ledger; default "cosmo_migrations"
-    "lockTimeout": 5000 // ms each statement waits for a lock; 0 = forever
+    "lockTimeout": 5000, // ms each statement waits for a lock; 0 = forever
+    "statementTimeout": 0 // ms each statement may run; 0 (default) = no cap
   }
 }
 ```
@@ -88,10 +89,11 @@ no config and no flags the defaults above apply against `$DATABASE_URL`.
   the pattern is an error naming the file. Other files in the directory (a
   README) are ignored.
 - **Directives** are `-- cosmo: <name>` comment lines in the leading comment
-  block, before the first statement. Three exist: `-- cosmo: no-transaction`,
-  `-- cosmo: squashes <first> .. <last>` (B216), and
-  `-- cosmo: lock-timeout <ms>` (B236, "Lock waits" below). An unknown
-  directive, or a directive after the first statement, is an error.
+  block, before the first statement. Four exist: `-- cosmo: no-transaction`,
+  `-- cosmo: squashes <first> .. <last>` (B216), `-- cosmo: lock-timeout <ms>`
+  (B236, "Lock waits" below) and `-- cosmo: statement-timeout <ms>` (B411,
+  "Statement timeouts" below). An unknown directive, or a directive after the
+  first statement, is an error.
 - **A squash file** stands for the files `first` through `last` (by name,
   inclusive, `.sql` optional), which were deleted when it was written. On a
   ledger holding both ends it is recorded as applied with no SQL run, and the
@@ -163,13 +165,18 @@ splitter is exercised by every migration:
 - Splits on `;` at top level. Never inside `'…'` (with `''` escapes), `E'…'`
   (backslash escapes), `"…"` identifiers, dollar-quoted bodies (`$$…$$`,
   `$tag$…$tag$`), `--` line comments, or `/* … */` block comments (nested, as
-  Postgres nests them). Top level also means **outside parentheses** (a
-  multi-action rule's `do also (…; …)`) and **outside a `BEGIN ATOMIC … END`**
-  SQL-standard function body (Postgres 14+), where a nested `CASE … END` counts
-  toward the matching `END` — psql's lexer rules (B125). The keywords are words
-  at token boundaries, never inside quotes or comments. Before this, the
-  splitter broke both at their inner `;`, and a function body's trailing `END`
-  then read as transaction control, pointing at the wrong opt-out.
+  Postgres nests them). A tag, like an identifier, takes any non-ASCII letter
+  (Postgres's lexer counts every byte from 0x80 up as one): `$é$…$é$` holds its
+  body (B410). String constants separated by whitespace holding a newline (`--`
+  comments count) are one constant, and the continued segments keep the first
+  one's kind: `E'x'` + newline + `'\';y'` is one `E` string (B410). Top level
+  also means **outside parentheses** (a multi-action rule's `do also (…; …)`)
+  and **outside a `BEGIN ATOMIC … END`** SQL-standard function body (Postgres
+  14+), where a nested `CASE … END` counts toward the matching `END` — psql's
+  lexer rules (B125). The keywords are words at token boundaries, never inside
+  quotes or comments. Before this, the splitter broke both at their inner `;`,
+  and a function body's trailing `END` then read as transaction control,
+  pointing at the wrong opt-out.
 - Statements that are empty after stripping comments and whitespace are dropped.
   A file with zero statements is an error.
 - An unterminated quote, dollar body or block comment is an error naming the
@@ -189,17 +196,34 @@ statement of the same transaction. A no-transaction file runs statement by
 statement on the plain connection and inserts the ledger row after the last one
 succeeds.
 
+**A no-transaction file's own transactions** (B406). After its last statement,
+and when one fails, the session is asked whether a transaction block is still
+open (`SAVEPOINT` is refused outside one, `25P01`, and in a failed one,
+`25P02`). A file that left its `BEGIN` without a `COMMIT` is rolled back and
+fails by name —
+`<file> left a transaction open: statements <b>–<n> rolled back with it, statements 1–<b−1> stayed applied; nothing recorded, the file stays pending`
+— where it used to report the file applied while its ledger row joined the open
+transaction and rolled back with it at the session's close (and a transactional
+file after it ran inside that transaction too). A statement failing inside the
+file's own transaction rolls that transaction back, and the message says so
+(`it failed inside the transaction it opened: statements <b>–<n> rolled back with it, …`)
+instead of claiming the statements before the failure stayed applied.
+
 A file's session state is its own (B124). The ledger's schema is resolved once
 at connect (`current_schema()`, before any file runs) and every ledger statement
 names the table schema-qualified, so a file that sets `search_path` — a
 `pg_dump` output starts `set_config('search_path', '', false)`, the usual
 adoption path beside `baseline` — still records. `RESET ROLE` runs right before
 the ledger insert, inside the file's transaction, so a file's `SET ROLE` to a
-less privileged role never applies to it. After each file the session runs
-`RESET ALL` and `RESET ROLE` (`RESET ALL` leaves the role alone), so a plain
-`SET` — which outlives its transaction — never reaches the next file. The
-migration SQL itself is untouched: a file that sets `search_path` still gets it
-for its own statements.
+less privileged role never applies to it; `RESET SESSION AUTHORIZATION` runs
+beside it (B409), for a file that sets one
+(`pg_dump
+--use-set-session-authorization` writes ownership that way), which
+`RESET ROLE` leaves in place. After each file the session runs `RESET ALL`,
+`RESET SESSION AUTHORIZATION` and `RESET ROLE` (`RESET ALL` leaves the last two
+alone), so a plain `SET` — which outlives its transaction — never reaches the
+next file. The migration SQL itself is untouched: a file that sets `search_path`
+still gets it for its own statements.
 
 ### Lock waits (B236, decided 2026-10-02)
 
@@ -226,6 +250,33 @@ the file finished.
   last one seen and the three ways out: end it, raise `migrations.lockTimeout`,
   or `-- cosmo: lock-timeout 0`.
 - The programmatic API takes `lockTimeout` beside `dryRun`.
+
+### Statement timeouts (B411, decided 2026-10-09)
+
+A production database or role commonly sets `statement_timeout` (say `30s`) as a
+guard against runaway app queries. A migration used to inherit it: an index
+build that ran in development failed in production with "canceling statement due
+to statement timeout", on a cap nobody set for migrations.
+
+- Each file runs with **`statement_timeout = 0`**, set beside `lock_timeout` the
+  same way (`SET LOCAL` in a transactional file, a session `SET` undone by the
+  `RESET ALL` in a no-transaction one). `lock_timeout` still bounds the
+  dangerous part: waiting on locks the app needs.
+- **`migrations.statementTimeout`** (ms, default `0`) caps every file; a file's
+  `-- cosmo: statement-timeout <ms>` wins over it. The programmatic API takes
+  `statementTimeout`.
+
+**Shape hints.** Two errors a file's shape causes get a line naming the way out,
+after the statement's error and outcome:
+
+- `25001` (`CREATE INDEX CONCURRENTLY`, `VACUUM`, `REINDEX CONCURRENTLY`,
+  `ALTER SYSTEM` … "cannot run inside a transaction block") in a transactional
+  file:
+  ``hint: this statement cannot run inside a transaction — put `-- cosmo: no-transaction` in the leading comment block of a file of its own``.
+- `55P04` ("unsafe use of new value"), an enum value used in the transaction
+  that added it:
+  `hint: an enum value cannot be used in the transaction that
+  adds it — move its first use into a later migration file`.
 
 ### `cosmo migrate`
 
@@ -534,8 +585,9 @@ subscriptionSetup({
   The name is configurable; the collision is the user's to resolve.
 - **Dollar quotes with tags containing `$`** and `$1`-style placeholders inside
   function bodies: the splitter treats `$…$` only as a dollar-quote opener when
-  the tag matches `[A-Za-z_][A-Za-z0-9_]*` or is empty; a bare `$1` is ordinary
-  text.
+  the tag follows Postgres's rule — a letter or `_` (any non-ASCII character
+  counts as a letter, B410), then letters, digits and `_` — or is empty; a bare
+  `$1` is ordinary text.
 - **Very large files**: read whole; no streaming. Migration files are code.
 - **`--dry-run` with an unreachable database**: fails at connect (exit 3) — the
   plan needs the ledger. File validation errors are reported before that.

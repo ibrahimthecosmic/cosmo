@@ -47,6 +47,8 @@ import {
   runStatement,
   type SelfWriteContext,
   type SelfWriteImages,
+  spanDeadline,
+  timedOut,
 } from './execute.ts';
 import {
   type Compiled,
@@ -991,8 +993,15 @@ export function buildModelClient(
         ? compileCreate(ctx, model, base)
         : compileUpdate(ctx, model, base);
     return queryPromise(
-      async (sql?: Sql, adopted?: SelfWriteContext, signal?: AbortSignal) => {
+      async (sql?: Sql, adopted?: SelfWriteContext, given?: AbortSignal) => {
         const selfWrite = sql === undefined ? core.selfWrite : adopted;
+        // `queryTimeout` covers the whole streamed write (B407): the COPY
+        // waits on the app's source, which no statement deadline sees. A
+        // caller's own signal replaces it, as it does a statement's.
+        const whole = given === undefined
+          ? spanDeadline(core, op(verb, base))
+          : undefined;
+        const signal = given ?? whole?.signal;
         const body = async (on: Sql) => {
           const written = await executeSingular(
             core,
@@ -1033,13 +1042,20 @@ export function buildModelClient(
           );
           return { row: rows[0], images: written.images };
         };
-        const result = sql !== undefined || core.transaction === true
-          ? await body(sql ?? core.sql)
-          : await (core.sql.begin((tx) =>
-            body(tx as unknown as Sql)
-          ) as Promise<Awaited<ReturnType<typeof body>>>).catch((error) => {
-            throw mapError(core.schema, error);
-          });
+        let result: Awaited<ReturnType<typeof body>>;
+        try {
+          result = sql !== undefined || core.transaction === true
+            ? await body(sql ?? core.sql)
+            : await (core.sql.begin((tx) =>
+              body(tx as unknown as Sql)
+            ) as Promise<Awaited<ReturnType<typeof body>>>).catch((error) => {
+              throw mapError(core.schema, error);
+            });
+        } catch (error) {
+          throw timedOut(error);
+        } finally {
+          whole?.clear();
+        }
         selfWrite?.push(result.images);
         return result.row;
       },
@@ -1069,9 +1085,18 @@ export function buildModelClient(
       signal,
     );
     try {
-      await copyBytes(on, temp, source, `${model.key}.${verb}: data.${prop}`);
+      await copyBytes(
+        on,
+        temp,
+        source,
+        `${model.key}.${verb}: data.${prop}`,
+        signal,
+      );
     } catch (error) {
-      throw mapError(core.schema, error, op(verb));
+      // An abort is the signal's own reason, as a statement's is.
+      throw signal?.aborted === true && error === signal.reason
+        ? error
+        : mapError(core.schema, error, op(verb));
     }
     const match = model.meta.primaryKey.map((key) =>
       on`${ident(on, columnOf(model, key).column)} = ${
