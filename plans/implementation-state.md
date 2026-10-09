@@ -62,8 +62,11 @@ The 1.0 exit rule discussed with the user: release after two rounds in a row
 whose findings could all ship as a 1.x patch or minor — rounds 18 to 24 could
 not (round 24 adds a read error where values came back wrong, B396, and
 reclassifies a pass-through error, B399). `main` calls itself `0.17.0-dev`
-(B363). The backlog is empty: the next session runs the twenty-fifth assessment
-round.
+(B363). The twenty-fifth round (LazyBytes attacked, values JS and Postgres
+disagree on, the migration pipeline fuzzed; B404–B412) is filed in
+`plans/backlog.md`, decided (the section's **Decided** paragraph gives the build
+order), and is next: build all nine in one pass on one branch. B408 needs the
+user's OK to push a driver fork tag; ask at the start.
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to
