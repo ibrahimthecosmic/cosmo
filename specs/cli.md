@@ -785,7 +785,11 @@ like any durable slot.
   versions and says to upgrade, and `pull` will not write it back down — that
   drops what the newer release recorded — unless `--force`. One part of the
   cache is covered by `docs/compatibility.md`: a later cosmo reads the relation
-  names an earlier one recorded, since `pull` keeps them.
+  names an earlier one recorded, since `pull` keeps them. A `bytea` column also
+  records its `attstorage` letter (`storage`, B403): an optional field, so the
+  version stays 3, and `generate` warns from it when a `LazyBytes` column is not
+  `STORAGE EXTERNAL` (`lazy-bytes.md`). A cache written before it has no
+  `storage`, and the warning waits for the next `pull`.
 - Emitted files must pass `deno task check` + `deno fmt --check` untouched — the
   JSON ones too, whose layout is the one `deno fmt` keeps (`src/cli/json.ts`),
   so a project that formats its tree never sees generated files move. The M1

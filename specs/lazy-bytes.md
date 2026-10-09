@@ -30,7 +30,7 @@ objects").
 
 ```ts
 export type LazyBytesTag = { __lazyBytes: true };
-export type LazyBytes = BytesHandle & LazyBytesTag;
+export type LazyBytes = Bytes & LazyBytesTag; // read as BytesHandle, via Unwrap
 
 export interface BytesHandle {
   /** The value's length in bytes, from the read. */
@@ -46,7 +46,10 @@ export interface BytesHandle {
 }
 ```
 
-Declared on the entry model over a pulled `bytea` column, the `Hidden` move:
+`LazyBytes` intersects `Bytes`, so the entry model's override stays assignable
+to the pulled base's `Bytes` column; `Unwrap` reads the tag as `BytesHandle`, as
+it reads a codec's tag as the codec's type. Declared on the entry model over a
+pulled `bytea` column, the `Hidden` move:
 
 ```ts
 export interface Upload extends UploadsBase {

@@ -15,7 +15,8 @@ error messages read, a memory-starved host, and every Postgres type; then the
 twenty-third's (B379–B394): randomized aggregates and concurrency, injection
 fuzz, DDL under a warm app, sharing the database, a year compressed, an agent
 writing the app, and the suite mutated; then the twenty-fourth's (B395–B402):
-randomized nested reads, one huge value, and randomized schema evolution.
+randomized nested reads, one huge value, and randomized schema evolution; and
+`LazyBytes` (B403), the large `bytea` it called for.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -100,6 +101,15 @@ backward page the same rows.
 
 ### Added
 
+- **`LazyBytes`** (B403, `specs/lazy-bytes.md`): tag a `bytea` column and a read
+  carries a `BytesHandle` in its place — the value's `size`, and `stream()`,
+  `slice()` and `bytes()` reading it in chunks, one statement each, pinned to
+  the row version the read saw (a changed row is `BytesChangedError`). `create`
+  and `update` take a `ReadableStream` or `AsyncIterable` of `Uint8Array` for
+  it, `COPY`ed in with flat client memory. Filters take `isNull` only. `pull`
+  records a `bytea` column's storage, and `generate` warns when a `LazyBytes`
+  column is not `STORAGE EXTERNAL`. `docs/postgres-types.md` "Large binary
+  values".
 - **Reason `result-too-large`** (B399): a result past what its transport carries
   — an include, or a live query's whole result, rides one `jsonb` value, which
   Postgres caps at 256 MB. The message names the way out: the awaited read,

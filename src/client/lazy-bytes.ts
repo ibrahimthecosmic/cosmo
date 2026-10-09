@@ -310,6 +310,7 @@ interface CopySink {
   end(): void;
   destroy(error?: Error): void;
   once(event: string, listener: (error?: Error) => void): void;
+  off(event: string, listener: (error?: Error) => void): void;
 }
 
 /** COPY `source`'s bytes into `table (n, b)` on `sql`, one row per line in
@@ -329,10 +330,17 @@ export async function copyBytes(
     }).writable();
   let failed: Error | undefined;
   sink.once('error', (error) => failed ??= error);
+  // Whichever comes first settles the wait, and takes the other listener
+  // with it: one left behind per drain would pile up over a long source.
   const drained = () =>
     new Promise<void>((resolve) => {
-      sink.once('drain', () => resolve());
-      sink.once('error', () => resolve());
+      const settle = () => {
+        sink.off('drain', settle);
+        sink.off('error', settle);
+        resolve();
+      };
+      sink.once('drain', settle);
+      sink.once('error', settle);
     });
   let n = 0;
   try {

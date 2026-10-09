@@ -112,10 +112,9 @@ let lazyWrites = 0;
  * (specs/lazy-bytes.md "Writes"). */
 function byteSources(
   model: RuntimeModel,
-  data: unknown,
+  data: Rec,
 ): [string, ByteSource][] {
-  if (typeof data !== 'object' || data === null) return [];
-  return Object.entries(data as Rec).filter((entry): entry is [
+  return Object.entries(data).filter((entry): entry is [
     string,
     ByteSource,
   ] => model.meta.columns[entry[0]]?.lazy === true && isByteSource(entry[1]));
@@ -1593,7 +1592,7 @@ export function buildModelClient(
 
     create: (raw: Rec) => {
       const query = scoped(intake(model, 'create', raw));
-      const streams = byteSources(model, query.data);
+      const streams = byteSources(model, query.data as Rec);
       if (streams.length > 0) return streamedWrite('create', query, streams);
       return singular(
         'create',
@@ -1603,7 +1602,7 @@ export function buildModelClient(
     },
     update: (raw: Rec) => {
       const query = scoped(intake(model, 'update', raw));
-      const streams = byteSources(model, query.data);
+      const streams = byteSources(model, query.data as Rec);
       if (streams.length > 0) return streamedWrite('update', query, streams);
       return singular(
         'update',

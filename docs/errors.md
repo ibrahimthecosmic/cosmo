@@ -33,6 +33,7 @@ CosmoError
 ├── NotFoundError              a singular mutation, or a `connect`, matched no row
 ├── SchemaMismatchError        `$verify()` found the database and the artifact disagreeing
 ├── QueryTimeoutError          a statement outlived `queryTimeout` and was cancelled
+├── BytesChangedError          a `LazyBytes` handle's row changed since the read
 └── DatabaseError              a driver error cosmo mapped; `code` is the SQLSTATE
     ├── UniqueViolationError   23505
     ├── ForeignKeyError        23503, or 23001 for an `ON DELETE RESTRICT` key

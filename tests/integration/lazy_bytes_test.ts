@@ -6,7 +6,12 @@ import { test } from '../runtime.ts';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { BytesChangedError, CosmoError, createClient } from '../../src/mod.ts';
+import {
+  BytesChangedError,
+  CosmoError,
+  createClient,
+  NotFoundError,
+} from '../../src/mod.ts';
 import {
   assert,
   CACHE_OPTIONS,
@@ -37,7 +42,55 @@ create table uploads (
 alter table uploads alter column picture set storage external;
 alter table uploads replica identity full;
 insert into owners (name) values ('o');
+-- Where generate refuses the tag.
+create view upload_pictures as select id, picture from uploads;
+create table loose_blobs (b bytea);
+create table keyed_blobs (k bytea primary key);
+create table docs (id serial primary key);
+create table docs_i18n (
+  doc_id int not null references docs (id) on delete cascade,
+  lang text not null,
+  body bytea not null,
+  primary key (doc_id, lang)
+);
 `;
+
+/** Entries `generate` refuses, each with the refusal's words. */
+const REFUSED: [string, string, string][] = [
+  [
+    'a column that is not bytea',
+    `export interface Upload extends UploadsBase { name: LazyBytes }
+export type Models = { upload: ModelEntry<Upload> };`,
+    "upload.name: LazyBytes needs a bytea column, got 'text'",
+  ],
+  [
+    'a view',
+    `export interface UploadPicture extends UploadPicturesBase {
+  picture: Nullable<LazyBytes>;
+}
+export type Models = { uploadPicture: ModelEntry<UploadPicture> };`,
+    'uploadPicture.picture: LazyBytes needs a table',
+  ],
+  [
+    'a table with no primary key',
+    `export interface LooseBlob extends LooseBlobsBase { b: Nullable<LazyBytes> }
+export type Models = { looseBlob: ModelEntry<LooseBlob> };`,
+    'looseBlob.b: LazyBytes needs a primary key on public.loose_blobs',
+  ],
+  [
+    'the primary-key column',
+    `export interface KeyedBlob extends KeyedBlobsBase { k: PKey<LazyBytes> }
+export type Models = { keyedBlob: ModelEntry<KeyedBlob> };`,
+    'keyedBlob.k: LazyBytes cannot mark a primary-key column',
+  ],
+  [
+    'a translated column',
+    `export interface Doc extends DocsBase { body: LazyBytes }
+export type DocI18n = I18nTable<Doc, 'body', 'docId'>;
+export type Models = { doc: ModelEntry<Doc, DocI18n> };`,
+    'doc.body: LazyBytes cannot mark a translated column',
+  ],
+];
 
 const entry = (importSource: string) => `
 import type { LazyBytes, ModelEntry, Nullable } from '${importSource}';
@@ -158,6 +211,32 @@ test('LazyBytes: a bytea read as a handle, streamed (B403)', async (t) => {
         assertSame(metadata.models.upload.columns.picture.lazy, true, 'lazy');
       });
 
+      await t.step(
+        'generate refuses it where a handle cannot read',
+        async () => {
+          for (const [what, body, words] of REFUSED) {
+            writeFileSync(
+              join(dir, 'models.ts'),
+              `import type { I18nTable, LazyBytes, ModelEntry, Nullable, PKey } from '${importSource}';
+import type {
+  DocsBase,
+  KeyedBlobsBase,
+  LooseBlobsBase,
+  UploadPicturesBase,
+  UploadsBase,
+} from './models.base.ts';
+${body}
+`,
+            );
+            const refused = await runCli(['generate', ...flags]);
+            assert(
+              refused.code === 4 && refused.err.includes(words),
+              `${what}: ${refused.code} ${refused.err}`,
+            );
+          }
+        },
+      );
+
       const picture = pattern(3 * MB + 5);
       let id = 0;
       await t.step(
@@ -232,13 +311,17 @@ test('LazyBytes: a bytea read as a handle, streamed (B403)', async (t) => {
 
       await t.step('a handle is not data', async () => {
         const row = await client.upload.findOne({ where: { id } });
-        const error = await thrown(async () => JSON.stringify(row));
+        const error = await thrown(() =>
+          Promise.resolve().then(() => JSON.stringify(row))
+        );
         assert(
           error instanceof CosmoError && error.reason === 'invalid-query' &&
             error.message.includes('upload.picture is a BytesHandle'),
           `toJSON: ${error}`,
         );
-        const bad = await thrown(async () => row.picture.stream({ chunk: 0 }));
+        const bad = await thrown(() =>
+          Promise.resolve().then(() => row.picture.stream({ chunk: 0 }))
+        );
         assert(bad instanceof CosmoError, `a bad chunk: ${bad}`);
       });
 
@@ -312,6 +395,33 @@ test('LazyBytes: a bytea read as a handle, streamed (B403)', async (t) => {
           });
           same(await row.picture.bytes(), picture, 'inside a transaction');
         });
+        // In a batch: its handle reads on the pool once the batch is done.
+        const [batched] = await client.$transaction([
+          client.upload.update({
+            where: { id: created.id },
+            data: { thumb: streamOf(picture, 4096) },
+            select: { thumb: true },
+          }),
+        ]);
+        same(await batched.thumb.bytes(), picture, 'in a batch');
+        // An update that matches no row is the NotFoundError an update
+        // raises, and leaves the source unread.
+        let pulled = false;
+        const missing = await thrown(() =>
+          client.upload.update({
+            where: { id: 2_000_000 },
+            data: {
+              picture: (async function* () {
+                pulled = true;
+                yield new Uint8Array(1);
+              })(),
+            },
+          })
+        );
+        assert(
+          missing instanceof NotFoundError && !pulled,
+          `no row: ${missing}`,
+        );
         // A source that fails writes nothing.
         const before =
           (await admin`select count(*)::int from uploads`)[0].count;

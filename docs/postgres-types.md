@@ -698,6 +698,82 @@ memory at once, tag the column `LazyBytes`: a read carries a handle that streams
 the bytes in chunks ([Large binary values](#large-binary-values-lazybytes)). For
 text, read it in parts with a `$sql` column of `substring(…)`.
 
+## Large binary values: `LazyBytes`
+
+The contract is [`specs/lazy-bytes.md`](../specs/lazy-bytes.md). Tag a pulled
+`bytea` column `LazyBytes` on the entry model and a read never carries its
+value. The row holds a `BytesHandle` instead: the value's `size`, and its bytes
+read on demand in chunks, one statement each. That holds for every read: a
+default row, a `select`, an include, `stream: true`, a live query, and the row a
+write returns.
+
+<!-- docs-check: no-run -->
+
+```ts
+import type { LazyBytes } from 'cosmo';
+import { BytesChangedError } from 'cosmo';
+
+interface Upload {
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+  picture: LazyBytes;
+  thumbnail: Nullable<LazyBytes>; // reads `BytesHandle | null`
+}
+
+declare const files: Client<{ upload: ModelEntry<Upload> }>;
+declare const body: ReadableStream<Uint8Array>; // a request body, a file
+
+const row = await files.upload.findOne({ where: { id: 1 } });
+if (row !== null) {
+  row.picture.size; // bytes, from the read; nothing else was fetched
+  const head = await row.picture.slice(0, 16); // [start, end), clamped
+  const whole = await row.picture.bytes();
+  // Pull-driven: a chunk is read when the consumer asks for one.
+  const chunks = row.picture.stream({ chunk: 4 * 1024 * 1024 });
+  void [head, whole, chunks];
+}
+
+// A write takes a Uint8Array, or streams one in with flat client memory.
+await files.upload.create({ data: { name: 'scan', picture: body } });
+
+try {
+  await row?.picture.bytes();
+} catch (error) {
+  if (error instanceof BytesChangedError) {
+    // the row was updated or deleted since the read: read it again
+  }
+}
+
+// Filters take `isNull` only; the column never orders, groups or aggregates.
+await files.upload.findMany({ where: { thumbnail: { isNull: false } } });
+await files.upload.findMany({
+  // @ts-expect-error no value to compare
+  orderBy: { picture: 'asc' },
+});
+```
+
+- **One row version.** The read pins the row version it saw (`xmin`). A chunk
+  read after the row has changed raises `BytesChangedError` (`model`, `prop`)
+  rather than returning bytes from two versions. Any update of the row counts,
+  even one that left this column alone.
+- **Inside a `$transaction`** the handle reads on the transaction's connection
+  and snapshot. It closes when the transaction ends, and a read after that is a
+  `CosmoError` (`invalid-state`). A read routed to a replica reads its chunks
+  from that replica.
+- **A handle is not data.** `JSON.stringify` of a row holding one throws a
+  `CosmoError` (`invalid-query`) naming the field. Read the bytes first, or
+  leave the column out of the `select`.
+- **Writes** take a `Uint8Array` anywhere, as any `bytea` column does. A
+  `ReadableStream<Uint8Array>` or an `AsyncIterable<Uint8Array>` is taken by a
+  top-level `create` or `update`, which writes the row and then `COPY`s the
+  bytes in, all in one transaction. `createMany`, `upsert` and nested writes
+  refuse a stream by name. The server's 1 GB field limit still applies.
+- **Storage.** Chunked reads are cheap only on uncompressed out-of-line storage.
+  `generate` warns when a `LazyBytes` column is not `STORAGE EXTERNAL` and names
+  the `ALTER TABLE … ALTER COLUMN … SET STORAGE EXTERNAL` that fixes it for new
+  writes. `generate` refuses the tag on anything but a `bytea` column of a table
+  with a primary key, on a primary-key column, and on a translated column.
+
 ## What this doesn't cover
 
 Types with no family of their own — `citext`, `ltree`, `hstore`, `inet`,

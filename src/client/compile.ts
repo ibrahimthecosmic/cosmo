@@ -2568,9 +2568,9 @@ function windowFirst(
     joinFragments(
       ctx,
       [
+        // Only `$raw` windows first, and its LazyBytes descriptors look
+        // xmin up by key (`lazyExpr`): its source rows have none.
         sql`${root}.*`,
-        // A LazyBytes descriptor names the row's xmin, which `*` omits.
-        ...(scope.xmin === true ? [sql`${root}.xmin`] : []),
         ...order.map((item, index) => sql`${item.expr} as ${aliases[index]}`),
       ],
       ', ',

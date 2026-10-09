@@ -1229,4 +1229,18 @@ test('read: a distinct cursor walks the deduplicated rows (B398)', () => {
       bare.includes(' order by "t'),
     `bare probe: ${bare}`,
   );
+  // A filtered one: the probe's dedup reads the filtered rows.
+  const filtered = render(
+    compileLiveCursor(ctx(), model('user'), {
+      ...query,
+      where: { active: true },
+      orderBy: { id: 'asc' },
+      take: 2,
+    }).statement,
+  ).text;
+  assert(
+    /from "public"\."users" as "t\d+" where "t\d+"\."active" = \$\d+ order by "t\d+"\."name"/
+      .test(filtered),
+    `filtered probe: ${filtered}`,
+  );
 });

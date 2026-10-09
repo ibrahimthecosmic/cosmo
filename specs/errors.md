@@ -81,6 +81,8 @@ CosmoError                       every deliberate cosmo failure (unchanged)
 │     differences                disagrees with the artifact (metadata.md)
 ├── QueryTimeoutError            a statement outlived the client's `queryTimeout`
 │     timeoutMs                  and was cancelled (cancellation.md, B196)
+├── BytesChangedError            a `LazyBytes` handle's chunk found its row changed
+│     model, prop                since the read (lazy-bytes.md, B403)
 └── DatabaseError                a PostgresError cosmo mapped
       code, model?, verb?, schema?, table?, constraint?, cause
       ├── UniqueViolationError   23505   columns, props, group?, primaryKey

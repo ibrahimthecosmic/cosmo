@@ -161,6 +161,10 @@ interface ModelHandle {
 
 /** The decode families a `Tenant` column can have — the same rule `pull`
  * tags by (emit.ts#tenantFamily). */
+/** The kinds whose rows a `LazyBytes` handle reads back by key and
+ * `xmin`: a partitioned table's rows are its partitions'. */
+const ROW_TABLES = new Set(['table', 'partitionedTable']);
+
 /** `attstorage`'s letters, as `ALTER … SET STORAGE` spells them. */
 const STORAGE: Record<string, string> = {
   p: 'PLAIN',
@@ -634,7 +638,7 @@ class Extractor {
     if (meta.decode !== 'bytes') {
       refuse(`needs a bytea column, got '${meta.pgType}'`);
     }
-    if (cacheModel.kind !== 'table' && cacheModel.kind !== 'partitionedTable') {
+    if (!ROW_TABLES.has(cacheModel.kind)) {
       refuse(
         'needs a table — a handle reads its row back by primary key and xmin, which a view or materialized view has none of',
       );
