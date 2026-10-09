@@ -258,11 +258,12 @@ on Node and Deno — lives in [`examples/blog/`](examples/blog/README.md).
 
 ## CLI
 
-Five commands, driven by flags or a `cosmo.json` (`specs/cli.md`,
+Six commands, driven by flags or a `cosmo.json` (`specs/cli.md`,
 `specs/migrations.md`, `specs/seeding.md`). Run them through the local install —
 `pnpm exec cosmo`, or a package.json script. Not `npx cosmo` or
 `deno run npm:cosmo`: when the local install is missing, both reach for the npm
-registry, where the name `cosmo` is an unrelated package.
+registry, where the name `cosmo` is an unrelated package. `cosmo --help` lists
+the commands; `cosmo <command> --help` prints one command's options.
 
 ```sh
 # 1. Introspect the database → generated base interfaces + introspection cache
@@ -292,7 +293,7 @@ pnpm exec cosmo seed                      # the module cosmo.json#seed names
 pnpm exec cosmo seed dev/demo.ts          # or any module
 
 # 6. Many instances: one replication slot per database, fanned out over
-#    WebSocket to clients configured with subscribe.relay (docs/relay.md)
+#    WebSocket to clients configured with subscribe.relay (docs/relay/README.md)
 COSMO_RELAY_TOKEN=… pnpm exec cosmo relay --listen 0.0.0.0:7433 --token env:COSMO_RELAY_TOKEN
 
 # Deno: the same commands through the installed build, as a deno.json task
@@ -334,7 +335,9 @@ cosmo/
 ├── tests/           # type-level suite, unit SQL pins, e2e against Postgres (Deno + Node),
 │                   #   workers/ = the workerd smoke test
 ├── bench/           # the benchmark suite; README.md maps each group to the claim it measures
-└── CLAUDE.md        # working guide: toolchain, conventions, module map
+├── CLAUDE.md        # working guide: toolchain, conventions, module map
+├── CONTRIBUTING.md  # the gate a pull request passes
+└── SECURITY.md      # reporting a vulnerability privately
 ```
 
 The driver is our fork of
