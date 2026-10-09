@@ -7,13 +7,19 @@
 import { test } from '../runtime.ts';
 import { assert, assertEq } from './util.ts';
 import {
+  base64Decoder,
+  base64Loop,
+  checkCarriers,
   decoderFor,
   decodeRow,
+  decodeRows,
   hasCustoms,
+  listDecoder,
+  nativeExpectation,
   type RowPlan,
   runCustoms,
 } from '../../src/client/decode.ts';
-import { CosmoError } from '../../src/client/errors.ts';
+import { CosmoError, SchemaDriftError } from '../../src/client/errors.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -308,4 +314,196 @@ test('decode: the number family takes an int8 string and names anything else', (
   // Element-wise through a scalar list, the same guard.
   const list = decoderFor('scalarList:number', 'json', label)!;
   assertEq(list(['1', 2]), [1, 2], 'int8[] elements are taken too');
+});
+
+test('bytea over JSON decodes into one buffer, line breaks and all (B395)', () => {
+  // Postgres's base64, wrapped every 76 characters, of a value whose bytes
+  // cover every octet: 3 MB, so a per-byte JS array would show.
+  const size = 3 * 1024 * 1024 + 1;
+  const bytes = new Uint8Array(size);
+  for (let at = 0; at < size; at++) bytes[at] = (at * 7) % 256;
+  let binary = '';
+  for (let at = 0; at < size; at += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(at, at + 8192));
+  }
+  const wrapped = btoa(binary).replace(/(.{76})/g, '$1\n');
+  const same = (got: Uint8Array, what: string) => {
+    assert(got.length === size, `${what}: ${got.length} bytes`);
+    let equal = true;
+    for (let at = 0; at < size; at++) equal &&= got[at] === bytes[at];
+    assert(equal, `${what}: the stored bytes`);
+  };
+  same(decoderFor('bytes', 'json', 'doc.b')!(wrapped) as Uint8Array, 'plan');
+  // The fallback where the host lacks `fromBase64` (workerd, older hosts).
+  const fallback = base64Decoder({});
+  assert(fallback === base64Loop, 'no fromBase64: the loop');
+  same(fallback(wrapped), 'loop');
+  assertEq([...base64Loop('')], [], 'an empty value');
+  // A host's own, called on the host.
+  const host = {
+    fromBase64(this: unknown, value: string) {
+      assert(this === host, 'called on its host');
+      return new Uint8Array([value.length]);
+    },
+  };
+  assertEq([...base64Decoder(host)('AAAA')], [4], 'the host decoder');
+});
+
+test('read drift: a result column of another carrier is refused (B396)', () => {
+  const site = (prop: string) => ({
+    model: 'item',
+    prop,
+    column: prop,
+    pgType: 'boolean',
+  });
+  const plan: RowPlan = {
+    props: {
+      active: {
+        kind: 'value',
+        alias: 'active',
+        decode: undefined,
+        expect: nativeExpectation('boolean', site('active')),
+      },
+      tags: {
+        kind: 'value',
+        alias: 'tags',
+        decode: undefined,
+        expect: nativeExpectation('scalarList:enum:mood', site('tags')),
+      },
+      n: {
+        kind: 'value',
+        alias: 'n',
+        decode: undefined,
+        expect: nativeExpectation('number', site('n')),
+      },
+      plain: { kind: 'value', alias: 'plain', decode: undefined },
+    },
+    customs: [],
+    internals: [],
+  };
+  assertEq(
+    nativeExpectation('date', site('d')),
+    undefined,
+    'a family read through a cast is not judged',
+  );
+  const result = (types: number[]) => {
+    const rows: Rec[] = [{ active: true, tags: ['calm'], n: 1, plain: 1 }];
+    Object.defineProperty(rows, 'statement', {
+      value: {
+        columns: ['active', 'tags', 'n', 'plain'].map((name, at) => ({
+          name,
+          type: types[at],
+        })),
+      },
+    });
+    return rows;
+  };
+  const refusal = (rows: Rec[]) => {
+    try {
+      decodeRows(plan, rows);
+    } catch (error) {
+      assert(error instanceof SchemaDriftError, 'a SchemaDriftError');
+      return [error.prop, error.message.match(/sent ([^—]+) —/)?.[1]];
+    }
+    return undefined;
+  };
+  // An enum list's OID is no built-in one; int8 is a number family's.
+  const fine = result([16, 99999, 20, 25]);
+  assertEq(decodeRows(plan, fine)[0].active, true, 'the carriers it takes');
+  // Checked once per statement: a moved description is not looked at again.
+  (fine as unknown as { statement: { columns: { type: number }[] } })
+    .statement.columns[0].type = 25;
+  assertEq(refusal(fine), undefined, 'once per statement');
+  assertEq(refusal(result([25, 99999, 20, 25])), ['active', 'text'], 'text');
+  assertEq(
+    refusal(result([1000, 99999, 20, 25])),
+    ['active', 'boolean[]'],
+    'a list where a scalar was',
+  );
+  assertEq(
+    refusal(result([16, 25, 20, 25])),
+    ['tags', 'text'],
+    'a scalar where a list was',
+  );
+  assertEq(
+    refusal(result([16, 1000, 20, 25])),
+    ['tags', 'boolean[]'],
+    'a list of another carrier',
+  );
+  assertEq(refusal(result([16, 99999, 25, 25])), ['n', 'text'], 'a number');
+  // No description (a hand-built row set): nothing to judge.
+  checkCarriers(plan, [{}]);
+  const empty = [] as Rec[];
+  Object.defineProperty(empty, 'statement', { value: { columns: null } });
+  checkCarriers(plan, empty);
+});
+
+test('read drift: the JSON transport judges the value (B396)', () => {
+  const site = { model: 'item', prop: 'p', column: 'p', pgType: 'x' };
+  const refuses = (decode: (value: unknown) => unknown, value: unknown) => {
+    try {
+      decode(value);
+    } catch (error) {
+      assert(error instanceof SchemaDriftError, 'a SchemaDriftError');
+      return error.message.match(/sent (.+) — re-run/)?.[1];
+    }
+    return 'read';
+  };
+  const bool = decoderFor('boolean', 'json', 'item.p', false, site)!;
+  assertEq(bool(false), false, 'a boolean');
+  assertEq(refuses(bool, 'false'), 'the string "false"', 'a string');
+  const text = decoderFor('string', 'json', 'item.p', false, site)!;
+  assertEq(text('x'), 'x', 'a string');
+  assertEq(refuses(text, true), 'a boolean', 'a boolean');
+  assertEq(refuses(text, {}), 'a object', 'an object');
+  for (const family of ['uuid', 'interval', 'time', 'enum:mood'] as const) {
+    assertEq(
+      refuses(decoderFor(family, 'json', 'item.p', false, site)!, 1),
+      'a number',
+      family,
+    );
+  }
+  assertEq(
+    decoderFor('json', 'json', 'item.p', false, site),
+    undefined,
+    'a document may be anything',
+  );
+  assertEq(decoderFor('string', 'native', 'item.p'), undefined, 'native');
+  // A list that arrives as a scalar, with and without a site.
+  const list = decoderFor('scalarList:string', 'json', 'item.p', false, site)!;
+  assertEq(list(['a']), ['a'], 'a list');
+  assertEq(refuses(list, 'a'), 'the string "a"', 'a scalar');
+  assertEq(refuses(list, [1]), 'a number', 'an element');
+  assertEq(refuses(list, [null]), 'read', 'a null element');
+  const bare = listDecoder((value) => value, 'agg.x')!;
+  let caught: unknown;
+  try {
+    bare(null);
+    bare([[1]]);
+    bare({});
+  } catch (error) {
+    caught = error;
+  }
+  assert(
+    caught instanceof CosmoError && !(caught instanceof SchemaDriftError) &&
+      caught.message.includes('agg.x decodes as a list'),
+    'no site: the decode error',
+  );
+  // bigint: a fraction or a word, with and without a site.
+  const big = decoderFor('bigint', 'json', 'item.p', false, site)!;
+  assertEq(big('7'), 7n, 'an integer');
+  assertEq(refuses(big, '7.5'), 'the string "7.5"', 'a fraction');
+  const agg = decoderFor('bigint', 'json', '_sum')!;
+  let raised: unknown;
+  try {
+    agg('x');
+  } catch (error) {
+    raised = error;
+  }
+  assert(
+    raised instanceof CosmoError && !(raised instanceof SchemaDriftError),
+    'no site: the decode error',
+  );
+  assertEq(refuses(text, [1]), 'an array', 'an array');
+  assertEq(refuses(bool, undefined), 'no value', 'no value');
 });

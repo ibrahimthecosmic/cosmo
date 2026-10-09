@@ -482,6 +482,7 @@ comes from a short, closed set:
 | `'unexpected-value'` | a value received in the wrong shape: from the database, or from a custom resolver      |
 | `'limit'`            | a protocol or safety limit: too many bind parameters, too many relation values         |
 | `'live-stream'`      | the live-query stream, replication or relay, failed or was lost                        |
+| `'result-too-large'` | a result past jsonb's 256 MB cap: an include, or a live query's whole result           |
 | `'internal'`         | cosmo's own invariant broke: a bug to report                                           |
 
 A subclass (`NotFoundError`, `DatabaseError`, …) is its own answer, and its

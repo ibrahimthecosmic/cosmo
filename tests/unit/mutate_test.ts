@@ -15,6 +15,7 @@ import {
   schemaFor,
 } from './util.ts';
 import {
+  BATCH_TEXT_BUDGET,
   compileCreate,
   compileCreateMany,
   compileDelete,
@@ -28,6 +29,7 @@ import {
   createManyChunks,
   PARAM_CEILING,
   PER_ROW_CHUNK,
+  textWeight,
 } from '../../src/client/mutate.ts';
 import { JsonNull } from '../../src/client/json-null.ts';
 
@@ -416,7 +418,7 @@ test('mutate: a batch value is checked as a single create checks it', () => {
   );
 });
 
-test('mutate: createManyChunks splits per-row elements, never batch ones', () => {
+test('mutate: createManyChunks splits per-row elements, batch ones by size only', () => {
   const sizes = (data: Record<string, unknown>[]) =>
     createManyChunks(model('user'), data).map((chunk) => chunk.length);
   const nested = {
@@ -425,7 +427,11 @@ test('mutate: createManyChunks splits per-row elements, never batch ones', () =>
   };
   const flat = { email: 'f@x.com', name: 'F' };
   assertEq(sizes([]), [0], 'empty');
-  assertEq(sizes(Array(50_000).fill(flat)), [50_000], 'batch never splits');
+  assertEq(
+    sizes(Array(50_000).fill(flat)),
+    [50_000],
+    'a row count never splits a batch',
+  );
   assertEq(
     sizes(Array(PER_ROW_CHUNK * 2 + 1).fill(nested)),
     [PER_ROW_CHUNK, PER_ROW_CHUNK, 1],
@@ -1162,5 +1168,30 @@ test('mutate: JsonNull writes the JSON document null, and nothing else (B360)', 
       }),
     'cosmo: `data.profile.a[0]`: JsonNull is a whole document — inside one, the JSON null is a plain null',
     'inside a document',
+  );
+});
+
+test('mutate: createManyChunks splits a batch column by its text (B402)', () => {
+  const sizes = (data: Record<string, unknown>[]) =>
+    createManyChunks(model('user'), data).map((chunk) => chunk.length);
+  // Three values of a third of the budget and more: two to a slice.
+  const big = { email: 'b@x.com', name: 'x'.repeat(BATCH_TEXT_BUDGET / 3) };
+  assertEq(sizes([big, big, big, big, big]), [2, 2, 1], 'by one column');
+  // Spread over two columns, each stays under: one slice.
+  const half = { email: 'x'.repeat(BATCH_TEXT_BUDGET / 3), name: 'n' };
+  assertEq(sizes([big, half, big, half]), [4], 'per column, not per row');
+  // A value past the budget alone still runs, in a slice of its own.
+  const huge = { email: 'h@x.com', name: 'x'.repeat(BATCH_TEXT_BUDGET) };
+  assertEq(sizes([huge, huge]), [1, 1], 'one alone');
+  // The estimate: quoted text, hex bytes, a document by its leaves.
+  assertEq(textWeight('abc'), 6, 'a string');
+  assertEq(textWeight(new Uint8Array(10)), 25, 'bytes as hex');
+  assertEq(textWeight(null), 40, 'a scalar');
+  assertEq(textWeight(new Date(0)), 40, 'a date');
+  // [1] walks as { 0: 1 }: 3 + (1 + 4 + 40).
+  assertEq(
+    textWeight({ k: 'ab', l: [1] }),
+    3 + (1 + 4 + 5) + (1 + 4 + 48),
+    'a document',
   );
 });

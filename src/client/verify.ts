@@ -174,6 +174,77 @@ function unqualify(type: string): string {
   return type.replace(/^(?:"[^"]*"|[^". (]+)\./, '');
 }
 
+/** A type whose modifier only bounds what it holds, as `format_type`
+ * spells it: the family and its bound. `text` is an unbounded `varchar`;
+ * an unconstrained `numeric` or a time without a precision is unbounded
+ * too. Undefined for any other type — `char(n)` and `bit(n)` among them,
+ * whose width changes padding, so any change to them is one. */
+interface Bounded {
+  family: string;
+  /** varchar / bit varying: the length; time: the precision (6 bare). */
+  size?: number;
+  /** numeric: precision and scale, both undefined when unconstrained. */
+  digits?: [number, number];
+}
+
+const VARYING = /^(character varying|bit varying)(?:\((\d+)\))?$/;
+const NUMERIC = /^numeric(?:\((\d+)(?:,(\d+))?\))?$/;
+const TIMES = /^(timestamp|time)(?:\((\d)\))? (with|without) time zone$/;
+const INTERVAL =
+  /^interval((?: (?:year|month|day|hour|minute|second)(?: to (?:month|hour|minute|second))?)?)(?:\((\d)\))?$/;
+
+function bounded(type: string): Bounded | undefined {
+  if (type === 'text') return { family: 'character varying' };
+  let match = VARYING.exec(type);
+  if (match !== null) {
+    return match[2] === undefined
+      ? { family: match[1] }
+      : { family: match[1], size: Number(match[2]) };
+  }
+  match = NUMERIC.exec(type);
+  if (match !== null) {
+    return match[1] === undefined ? { family: 'numeric' } : {
+      family: 'numeric',
+      digits: [Number(match[1]), Number(match[2] ?? 0)],
+    };
+  }
+  match = TIMES.exec(type) ?? INTERVAL.exec(type);
+  if (match === null) return undefined;
+  // TIMES has three groups, INTERVAL two; the precision is the second.
+  const family = match.length === 4
+    ? `${match[1]} ${match[3]} time zone`
+    : `interval${match[1]}`;
+  return { family, size: match[2] === undefined ? 6 : Number(match[2]) };
+}
+
+/** Whether the database's type only widens the artifact's (B400): the same
+ * family, and a bound that holds every value the old one did — a longer or
+ * unbounded `varchar` (`text` included), more `numeric` digits on both
+ * sides of the point or none at all, more time precision. An old build
+ * reads and writes exactly as before across one, so it is no mismatch;
+ * under `verifySchema` it held every pod of the previous build shut through
+ * a rolling deploy of a routine widening migration. A narrowing is one: the
+ * old build's writes start failing. Arrays compare element-wise. */
+export function widens(expected: string, actual: string): boolean {
+  const dims = /(\[\])*$/;
+  const suffix = dims.exec(expected)![0];
+  if (dims.exec(actual)![0] !== suffix) return false;
+  const was = bounded(expected.slice(0, expected.length - suffix.length));
+  const now = bounded(actual.slice(0, actual.length - suffix.length));
+  if (was === undefined || now === undefined || was.family !== now.family) {
+    return false;
+  }
+  if (was.family === 'numeric') {
+    if (now.digits === undefined) return true;
+    if (was.digits === undefined) return false;
+    const [p0, s0] = was.digits;
+    const [p1, s1] = now.digits;
+    return p1 >= p0 && s1 >= s0 && p1 - s1 >= p0 - s0;
+  }
+  if (now.size === undefined) return true;
+  return was.size !== undefined && now.size >= was.size;
+}
+
 /** Every difference between what the artifact declares and what the catalog
  * rows report, in artifact order. Pure — the statement is the caller's. */
 export function diff(
@@ -255,7 +326,9 @@ export function diff(
             `${at} allows NULL in the database, but the artifact says it never is (${column.declared}) — re-run \`cosmo pull\` and \`cosmo generate\``,
         });
       }
-      if (sameType(column.pgType, actual)) continue;
+      if (sameType(column.pgType, actual) || widens(column.pgType, actual)) {
+        continue;
+      }
       differences.push({
         kind: 'type',
         model: expected.model,

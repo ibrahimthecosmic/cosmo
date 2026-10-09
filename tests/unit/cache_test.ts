@@ -558,9 +558,10 @@ test('cache: list length shares an entry; take sign, page one and pageSize zero 
   const forward = dispatched(
     through(cache, 'user.findMany', cursor(7), findMany(cursor(7))).statement,
   );
-  // The anchor subquery binds the cursor first; the limit is last.
-  assert(forward.text.endsWith('limit $2'), `forward walk: ${forward.text}`);
-  assertEq(forward.params, [1, 7], 'the cursor, then |take|');
+  // The anchor subquery binds the cursor first, then the anchor's
+  // existence (B397); the limit is last.
+  assert(forward.text.endsWith('limit $3'), `forward walk: ${forward.text}`);
+  assertEq(forward.params, [1, 1, 7], 'the cursor twice, then |take|');
   const backward = dispatched(
     through(cache, 'user.findMany', cursor(-7), findMany(cursor(-7))).statement,
   );

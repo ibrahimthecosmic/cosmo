@@ -679,6 +679,25 @@ over-long string or bit string raises a `DataError` (`22001`, `22026`), and
 an include, a mutation's returned row or a live query: Postgres's own
 `to_jsonb(-0::float8)` is `0`.
 
+## Large values
+
+One value of any size Postgres stores reads and writes through cosmo, up to the
+ceilings below. They are the runtime's and the transport's, not cosmo's:
+
+| Where                                      | Ceiling                                       | Past it                                                    |
+| ------------------------------------------ | --------------------------------------------- | ---------------------------------------------------------- |
+| a field on the server (`text`, `bytea`, …) | 1 GB                                          | the server refuses the write                               |
+| an include, or a live query's whole result | 256 MB as JSON (one `jsonb` value)            | `CosmoError`, reason `result-too-large`                    |
+| one value read into JavaScript             | ~512 MiB of text; a `bytea` ~256 MiB (as hex) | `CosmoError`, reason `limit`, naming the candidate columns |
+| `createMany`, one column's values together | none: split into statements of 64 MiB         | — (one transaction, still atomic)                          |
+
+Top-level columns of an awaited read ride the native transport and stop only at
+JavaScript's own limit; the same values nested in an include, or in any live
+query, ride `jsonb` and stop at its cap. For a `bytea` too large to hold in
+memory at once, tag the column `LazyBytes`: a read carries a handle that streams
+the bytes in chunks ([Large binary values](#large-binary-values-lazybytes)). For
+text, read it in parts with a `$sql` column of `substring(…)`.
+
 ## What this doesn't cover
 
 Types with no family of their own — `citext`, `ltree`, `hstore`, `inet`,

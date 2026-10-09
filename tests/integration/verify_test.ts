@@ -78,6 +78,27 @@ test('verify: the artifact against the database it was generated from', async (t
       });
 
       await t.step(
+        'a widened type modifier is no mismatch (B400)',
+        async () => {
+          await admin`alter table users alter column nickname type varchar(200)`;
+          await client.$verify();
+          await admin`alter table users alter column nickname type text`;
+          await client.$verify();
+          // Narrower than the artifact's varchar(120): old writes can fail.
+          await admin`alter table users alter column nickname type varchar(60)`;
+          const error = await thrown(() => client.$verify());
+          assert(error instanceof SchemaMismatchError, `narrowed: ${error}`);
+          assertSame(
+            error.differences.map((difference: Loose) => difference.actual),
+            ['character varying(60)'],
+            'the narrowing',
+          );
+          await admin`alter table users alter column nickname type varchar(120)`;
+          await client.$verify();
+        },
+      );
+
+      await t.step(
         'a FULL identity over an unpublished generated column: a difference, and a live start warns (B345)',
         async () => {
           const [{ version }] = await admin`

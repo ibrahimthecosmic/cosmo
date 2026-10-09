@@ -51,6 +51,10 @@ export type CosmoErrorReason =
   | 'limit'
   /** The live-query stream — replication or relay — failed or was lost. */
   | 'live-stream'
+  /** A result past what its transport carries (B399): an include, or a
+   * live query's whole result, rides one `jsonb` value, which Postgres caps
+   * at 256 MB. Waiting does not shrink it — a live query stops retrying. */
+  | 'result-too-large'
   /** cosmo's own invariant broke: a bug to report. */
   | 'internal';
 
@@ -932,7 +936,24 @@ function notPopulated(
  * named none. Its detail holds the row's values, user data, and stays in
  * `cause` (specs/errors.md "No parsing of values"). */
 function unnamed(wire: Error & Wire, on: string): string {
-  return `cosmo: ${on}: ${wire.message} (SQLSTATE ${wire.code})`;
+  return `cosmo: ${on}: ${serverText(wire.message)} (SQLSTATE ${wire.code})`;
+}
+
+/** The longest server text a mapped message quotes whole (B401): room for
+ * Postgres's own words and a value's start at the length cosmo's own
+ * refusals show one (`context.ts#showValue`). */
+const SERVER_TEXT = 128;
+
+/** The server's text as a mapped message quotes it (B401). Postgres echoes
+ * a rejected input whole — `invalid input syntax for type integer:
+ * "bbbb…"` — so a 300 MB string sent to an integer column made a message of
+ * 314,572,905 characters for every logger, Sentry event and JSON error
+ * response to carry. Past `SERVER_TEXT` it is its start and its length; the
+ * untruncated server error stays on `cause`. */
+export function serverText(text: string): string {
+  return text.length <= SERVER_TEXT
+    ? text
+    : `${text.slice(0, SERVER_TEXT)}… (${text.length} characters)`;
 }
 
 /** `a` or `an` before a model key, by its first sound (B372): `an org`,
@@ -1006,6 +1027,82 @@ export interface StatementOp {
   model: string;
   verb: string;
   query?: Record<string, unknown>;
+  /** A live refresh (execute.ts#Op). */
+  live?: boolean;
+  /** A write (execute.ts#Op). */
+  write?: boolean;
+}
+
+/** Result columns whose text can grow past JavaScript's string limit:
+ * `text`, `varchar`, `bpchar`, `bytea` (as hex), `json`, `jsonb`, `xml`. */
+const WIDE_TYPES: ReadonlySet<number> = new Set([
+  25,
+  1043,
+  1042,
+  17,
+  114,
+  3802,
+  142,
+]);
+
+/** A read whose value could not become a JavaScript string (B402): the
+ * driver's `toString` of a value past V8's limit — ~512 MiB of text, or a
+ * `bytea` past ~256 MiB, whose hex form is twice its size. It raised a bare
+ * `ERR_STRING_TOO_LONG` naming neither the model nor the column; the client
+ * and its pool survive it. The columns that can carry such a value are
+ * named from the statement's description (one of them is it). */
+function stringTooLong(
+  error: unknown,
+  op: StatementOp | undefined,
+  statement: unknown,
+): CosmoError | undefined {
+  if (
+    op === undefined || op.write === true || !(error instanceof Error) ||
+    (error as { code?: unknown }).code !== 'ERR_STRING_TOO_LONG'
+  ) return undefined;
+  const columns = (statement as {
+    statement?: { columns?: { name: string; type: number }[] | null };
+  } | undefined)?.statement?.columns ?? [];
+  const wide = columns.filter((column) => WIDE_TYPES.has(column.type))
+    .map((column) => `"${column.name}"`);
+  const which = wide.length === 0
+    ? 'a value'
+    : wide.length === 1
+    ? `the value of ${wide[0]}`
+    : `a value of one of ${wide.join(', ')}`;
+  return new CosmoError({
+    reason: 'limit',
+    message:
+      `cosmo: ${op.model}.${op.verb}: ${which} is past JavaScript's string limit (~512 MiB of text; a bytea arrives as hex, twice its size) — read it in parts with a \`$sql\` column of \`substring(…)\`, leave it out of the select, or tag a bytea column \`LazyBytes\` to stream it in chunks (docs/postgres-types.md)`,
+    cause: error,
+  });
+}
+
+/** The server's `54000` messages for a `jsonb` value past its 256 MB cap:
+ * one string, an array's or an object's elements together. */
+const JSONB_CAP =
+  /^(?:string too long to represent as jsonb string|total size of jsonb (?:array|object) elements exceeds the maximum of \d+ bytes)/;
+
+/** A read's JSON transport past `jsonb`'s cap (B399), or undefined. Only
+ * cosmo's own JSON projection builds `jsonb` in a read — top-level columns
+ * ride the native transport — so the way out is to leave it: the awaited
+ * read, fewer columns, a smaller page. A write's `54000` is its payload's,
+ * and passes through. */
+function resultTooLarge(
+  wire: Wire & Error,
+  op: StatementOp | undefined,
+): CosmoError | undefined {
+  if (op === undefined || op.write === true) return undefined;
+  if (!JSONB_CAP.test(String(wire.message))) return undefined;
+  const where = op.live === true
+    ? 'a live query rides its whole result as one jsonb array'
+    : 'an include rides its rows as jsonb';
+  return new CosmoError({
+    reason: 'result-too-large',
+    message:
+      `cosmo: ${op.model}.${op.verb}: the result is past jsonb's 256 MB cap — ${where}, and Postgres refuses one past 268,435,455 bytes (${wire.message}); read the large values with an awaited read of their own model (top-level columns ride the native transport), select fewer columns, or take a smaller page`,
+    cause: wire,
+  });
 }
 
 /** Map a driver error to its cosmo class, or return it unchanged: anything
@@ -1015,8 +1112,11 @@ export function mapError(
   schema: RuntimeSchema,
   error: unknown,
   op?: StatementOp,
+  statement?: unknown,
 ): unknown {
   const opModel = op?.model;
+  const huge = stringTooLong(error, op, statement);
+  if (huge !== undefined) return huge;
   if (
     error instanceof Error &&
     (error as { code?: unknown }).code === 'MAX_PARAMETERS_EXCEEDED'
@@ -1070,6 +1170,7 @@ export function mapError(
   if (code === '42703' || code === '42P01') {
     return schemaDrift(schema, wire, info, opModel);
   }
+  if (code === '54000') return resultTooLarge(wire, op) ?? error;
   if (code === '55000') {
     return noIdentity(wire, info) ?? notPopulated(schema, wire, info, opModel);
   }
@@ -1211,13 +1312,16 @@ export function mapError(
         ...info,
         message: `cosmo: ${
           op === undefined ? '' : `${op.model}.${op.verb}: `
-        }the id space is exhausted — ${wire.message} (SQLSTATE 2200H) — the row is fine; widen the key column and its sequence to bigint (ALTER TABLE … ALTER COLUMN … TYPE bigint, ALTER SEQUENCE … AS bigint)`,
+        }the id space is exhausted — ${
+          serverText(wire.message)
+        } (SQLSTATE 2200H) — the row is fine; widen the key column and its sequence to bigint (ALTER TABLE … ALTER COLUMN … TYPE bigint, ALTER SEQUENCE … AS bigint)`,
       });
     case '57014':
       return new QueryCancelledError({
         ...info,
-        message:
-          `cosmo: the server cancelled the statement — ${wire.message} (SQLSTATE 57014)`,
+        message: `cosmo: the server cancelled the statement — ${
+          serverText(wire.message)
+        } (SQLSTATE 57014)`,
       });
     case '25006':
       return new ReadOnlyError({
@@ -1228,8 +1332,9 @@ export function mapError(
     case '55P03':
       return new LockTimeoutError({
         ...info,
-        message:
-          `cosmo: could not acquire a lock — ${wire.message} (SQLSTATE 55P03)`,
+        message: `cosmo: could not acquire a lock — ${
+          serverText(wire.message)
+        } (SQLSTATE 55P03)`,
       });
     case '40001':
     case '40P01':
@@ -1274,9 +1379,9 @@ export function mapError(
           ...info,
           message: `cosmo: ${
             op === undefined ? '' : `${op.model}.${op.verb}: `
-          }invalid data for ${
-            column ?? 'Postgres'
-          } — ${wire.message} (SQLSTATE ${code})`,
+          }invalid data for ${column ?? 'Postgres'} — ${
+            serverText(wire.message)
+          } (SQLSTATE ${code})`,
         });
       }
       return error;

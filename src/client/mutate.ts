@@ -3964,11 +3964,38 @@ function paramWeight(value: unknown): number {
   return weight;
 }
 
+/** Most text one batch column's array literal holds, by `textWeight`'s
+ * estimate (B402): each column ships as one string, and a string past V8's
+ * limit (~512 MiB) cannot be built at all — six 100 MB values in one column
+ * failed with a bare `RangeError: Invalid string length` where six
+ * `create` calls worked. Well under the limit, so an estimate that is off
+ * by the escaping still fits. */
+export const BATCH_TEXT_BUDGET = 64 * 1024 * 1024;
+
+/** An upper-bound estimate of the characters `value` adds to a batch
+ * column's array literal (where.ts#arrayLiteral): a string quoted, bytes as
+ * hex, a document by its leaves. */
+export function textWeight(value: unknown): number {
+  if (typeof value === 'string') return value.length + 3;
+  if (value instanceof Uint8Array) return 2 * value.length + 5;
+  if (typeof value !== 'object' || value === null || value instanceof Date) {
+    return 40;
+  }
+  let weight = 3;
+  for (const [key, entry] of Object.entries(value)) {
+    weight += key.length + 4 + textWeight(entry);
+  }
+  return weight;
+}
+
 /** How `createMany`'s data splits into statements: consecutive slices,
  * each holding at most PER_ROW_CHUNK per-row elements whose parameters stay
- * under PARAM_CEILING. Batch elements never count toward either — their
- * column set binds one array per column. One slice for any call the old
- * single statement could run. */
+ * under PARAM_CEILING, and batch elements whose values for any one column
+ * stay under BATCH_TEXT_BUDGET (B402) — their column set binds one array
+ * per column, so a row count alone never splits them. One slice for any
+ * call the old single statement could run. The slices run in one
+ * transaction (`model-client.ts#chunkedCreateMany`): the call stays
+ * atomic. */
 export function createManyChunks(
   model: RuntimeModel,
   data: readonly Rec[],
@@ -3977,20 +4004,36 @@ export function createManyChunks(
   let current: Rec[] = [];
   let rows = 0;
   let weight = 0;
+  let text = new Map<string, number>();
+  const cut = () => {
+    chunks.push(current);
+    current = [];
+    rows = 0;
+    weight = 0;
+    text = new Map();
+  };
   for (const element of data) {
     if (perRow(model, element)) {
       const own = paramWeight(element);
       if (
         current.length > 0 &&
         (rows === PER_ROW_CHUNK || weight + own > PARAM_CEILING)
-      ) {
-        chunks.push(current);
-        current = [];
-        rows = 0;
-        weight = 0;
-      }
+      ) cut();
       rows++;
       weight += own;
+    } else {
+      const own = Object.entries(element).map(([prop, value]) =>
+        [prop, textWeight(value)] as const
+      );
+      if (
+        current.length > 0 &&
+        own.some(([prop, size]) =>
+          (text.get(prop) ?? 0) + size > BATCH_TEXT_BUDGET
+        )
+      ) cut();
+      for (const [prop, size] of own) {
+        text.set(prop, (text.get(prop) ?? 0) + size);
+      }
     }
     current.push(element);
   }

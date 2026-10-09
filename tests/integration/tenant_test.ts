@@ -538,6 +538,17 @@ test('tenant scopes (B260)', async (t) => {
             orderBy: { id: 'asc' },
           });
           assert(page.length === 0, 'cursor');
+          // Over a nullable key too, either way (B397): the null-aware
+          // keyset terms were true against a missing anchor.
+          for (const take of [2, -2]) {
+            const nullable = await a.task.findMany({
+              cursor: { id: bTask.id },
+              take,
+              orderBy: { deletedAt: { dir: 'desc', nulls: 'first' } },
+              withDeleted: true,
+            });
+            assert(nullable.length === 0, `cursor over a nullable key ${take}`);
+          }
           const viaRaw = await a.task.$raw((q: Loose) =>
             q`select * from tasks`
           );

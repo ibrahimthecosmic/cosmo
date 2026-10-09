@@ -28,7 +28,13 @@ import {
   compileReread,
   type ImageColumn,
 } from './mutate.ts';
-import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
+import {
+  checkCarriers,
+  decodeRow,
+  decodeRows,
+  type RowPlan,
+  runCustoms,
+} from './decode.ts';
 import { scopeReaches } from './tenancy.ts';
 import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
@@ -182,7 +188,7 @@ export async function runStatement<T extends unknown[]>(
   } catch (raised) {
     failed = true;
     error = connectionLost(
-      remap?.(raised) ?? mapError(core.schema, raised, op),
+      remap?.(raised) ?? mapError(core.schema, raised, op, statement),
       op,
       core.ended !== undefined,
     );
@@ -577,7 +583,7 @@ export async function* runCursor(
       // has not landed yet; breaking out closes the cursor.
       signal?.throwIfAborted();
       core.settings?.();
-      const rows = raw.map((row) => decodeRow(plan, row));
+      const rows = decodeRows(plan, raw);
       await runCustoms(plan, rows);
       for (const row of rows) {
         // Counted before the hand-off: a consumer that breaks at this row
@@ -591,7 +597,7 @@ export async function* runCursor(
     // one the hook and the caller both see.
     error = signal?.aborted === true
       ? signal.reason
-      : remap?.(raised) ?? mapError(core.schema, raised, op);
+      : remap?.(raised) ?? mapError(core.schema, raised, op, statement);
     throw error;
   } finally {
     signal?.removeEventListener('abort', onAbort);
@@ -943,6 +949,7 @@ export async function executeSingular(
     return { row: null, images };
   }
   const plan = compiled.plan!;
+  checkCarriers(plan, rows);
   const decoded = decodeRow(plan, row);
   // A foreign-key action ran after the projection read (B320): the caller
   // re-reads, and the custom columns resolve there.
@@ -969,7 +976,7 @@ export async function rereadSingular(
   const ctx = ctxFor(core, query, on);
   const read = compileReread(ctx, model, query, image);
   const rows = await runStatement<Rec[]>(core, op, read.statement, signal);
-  const row = decodeRow(read.plan, rows[0]);
+  const row = decodeRows(read.plan, rows)[0];
   await runCustoms(read.plan, [row]);
   return row;
 }
@@ -990,7 +997,7 @@ export async function executeRows(
     signal,
   );
   const plan = compiled.plan!;
-  const rows = raw.map((row) => decodeRow(plan, row));
+  const rows = decodeRows(plan, raw);
   await runCustoms(plan, rows);
   return { rows, images: raw.length === 0 ? [] : imagesOf(compiled, raw[0]) };
 }

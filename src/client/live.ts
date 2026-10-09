@@ -68,6 +68,11 @@ export interface LiveQuery extends Registration {
    * (the engine leaves the query stale and retries after a backed-off
    * window, `retryDelay`). Never throws. */
   refresh(settled: () => boolean): Promise<boolean>;
+  /** The last failed refresh cannot succeed by waiting (B399: past the
+   * JSON transport's cap). The engine then does not retry on its own: a new
+   * stale mark — a write that may have shrunk the result —, a patch, a page
+   * move or reload() runs it again. */
+  readonly futile?: boolean;
   /** Transport-level failure (replication stream error, publication
    * missing) — emitted as an `error` event; never terminal by itself. */
   transportError(error: Error): void;
@@ -899,7 +904,7 @@ export class LiveEngine {
     state.exposed = false;
     state.failures = ok ? 0 : state.failures + 1;
     this.touchExposure(state);
-    if (!ok) state.pending.ask();
+    if (!ok && state.query.futile !== true) state.pending.ask();
     if (state.asked) {
       state.asked = false;
       this.launch(state);

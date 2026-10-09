@@ -558,7 +558,8 @@ export function compileGroupBy(
       ctx,
       columnOf(scope.model, prop),
       'native',
-      `${scope.model.key}.${prop}`,
+      scope.model.key,
+      prop,
     ),
   }));
   const entries = aggEntries(ctx, scope, query);
@@ -664,7 +665,8 @@ export function compileGroupByLive(
       ctx,
       columnOf(scope.model, prop),
       'json',
-      `${scope.model.key}.${prop}`,
+      scope.model.key,
+      prop,
     ),
   }));
   // Aggregate arguments shape the groups' values, never the set of groups:

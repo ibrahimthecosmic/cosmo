@@ -19,7 +19,7 @@ import {
   withoutUnselected,
 } from './compile.ts';
 import { compileAggregate, compileGroupBy } from './agg.ts';
-import { decodeRow, type RowPlan, runCustoms } from './decode.ts';
+import { decodeRows, type RowPlan, runCustoms } from './decode.ts';
 import { queryPromise } from './query-promise.ts';
 import {
   anySignal,
@@ -117,7 +117,7 @@ async function fetchRows(
   remap?: (raised: unknown) => Error | undefined,
 ): Promise<Rec[]> {
   const raw = await runStatement<Rec[]>(core, op, statement, signal, remap);
-  const rows = raw.map((row) => decodeRow(plan, row));
+  const rows = decodeRows(plan, raw);
   await runCustoms(plan, rows);
   return rows;
 }
@@ -129,7 +129,7 @@ async function fetchRows(
  * caller can reach into another's result, exactly as a shared refresh does
  * (specs/subscription-index.md). */
 async function shapeRows(raw: Rec[], plan: RowPlan): Promise<Rec[]> {
-  const rows = raw.map((row) => decodeRow(plan, row, true));
+  const rows = decodeRows(plan, raw, true);
   await runCustoms(plan, rows);
   return rows;
 }

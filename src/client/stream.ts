@@ -34,7 +34,7 @@ import {
   compileUpdate,
 } from './mutate.ts';
 import { compileFindMany } from './compile.ts';
-import { decodeRow } from './decode.ts';
+import { decodeRows } from './decode.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -131,7 +131,7 @@ async function matchedKeys(
     compiled.statement,
     signal,
   );
-  return rows.map((row) => decodeRow(compiled.plan, row));
+  return decodeRows(compiled.plan, rows);
 }
 
 /** The per-row singular query for one stream element. */

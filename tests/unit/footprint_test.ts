@@ -261,13 +261,18 @@ test("footprint: a projected _count shares its embed's scope; a filter or order 
 
 test('footprint: a second scope on the same table is counted', () => {
   const footprint: Footprint = new Map();
-  // The cursor anchor opens a second scope over the root table.
+  // The cursor anchor opens a second scope over the root table, and its
+  // existence check a third (B397).
   compileFindMany(ctx({ footprint }), model('user'), {
     cursor: { id: 5 },
     take: 1,
     orderBy: { id: 'asc' },
   });
-  assertEq(footprint.get('public.users')!.scopes, 2, 'root + anchor scope');
+  assertEq(
+    footprint.get('public.users')!.scopes,
+    3,
+    'root + anchor scopes',
+  );
 });
 
 test('footprint: i18n reads record the shadow table columns', () => {
