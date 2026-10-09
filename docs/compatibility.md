@@ -528,8 +528,8 @@ seed
 relay
 ```
 
-The flags (`cosmo --help` says which command reads each, and a command refuses
-one it does not read):
+The flags (`cosmo <command> --help` lists the ones a command reads, and a
+command refuses one it does not read):
 
 <!-- surface: cli flags -->
 

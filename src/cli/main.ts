@@ -33,6 +33,7 @@ import { pull, type PullOptions } from './pull.ts';
 const loadGenerate = () => import('./generate.ts');
 import { pendingTenantKey, subscriptionSetup } from './subscription.ts';
 import { seed } from './seed.ts';
+import { commandHelp, OVERVIEW } from './help.ts';
 import { Interrupted } from './session.ts';
 import { relay, RELAY_DEFAULTS } from './relay.ts';
 import {
@@ -44,142 +45,6 @@ import {
   migrateReset,
   migrateStatus,
 } from './migrate/mod.ts';
-
-const USAGE = `cosmo — type-first Postgres ORM for TypeScript
-
-Usage:
-  cosmo pull [options]                Introspect the DB and (re)generate the
-                                      base interfaces + introspection cache.
-  cosmo generate [options]            Extract the metadata artifact from the
-                                      final model interfaces.
-  cosmo subscription-setup [options]  Reconcile the publication with the
-                                      model tables / set replica identities.
-  cosmo migrate [options]             Apply pending SQL migration files,
-                                      reconcile the publication, then pull
-                                      and report artifact drift.
-  cosmo migrate status                List applied / pending / modified files
-                                      (exit 1 when anything is pending).
-  cosmo migrate new <name>            Scaffold a timestamped migration file.
-  cosmo migrate baseline [--force]    Record every file as applied without
-                                      running it (adopting an existing DB).
-  cosmo migrate reset [--database]    Drop every schema (or the database),
-                                      apply every file, then seed — a dev
-                                      database rebuilt from this checkout.
-  cosmo seed [file]                   Run a seed module against a client built
-                                      from the config (config: seed).
-  cosmo relay [options]               Own one replication slot and fan its
-                                      transactions out to app instances over
-                                      WebSocket (config: relay).
-
-Options (a command refuses one it does not read; migrate also takes the pull
-and generate options its hand-off uses):
-  --url <postgres-url>   Any command: connection URL (default: config url,
-                         $DATABASE_URL).
-  --config <path>        Any command: config file (default: cosmo.json,
-                         searched upward).
-  --base <path>          pull / generate: generated base file (config:
-                         models.base).
-  --entry <path>         pull / generate: user-owned entry file (config:
-                         models.entry).
-  --metadata <path>      Metadata artifact, a .ts module (config: metadata)
-                         — generate writes it and its .json data beside
-                         it; subscription-setup and seed read it.
-  --classes <path>       generate: also emit framework-neutral shape classes
-                         (config: classes).
-  --import <specifier>   pull / generate: import specifier for cosmo types
-                         (default: cosmo).
-  --schema <name>        pull: restrict to schema (repeatable; default: all).
-  --split                pull: one file per model + barrel.
-  --no-scaffold          pull: skip entry-file scaffolding.
-  --check                generate: verify the artifact is current; exit 1 on
-                         drift instead of writing.
-  --publication <name>   subscription-setup / relay / generate: publication
-                         name (config: publication; default: cosmo). generate
-                         records it in the artifact so the client reads the
-                         same name.
-  --narrow               subscription-setup: recreate an existing FOR ALL
-                         TABLES publication as the model table list.
-  --all-tables           subscription-setup: create a FOR ALL TABLES
-                         publication instead (no metadata artifact needed).
-  --replica-identity-full <table>
-                         subscription-setup: set REPLICA IDENTITY FULL
-                         (repeatable).
-  --tenant-key <column>  subscription-setup: on every table carrying the
-                         column, REPLICA IDENTITY USING INDEX over
-                         (pk…, column) (config: tenantKey or
-                         subscription.tenantKey).
-  --drop-slot <name>     subscription-setup: drop a durable replication
-                         slot (and do nothing else); errors while active.
-  --prune                subscription-setup: drop every table no model of
-                         this artifact covers, even one another project
-                         (cosmo.json project) recorded wanting.
-  --dir <path>           migrate: migrations directory (config:
-                         migrations.dir; default migrations).
-  --dry-run              migrate: list what would run; apply nothing.
-  --repair               migrate: re-record checksums of modified files.
-  --allow-out-of-order   migrate: apply pending files that sort before an
-                         applied one.
-  --no-pull              migrate: skip the pull + generate --check hand-off
-                         (the publication reconcile still runs).
-  --force                pull: replace an introspection cache a newer
-                         cosmo wrote.
-                         migrate baseline: allow a non-empty ledger.
-                         migrate reset: reset a database not on this machine,
-                         or one whose ledger another project shares.
-  --database             migrate reset: drop and create the database itself
-                         instead of its schemas.
-  --listen <host:port>   relay: listen address (config: relay.listen;
-                         default 127.0.0.1:7433).
-  --slot <name>          relay: the durable slot (config: relay.slot;
-                         default cosmo_relay_<publication>).
-  --token env:<NAME>     relay: the shared secret's environment variable
-                         (config: relay.token). Required unless
-                         --insecure-no-auth, which needs a loopback --listen.
-  --temporary            relay: a temporary slot (development).
-  --replay-bytes <n>     relay: replay buffer cap (config: relay.replayBytes;
-                         default 64 MiB).
-  --socket-bytes <n>     relay: per-connection backlog cap (config:
-                         relay.socketBytes; default 8 MiB).
-  --tx-bytes <n>         relay: what one transaction may buffer before its
-                         tables are sent as whole-table marks (config:
-                         relay.txBytes; default 4 MiB).
-  --ha                   relay: stand by when the slot is held and take it
-                         over when it clears, instead of exiting (config:
-                         relay.ha; docs/relay/failover.md).
-  --acquire-interval <ms>
-                         relay: how often a standby polls for the slot
-                         (config: relay.acquireInterval; default 1000).
-  --grace <ms>           relay: decode-everything window at start (config:
-                         relay.grace; default 2000).
-  --takeover-grace <ms>  relay: the same window after taking over (config:
-                         relay.takeoverGrace; default 10000).
-  --stall-timeout <ms>   relay: how long a leader with no stream keeps
-                         serving before it demotes (config:
-                         relay.stallTimeout; default 30000).
-  --step-down-hold <ms>  relay: how long a process that stepped down leaves
-                         the slot alone (config: relay.stepDownHold;
-                         default 10000).
-  --ha-priority <n>      relay: this process's standing among an --ha set —
-                         higher wins, equal is no preference (config:
-                         relay.priority; default 0; an integer of up to
-                         nine digits, either sign).
-  --failback-after <ms>  relay: how long a healthier-placed standby must
-                         stand before this process hands the slot over; 0
-                         disables failback (config: relay.failbackAfter;
-                         default 30000).
-  -h, --help             Show this help.
-  -v, --version          Print cosmo's version.
-
-Exit codes:
-  0    done
-  1    the check found something: migrate status (pending, modified, …),
-       generate --check (stale or missing artifact)
-  2    usage or configuration error: an unknown command or flag, a bad
-       value, cosmo.json, a path or URL not configured
-  3    could not reach the database
-  4    the command ran and failed (a migration statement, a seed, …)
-  130  interrupted (SIGINT / SIGTERM)
-`;
 
 /** What the exit code means (specs/cli.md "Exit codes", B230). Part of the
  * CLI's contract: CI scripts branch on these. */
@@ -205,15 +70,29 @@ export async function main(args: string[]): Promise<number> {
   try {
     parsed = parseCliArgs(args);
   } catch (error) {
-    console.error(parseFailure(error as Error));
+    console.error(parseFailure(error as Error, args));
     return EXIT.usage;
   }
   const { values, positionals, tokens } = parsed;
 
   const command = positionals[0];
   if (values.help === true) {
-    console.log(USAGE);
-    return EXIT.ok;
+    if (command === undefined) {
+      console.log(OVERVIEW);
+      return EXIT.ok;
+    }
+    // One command's help (B431), not every command's options.
+    try {
+      if (!COMMANDS.includes(command)) {
+        throw new UsageError(unknownCommand(command));
+      }
+      const name = invocation(command, positionals);
+      console.log(commandHelp(name, INVOCATIONS.get(name)!.flags));
+      return EXIT.ok;
+    } catch (error) {
+      console.error((error as Error).message);
+      return EXIT.usage;
+    }
   }
   if (values.version === true) {
     // Beside a command it prints the version alone; a word that is no
@@ -236,7 +115,7 @@ export async function main(args: string[]): Promise<number> {
     return EXIT.ok;
   }
   if (command === undefined) {
-    console.error(USAGE);
+    console.error(OVERVIEW);
     return EXIT.usage;
   }
 
@@ -496,12 +375,7 @@ export async function main(args: string[]): Promise<number> {
         return 0;
       }
       default: {
-        const near = nearestName(command, COMMANDS);
-        console.error(
-          `cosmo: unknown command '${command}'${
-            near === undefined ? '' : ` (did you mean '${near}'?)`
-          } — \`cosmo --help\` lists the commands`,
-        );
+        console.error(unknownCommand(command));
         return EXIT.usage;
       }
     }
@@ -516,15 +390,26 @@ export async function main(args: string[]): Promise<number> {
 /** node's parseArgs refusal as one line of cosmo's (B230): the flag, the
  * nearest one cosmo knows, and where the list is — not node's advice about
  * `--` and positionals, and not the whole help. */
-function parseFailure(error: Error): string {
+function parseFailure(error: Error, args: string[]): string {
+  const command = args.find((arg) => !arg.startsWith('-'));
+  const where = command !== undefined && COMMANDS.includes(command)
+    ? `\`cosmo ${command} --help\` lists its options`
+    : "`cosmo <command> --help` lists a command's options";
   const unknown = /^Unknown option '(-{1,2})([^']*)'/.exec(error.message);
   if (unknown !== null) {
     const near = nearestName(unknown[2], Object.keys(OPTIONS));
     return `cosmo: unknown option ${unknown[1]}${unknown[2]}${
       near === undefined ? '' : ` (did you mean --${near}?)`
-    } — \`cosmo --help\` lists every option`;
+    } — ${where}`;
   }
-  return `cosmo: ${error.message} — \`cosmo --help\` lists every option`;
+  return `cosmo: ${error.message} — ${where}`;
+}
+
+function unknownCommand(command: string): string {
+  const near = nearestName(command, COMMANDS);
+  return `cosmo: unknown command '${command}'${
+    near === undefined ? '' : ` (did you mean '${near}'?)`
+  } — \`cosmo --help\` lists the commands`;
 }
 
 /** Failures that happen before a connection is up: the network's, the
