@@ -106,13 +106,19 @@ test('a hard delete returns its translations (B425)', async (t) => {
             where: { id: { in: [3, 4] } },
             force: true,
             stream: true,
-            select: { id: true, title: true },
+            // A relation in the returned tree is what sends a row through
+            // the re-read; scalars alone come straight off the delete.
+            select: { id: true, title: true, Steps: true },
           })
         ) rows.push(row);
         const titles = rows.map((row) => row.title).sort();
         assert(
           JSON.stringify(titles) === '["Guide 3","Guide 4"]',
           `streamed ${JSON.stringify(rows)}`,
+        );
+        assert(
+          rows.every((row) => row.Steps.length === 0),
+          'their steps went with them',
         );
       });
 

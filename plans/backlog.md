@@ -10,7 +10,7 @@ the fix turned out to be, what it found on the way), mark its heading
 section has landed — to the top of `plans/history/backlog-landed.md`. An item
 decided against moves there too, with the reason in the entry and, where it
 settles a contract, in the relevant spec. Numbering continues from the highest
-B-number in the archive, or in this file (B434 at this writing).
+B-number in the archive, or in this file (B435 at this writing).
 
 Ordering within a section is by judged value, highest first. Assessment rounds
 file their findings as one section each, newest first.
@@ -29,6 +29,26 @@ fourteenth (B263–B278), the thirteenth (B244–B259, with B262), the twelfth
 are archived in `plans/history/backlog-landed.md`.
 
 ## Found building round 27
+
+### B435 — a relay-matched read-cache eviction did not arrive within 10 s, once, in a full coverage run
+
+- **Seen:** round 27's second `test:coverage` run (PG 18, 2026-10-10),
+  1002/1003: `relay_match_test.ts:898`, "the read cache rides the same
+  registrations" — `a mark the relay matched evicted the entry`. The entry had
+  been admitted (so the relay had acknowledged its registration: a read that
+  races the acknowledgement is refused admission, `live.ts#registerCache`), a
+  hit was served, then `update articles … where id = 1` produced no eviction in
+  400 × 25 ms. The first full run of the same code passed it; the file alone
+  passed 3/3 at ~130 ms. Round 27 touched neither the relay nor the read cache.
+- **Open question:** load (the relay's slot decoding a backlog of the cluster's
+  WAL behind the update, past 10 s) or a real gap (a mark lost or matched
+  against a stale registration set — a stale entry served until its TTL). The
+  first is a test that waits on a clock; the second is a correctness bug.
+- **Candidate fix:** find out first, by the flake recipe: an in-test diagnostic
+  on failure (the relay's `positionLsn` against `pg_current_wal_lsn()`, the
+  client's registration set, `$metrics().relay`), then a jittered single-step
+  harness under load. If it is lag, wait on the relay's position passing the
+  update's commit LSN instead of a clock.
 
 ### B434 — what the re-measured agents still opened a second guide for
 
