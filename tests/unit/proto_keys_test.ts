@@ -76,6 +76,16 @@ test('proto keys: every read surface reports an unknown column', () => {
       `unknown column post.${key}`,
       `groupBy ${key}`,
     );
+    // An operator roster is an object literal (B430): `toString` read
+    // through it was Object.prototype's, bound as the condition.
+    assertThrowsMessage(
+      () =>
+        compileFindMany(ctx(), model('post'), {
+          where: { title: { [key]: 'x' } },
+        }),
+      `\`where.title.${key}\`: unknown operator '${key}'`,
+      `operator ${key}`,
+    );
   }
 });
 

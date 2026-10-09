@@ -466,6 +466,10 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
   }
 }
 
+/** Prisma's and Drizzle's `orderBy` is a list (B430); cosmo's is one object. */
+const ORDER_ARRAY =
+  " — its key order is the sort order: { createdAt: 'desc', id: 'desc' } (docs/querying/projection.md)";
+
 /** The verbs whose `lock` is a claim's wait policy, not a read's lock. */
 const CLAIM_VERBS = new Set(['updateMany', 'deleteMany', 'restoreMany']);
 
@@ -544,7 +548,7 @@ function intake(model: RuntimeModel, name: string, query: unknown): Rec {
         reason: 'invalid-query',
         message: `cosmo: ${model.key}.${name}: \`${key}\` ${miss}, got ${
           showValue(value)
-        }`,
+        }${key === 'orderBy' && Array.isArray(value) ? ORDER_ARRAY : ''}`,
       });
     }
   }

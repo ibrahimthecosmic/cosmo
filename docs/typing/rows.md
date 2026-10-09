@@ -50,6 +50,21 @@ function feedItem(post: FeedRow): string {
 }
 ```
 
+A `select` (or `include`) held in a variable needs `as const`. Without it,
+TypeScript widens `true` to `boolean`, and a field the query may or may not
+pick types as optional:
+
+```ts
+const pick = { id: true, title: true } as const;
+const picked = await client.post.findMany({ select: pick });
+const pickedTitle: string = picked[0].title;
+
+const loose = { id: true, title: true }; // { id: boolean; title: boolean }
+const unsure = await client.post.findMany({ select: loose });
+// @ts-expect-error widened to boolean: title may be absent
+const unsureTitle: string = unsure[0].title;
+```
+
 Columns that are out of the default projection stay out of the default row.
 `Custom` and `CustomSql` columns and `Hidden` ones appear only in the `Result`
 of a `select` that names them:

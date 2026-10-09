@@ -1813,6 +1813,19 @@ function compileOps(
   return termClause(env.ctx, opsTerm(env, roster, cond)) ?? env.ctx.sql`true`;
 }
 
+/** Operators another ORM's habit writes, with cosmo's spelling (B430) —
+ * the runtime twin of the type layer's ForeignKeyHints. */
+const HABITS: Record<string, string> = {
+  mode:
+    'case-insensitive matching is iContains / iEq / iStartsWith / iEndsWith',
+  equals: 'cosmo spells it eq',
+  not: 'cosmo spells it neq, or NOT: { … } around operators',
+  has: 'a list filter is contains: [x]',
+  hasSome: 'a list filter is overlap: [ … ]',
+  hasEvery: 'a list filter is contains: [ … ]',
+  isEmpty: 'a list filter is length: { eq: 0 }',
+};
+
 function opsTerm(
   env: OpEnv,
   roster: Roster,
@@ -1874,9 +1887,13 @@ function opsTerm(
         ),
       ));
     } else {
-      const builder = roster[key];
+      // Own keys only (B50): a roster is an object literal, and `toString`
+      // read through it was Object.prototype's — a condition that compiled
+      // to nothing, so the filter matched every row.
+      const builder = Object.hasOwn(roster, key) ? roster[key] : undefined;
       if (builder === undefined) {
-        const near = nearestName(key, [
+        const habit = Object.hasOwn(HABITS, key) ? HABITS[key] : undefined;
+        const near = habit !== undefined ? undefined : nearestName(key, [
           ...Object.keys(roster),
           'isNull',
           'NOT',
@@ -1888,7 +1905,11 @@ function opsTerm(
           message: `cosmo: ${
             subjectAt(env.ctx, env.model, [...env.at, key])
           }: unknown operator '${key}'${
-            near === undefined ? '' : ` (did you mean '${near}'?)`
+            habit !== undefined
+              ? ` — ${habit} (docs/querying/filters.md)`
+              : near === undefined
+              ? ''
+              : ` (did you mean '${near}'?)`
           }`,
         });
       }
