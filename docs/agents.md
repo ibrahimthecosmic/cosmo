@@ -29,15 +29,17 @@ guides link there when a rule needs its full statement.
 ## Changing the schema
 
 ```sh
-npx cosmo migrate new add_likes   # writes migrations/<timestamp>_add_likes.sql
+pnpm exec cosmo migrate new add_likes   # writes migrations/<timestamp>_add_likes.sql
 # write the SQL in it, then:
-npx cosmo migrate                 # applies it, then pulls: models.base.ts follows
+pnpm exec cosmo migrate                 # applies it, then pulls: models.base.ts follows
 # in src/models.ts: `export interface Like extends LikesBase {}` and a Models entry
-npx cosmo generate                # the artifact the client reads
-npx cosmo subscription-setup      # only if the app uses live queries
-npx cosmo generate --check        # CI: fails when the artifact is stale
+pnpm exec cosmo generate                # the artifact the client reads
+pnpm exec cosmo subscription-setup      # only if the app uses live queries
+pnpm exec cosmo generate --check        # CI: fails when the artifact is stale
 ```
 
+Run the CLI through the local install — `pnpm exec cosmo` or a package.json
+script — never `npx cosmo`: without one, it fetches an unrelated npm package.
 `cosmo <command> --help` prints one command's usage. The loop in full:
 [schema workflow](schema-workflow/README.md) and
 [migrations](migrations/loop.md).

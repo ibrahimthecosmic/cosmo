@@ -149,8 +149,8 @@ the one guide file it names for the question. Do not read cosmo's `src/` or
 `dist/`, the generated `*.meta.json` / `cosmo.metadata.json`, or all of
 `src/models.base.ts` (grep it for one interface).
 
-Schema changes: `npx cosmo migrate new <name>` → write the SQL →
-`npx cosmo migrate` → register a new model in `src/models.ts` →
-`npx cosmo generate`. `npx cosmo generate --check` must pass before a commit. An
-error message names the guide file that explains it.
+Schema changes: `pnpm exec cosmo migrate new <name>` → write the SQL →
+`pnpm exec cosmo migrate` → register a new model in `src/models.ts` →
+`pnpm exec cosmo generate`. `pnpm exec cosmo generate --check` must pass before
+a commit. An error message names the guide file that explains it.
 ```
