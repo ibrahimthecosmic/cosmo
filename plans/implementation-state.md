@@ -54,21 +54,20 @@ nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all und
 `CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18** (round 25,
 B408: a statement issued during a COPY waits for it). `os-smoke.yml` (B352: the
 unit suite and a CLI smoke on macOS and Windows) first runs when `main` reaches
-GitHub — check its jobs then. The release waits: the user's call (2026-10-07) is
-to accumulate a few more assessment rounds before cutting v0.17.0. When it is
-cut it ships a format 4 artifact and cache version 3 (its upgrading note says to
-re-run `pull` then `generate`), and the examples' re-pin must regenerate them
-with it (and moves their lockfiles to fork v3.8.18). The 1.0 exit rule discussed
-with the user: release after two rounds in a row whose findings could all ship
-as a 1.x patch or minor — rounds 18 to 25 could not (round 25 fails migration
-files that used to "apply", B406, adds a timeout error where a streamed write
-hung, B407, and changes `BytesHandle.slice`, B412). `main` calls itself
-`0.17.0-dev` (B363). Next: the twenty-sixth assessment round, filed as one
-section, decided by the user, built in one pass.
-
-Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
-user's behalf (a support window narrows only in a major; derived names stick to
-the committed cache).
+GitHub — check its jobs then (the user's call, 2026-10-09: no push yet, and no
+macOS / Windows testing before 1.0). The release is **1.0.0**, cut straight from
+`0.17.0-dev` with no v0.17.0 (decided 2026-10-09): the twenty-sixth round (the
+1.0 surface swept again, formats that must last through 1.x, the upgrade to 1.0
+executed, defaults and config fuzzed; B413–B423) is the last before it. It is
+filed in `plans/backlog.md` and waits on the user for B414, B416 and B421 (the
+section's "Open for the user"); then all eleven are built in one pass on one
+branch, the full gate runs, and 1.0.0 is cut. It ships a format 4 artifact and
+cache version 3 (its upgrading note says to re-run `pull` then `generate`), and
+the examples' re-pin must regenerate them with it (and moves their lockfiles to
+fork v3.8.18). The two-clean-rounds exit rule is retired by that decision. The
+policy lines `docs/compatibility.md` states (a support window narrows only in a
+major; derived names stick to the committed cache) were confirmed as written the
+same day (the round's "Settled" paragraph).
 
 ## Cutting a release
 
