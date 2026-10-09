@@ -51,8 +51,8 @@ function feedItem(post: FeedRow): string {
 ```
 
 A `select` (or `include`) held in a variable needs `as const`. Without it,
-TypeScript widens `true` to `boolean`, and a field the query may or may not
-pick types as optional:
+TypeScript widens `true` to `boolean`, and a field the query may or may not pick
+types as optional:
 
 ```ts
 const pick = { id: true, title: true } as const;

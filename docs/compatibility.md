@@ -491,8 +491,9 @@ value) stays refused.
 
 ### Errors
 
-- The class hierarchy in [errors.md](errors/README.md), each class's fields, and
-  its constructor: one options object, the message derived when omitted (B231).
+- The class hierarchy in [the errors guide](errors/classes.md), each class's
+  fields, and its constructor: one options object, the message derived when
+  omitted (B231).
 - `reason` on an error cosmo raises as the base `CosmoError`, from the closed
   set `CosmoErrorReason` lists. A new reason may arrive in a minor release; an
   existing one keeps its meaning.

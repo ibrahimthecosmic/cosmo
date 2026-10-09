@@ -61,9 +61,9 @@ it comes back.
 ## Multi-tenancy, through tenant scopes
 
 `cosmo.json#tenantKey` names `workspace_id`, and `cosmo pull` tags it on every
-table that carries it ([docs/tenancy.md](../../docs/tenancy/README.md)). Those models —
-`task`, `label`, `membership`, `comment`, `taskLabel` — leave the root client:
-`authorize` in `src/server.ts` resolves the workspace once and puts
+table that carries it ([docs/tenancy/](../../docs/tenancy/README.md)). Those
+models — `task`, `label`, `membership`, `comment`, `taskLabel` — leave the root
+client: `authorize` in `src/server.ts` resolves the workspace once and puts
 `client.$scope({ workspaceId })` on the session, and every route below runs on
 it. A route that forgets the tenant does not compile, and a task number is a
 unique selector on its own (`task.update({ where: { number } })`), so the
