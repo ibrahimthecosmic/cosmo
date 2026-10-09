@@ -1,6 +1,7 @@
 {
   "name": "cosmo",
   "version": "0.17.0-dev",
+  "license": "Apache-2.0",
   "description": "Type-first, Postgres-native ORM for TypeScript — runs on Node.js and Deno",
   "type": "module",
   "private": true,

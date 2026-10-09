@@ -154,6 +154,9 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
 
 ### Added
 
+- **A license** (B429): cosmo is under the Apache License 2.0 from 1.0.0 on;
+  earlier releases had none. The code in `docs/` and everything under
+  `examples/` is under 0BSD, so a snippet pasted into an app carries no notice.
 - **Cursor tokens: `client.<model>.cursorOf(values)`** (B424): a value cursor's
   anchor as one opaque string, safe in a URL, that `cursor: { after: token }`
   takes back — for an API that hands out page tokens. Values that crossed JSON

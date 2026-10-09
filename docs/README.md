@@ -47,7 +47,13 @@ the [README](../README.md) for install details and the CLI; read
 | [Deploying against a real server](deployment.md)    | Poolers (PgBouncer's two working configurations), what live queries need from the server, taking request JSON, the settings cosmo pins or checks, search paths, a least-privileged role.                                               |
 | [Compatibility](compatibility.md)                   | What 1.0 promises: every export, the options, errors and their `reason`, CLI exit codes, the artifact format, the support windows — and what it leaves out.                                                                            |
 
-## The snippets are checked
+## The snippets are checked, and yours to copy
+
+Every code block in these guides, like everything under
+[`examples/`](../examples/), is under the Zero-Clause BSD license
+([0BSD](../examples/LICENSE)): paste it into your app without keeping a notice.
+The guides' prose and cosmo itself are under the
+[Apache License 2.0](../LICENSE).
 
 Every `ts` block in these guides is real code against the schema in
 [`examples/blog/`](../examples/blog/) (authors, posts, comments; translated and

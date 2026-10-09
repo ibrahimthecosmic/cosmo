@@ -6,15 +6,9 @@
 # consumer example installed from GitHub and run on Node, Deno and Bun.
 # The older supported majors (13-17) run in pg-matrix.yml.
 #
-# Where the jobs run: `khidmat` is a persistent 4-core machine with three
-# runner instances (see .github/start-postgres.sh for what persistence
-# changes). The live-query tests pin throttle windows of tens of milliseconds,
-# which two e2e suites sharing those cores miss, so only the runner labelled
-# `postgres` takes one — the Node e2e job; the light jobs share the other two.
-# The e2e + coverage job, the longest and ~1.7x slower on khidmat's cores, runs
-# on GitHub's runners beside them. Setting the repository variable RUNS_ON
-# (e.g. to `ubuntu-latest`) sends every job there without a commit, for when
-# the machine is down.
+# Where the jobs run: GitHub's hosted runners, every job (B428). The
+# repository is public, so a pull request's code must never reach a machine
+# of ours, and hosted minutes are free for a public repository.
 name: CI
 
 on:
@@ -30,16 +24,14 @@ concurrency:
 jobs:
   static:
     name: fmt · lint · check · build
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # The store persists on the self-hosted runner; only a hosted one
-          # round-trips it through the Actions cache.
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+          cache: pnpm
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -65,16 +57,14 @@ jobs:
 
   e2e:
     name: e2e + coverage gate
-    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # The store persists on the self-hosted runner; only a hosted one
-          # round-trips it through the Actions cache.
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+          cache: pnpm
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -125,7 +115,7 @@ jobs:
 
   e2e-node:
     name: e2e on Node
-    runs-on: ${{ vars.RUNS_ON || fromJSON('["self-hosted", "postgres"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -133,9 +123,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # The store persists on the self-hosted runner; only a hosted one
-          # round-trips it through the Actions cache.
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+          cache: pnpm
       # Deno stays installed: the suite shells out to `deno check` / `deno fmt`
       # to assert emitted code is check- and fmt-clean on either runtime.
       - uses: denoland/setup-deno@v2
@@ -178,7 +166,7 @@ jobs:
 
   bun:
     name: unit suite on Bun ${{ matrix.bun }}
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # The floor docs/compatibility.md states (B421) beside the newest; a unit
     # test holds the page's number to the first entry.
     strategy:
@@ -191,9 +179,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # The store persists on the self-hosted runner; only a hosted one
-          # round-trips it through the Actions cache.
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+          cache: pnpm
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ matrix.bun }}
@@ -205,13 +191,13 @@ jobs:
       # The raw-interpolation gate type-checks six compiler modules through the
       # TypeScript API, ~6 s on a shared runner — past Bun's 5 s per-test default.
       # The type-text test runs the checker over a whole client (~8 s idle, 34 s
-      # on khidmat beside two other jobs on 2026-10-05), so the cap is 120 s.
+      # on a loaded 4-core machine on 2026-10-05), so the cap is 120 s.
       - name: Unit suite on Bun
         run: bun test --timeout 120000 tests/unit/
 
   workers:
     name: client under workerd · wrangler ${{ matrix.wrangler }}
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    runs-on: ubuntu-latest
     # The floor docs/compatibility.md states (B421) — the lockfile's wrangler,
     # which a unit test holds to the page — beside the newest release.
     strategy:
@@ -224,9 +210,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # The store persists on the self-hosted runner; only a hosted one
-          # round-trips it through the Actions cache.
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+          cache: pnpm
       - run: pnpm install --frozen-lockfile
       # wrangler (and the workerd binary it ships) lives in its own package
       # so a git install of cosmo never downloads it: `prepare` installs the
@@ -249,14 +233,14 @@ jobs:
 
   consumer:
     name: consumer compilers · TypeScript 5.9 + 7
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+          cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
       # The compilers live in their own package, pinned: the supported floor
@@ -274,7 +258,7 @@ jobs:
 
   example:
     name: example · install from GitHub · Node + Deno + Bun
-    runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: examples/blog

@@ -332,3 +332,14 @@ The driver is our fork of
 [postgres.js](https://github.com/ibrahimthecosmic/postgres), which adds
 transaction‑level logical replication events (`sql.subscribe('transaction')`)
 that power live queries.
+
+## License
+
+cosmo is licensed under the [Apache License 2.0](LICENSE), copyright 2026 MD.
+Ibrahim. Contributions are accepted under the same license (its section 5).
+
+The code you are meant to copy carries no obligations: everything under
+[`examples/`](examples/) and every code block in [`docs/`](docs/) is under the
+Zero-Clause BSD license ([0BSD](examples/LICENSE)) — paste it into your app
+without keeping a notice. The driver fork keeps postgres.js's
+[Unlicense](https://github.com/ibrahimthecosmic/postgres/blob/main/UNLICENSE).
