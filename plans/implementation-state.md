@@ -54,20 +54,22 @@ nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all und
 `CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18** (round 25,
 B408: a statement issued during a COPY waits for it). `os-smoke.yml` (B352: the
 unit suite and a CLI smoke on macOS and Windows) first runs when `main` reaches
-GitHub — check its jobs then (the user's call, 2026-10-09: no push yet, and no
-macOS / Windows testing before 1.0). The release is **1.0.0**, cut straight from
-`0.17.0-dev` with no v0.17.0 (decided 2026-10-09): the twenty-sixth round (the
-1.0 surface swept again, formats that must last through 1.x, the upgrade to 1.0
-executed, defaults and config fuzzed; B413–B423) is the last before it. It is
-filed in `plans/backlog.md` and waits on the user for B414, B416 and B421 (the
-section's "Open for the user"); then all eleven are built in one pass on one
-branch, the full gate runs, and 1.0.0 is cut. It ships a format 4 artifact and
-cache version 3 (its upgrading note says to re-run `pull` then `generate`), and
-the examples' re-pin must regenerate them with it (and moves their lockfiles to
-fork v3.8.18). The two-clean-rounds exit rule is retired by that decision. The
-policy lines `docs/compatibility.md` states (a support window narrows only in a
-major; derived names stick to the committed cache) were confirmed as written the
-same day (the round's "Settled" paragraph).
+GitHub (the user's call, 2026-10-09: no push yet; the jobs stay, but macOS and
+Windows leave the 1.0 promise, B421, to be supported in a later minor). The
+release is **1.0.0**, cut straight from `0.17.0-dev` with no v0.17.0 (decided
+2026-10-09): the twenty-sixth round (the 1.0 surface swept again, formats that
+must last through 1.x, the upgrade to 1.0 executed, defaults and config fuzzed;
+B413–B423) is the last before it. It is filed in `plans/backlog.md` and decided
+(the section's **Decided** paragraph gives the build order; B414, B416 and B421
+carry their own decisions), and is next, from a fresh session: build all eleven
+in one pass on one branch, run the full gate, then cut 1.0.0 by the ritual
+below. It ships a format 4 artifact and cache version 3 (its upgrading note says
+to re-run `pull` then `generate`), and the examples' re-pin must regenerate them
+with it (and moves their lockfiles to fork v3.8.18). The two-clean-rounds exit
+rule is retired by that decision. The policy lines `docs/compatibility.md`
+states (a support window narrows only in a major; derived names stick to the
+committed cache) were confirmed as written the same day (the round's "Settled"
+paragraph).
 
 ## Cutting a release
 

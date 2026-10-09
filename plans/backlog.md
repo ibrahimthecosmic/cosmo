@@ -113,10 +113,17 @@ round"):
   something (B413 and B419 refuse input that used to pass, and B414 would move a
   class), because 1.0 is the last point where that is free.
 
-**Open for the user:** B414 (map the connect-time refusals or freeze them as
-pass-through), B416 (the cross-version promise for the relay and its metrics),
-B421 (the floor versions). The rest are plain fixes, proposed in this order:
-B413, B415, B419, B418, B417, B420, B422, B423.
+**Decided 2026-10-09** (the user delegated every choice, and settled macOS /
+Windows themselves): build all eleven in one pass on one branch, in this order.
+Wrong behaviour and the cross-version records come first, then the refusals,
+then the page and the notes: B413, B415, B414, B419, B418, B417, B416, B420,
+B421, B422, B423. B414 maps the connect-time refusals (option a). B416 writes
+the proposed cross-version promise and makes the HA advertisement extensible.
+B421 states Bun ≥ 1.4 and workerd from `compatibility_date` 2026-09-01, and
+**takes macOS and Windows out of the 1.0 promise**. The user's call: "Shouldn't
+promise, keep the jobs, we'll support macOS and Windows in the future". So
+`os-smoke.yml` stays, and support arrives later as a widening, which the policy
+allows in any minor. After the build, the gate, then the 1.0.0 release ritual.
 
 ### B413 — option objects nested inside a checked member still take any key: a `subscribe.relay` token typo connects with no token
 
@@ -175,6 +182,13 @@ B413, B415, B419, B418, B417, B420, B422, B423.
   pass-through, and write `53300` and `3D000` into "What passes through" beside
   `28000`. Recommendation: (a). The class is what code branches on, and `53300`
   is the case a retry loop or an alert is for.
+- **Decided (2026-10-09, delegated by the user):** (a). `53300`, `3D000`, class
+  `28` and the rest of a server's refusal at connection start are
+  `ConnectionError`s with the driver's error as `cause` and its SQLSTATE as
+  `code`, `retryable: false`, carrying `model` / `verb` like every mapped error.
+  `docs/errors.md` moves `28000` out of "What passes through", the CHANGELOG's
+  upgrading note names the class change (the B388/B389 precedent), and
+  `specs/errors.md` maps the codes.
 
 ### B415 — `subscription-setup` rewrites the publication comment from scratch: a key a newer cosmo records there is erased by an older one
 
@@ -233,6 +247,18 @@ B413, B415, B419, B418, B417, B420, B422, B423.
     into.
   - Pins: a unit test that a label with an extra field parses, and that a
     `ready` with an unknown key and an unknown frame type are ignored.
+- **Decided (2026-10-09, delegated by the user):** the proposed promise, in a
+  new "Between processes" section of `docs/compatibility.md`: a relay and an app
+  of the same major interoperate in either order of upgrade; what a minor adds
+  to the wire is negotiated through `hello` / `ready`, an app ignores a frame
+  type it does not know, and `cosmo-relay.1` changes only in a major; HA peers
+  of the same major recognise each other; the relay's `/metrics` JSON and
+  Prometheus names are covered on `$metrics()`'s terms (added in any release, an
+  existing one keeps its meaning). The publication record (B415) is named there
+  too: a cosmo keeps the keys of it that it does not know. `parseAdvertisement`
+  accepts trailing `key=value` fields; the `cosmo-relay` prefix stays (it is the
+  `LIKE` filter every released relay polls with), so the growth room is what the
+  bounded priority (B417) leaves. Pins as listed.
 
 ### B417 — a relay `priority` past nine digits makes that relay invisible to its HA set
 
@@ -332,6 +358,16 @@ B413, B415, B419, B418, B417, B420, B422, B423.
   4.130)", or whatever floor you choose. Pin one CI job of each to the floor
   (Bun `1.4.x`, wrangler at its exact floor) beside `latest`, as Node and Deno
   are pinned, and have a unit test hold the page's numbers to CI's.
+- **Decided (2026-10-09):** the floors as proposed (delegated): Bun ≥ 1.4, and
+  workerd with a `compatibility_date` of 2026-09-01 or later (wrangler ≥ 4.130).
+  One CI job of each pinned to the floor beside `latest`, and a unit test
+  holding the page to CI's numbers. **And, the user's own call, macOS and
+  Windows leave the 1.0 promise.** "Where it runs" says Linux. A sentence says
+  `os-smoke.yml` runs the unit suite and a CLI smoke on macOS and Windows and
+  that they are not yet covered, and that a minor may cover them (a window
+  widens in any release). The B352 entry in `CHANGELOG.md`'s `Unreleased`
+  ("macOS and Windows are supported") is reworded to match. `os-smoke.yml` stays
+  as it is.
 
 ### B422 — the upgrading note leaves out two behaviour changes: `23001` is now a class, and `retry` re-runs on a lost connection
 
