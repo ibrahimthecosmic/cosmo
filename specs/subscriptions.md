@@ -506,6 +506,18 @@ to the full statement:
    not hold is a row the page does not show; rather than reason about whether it
    could enter, the refresh falls back.
 
+A mark names its row by an **exact row identity** (B405), never by the matcher's
+equality-index key, which is built to over-match (`Number` for a `numeric`,
+milliseconds for a timestamp): two rows sharing an identity would be spliced as
+one, and the result would stop following the row actually updated. Each key
+column is spelled exactly or not at all — a `numeric` by its text, scale
+included; an `int8` as a bigint, a string or a safe integer; a timestamp parsed
+from its text by cosmo's own parser (microseconds kept), or as a `Date` cosmo
+decoded; a `date` by its day. On the wire side a timestamp key is read from the
+update's wire text where the transport kept it (every cosmo-built instance
+does); a `Date` some other parser made names no row. A key column with no exact
+spelling names no row, which is fact 4's doubt: the refresh runs in full.
+
 Fact 4 carries the same replica-identity requirement "Count reuse" already has,
 for the same reason: "verifiably changed" needs both images, so a wire update
 qualifies only under `REPLICA IDENTITY FULL` (or an all-columns primary key) —

@@ -511,6 +511,95 @@ COMMIT;`,
         const own = await runCli([...base, '--no-pull']);
         assert(own.code === 0, `author-managed transaction: ${own.err}`);
         assertContains(own.out, `applied ${PARTIAL} (3 statements,`);
+
+        // B406: a file that leaves its transaction open is not applied — the
+        // ledger row would have joined it and rolled back with it — and the
+        // transactional file after it never runs inside that transaction.
+        const OPEN = '20260101000410_open.sql';
+        const AFTER = '20260101000420_after.sql';
+        write(
+          OPEN,
+          `-- cosmo: no-transaction
+CREATE TABLE IF NOT EXISTS nt_before (id int);
+BEGIN;
+CREATE TABLE IF NOT EXISTS nt_open (id int);`,
+        );
+        write(AFTER, 'CREATE TABLE tx_after (id int);');
+        const open = await runCli([...base, '--no-pull']);
+        assert(open.code === 4, `an open transaction fails: ${open.out}`);
+        assertContains(
+          open.err,
+          `${OPEN} left a transaction open: statements 2–3 rolled back with it, statements 1–1 stayed applied; nothing recorded, the file stays pending — end the transaction it opens with COMMIT`,
+        );
+        assert(await tableExists(url, 'nt_before'), 'statement 1 stayed');
+        assert(!(await tableExists(url, 'nt_open')), 'statement 3 rolled back');
+        assert(
+          !(await tableExists(url, 'tx_after')),
+          'the next file never ran',
+        );
+        const names = await ledgerNames(url);
+        assert(
+          !names.includes(OPEN) && !names.includes(AFTER),
+          `no ledger rows: ${names}`,
+        );
+        write(
+          OPEN,
+          `-- cosmo: no-transaction
+CREATE TABLE IF NOT EXISTS nt_before (id int);
+BEGIN;
+CREATE TABLE IF NOT EXISTS nt_open (id int);
+COMMIT;`,
+        );
+        const closed = await runCli([...base, '--no-pull']);
+        assert(closed.code === 0, `closed: ${closed.err}`);
+        assert(
+          (await ledgerNames(url)).includes(AFTER) &&
+            await tableExists(url, 'tx_after'),
+          'both recorded once the file commits',
+        );
+        // A failure inside the file's own transaction took that
+        // transaction's statements with it: the message says which stayed.
+        const INSIDE = '20260101000430_inside.sql';
+        write(
+          INSIDE,
+          `-- cosmo: no-transaction
+CREATE TABLE IF NOT EXISTS nt_kept (id int);
+BEGIN;
+CREATE TABLE nt_gone (id int);
+SELECT 1/0;
+COMMIT;`,
+        );
+        const inside = await runCli([...base, '--no-pull']);
+        assert(inside.code === 4, 'a failure inside exits 4');
+        assertContains(inside.err, `${INSIDE} statement 4 (line 5): `);
+        assertContains(
+          inside.err,
+          'no-transaction file: it failed inside the transaction it opened: statements 2–3 rolled back with it, statements 1–1 stayed applied; the file stays pending',
+        );
+        assert(await tableExists(url, 'nt_kept'), 'statement 1 stayed');
+        assert(!(await tableExists(url, 'nt_gone')), 'statement 3 rolled back');
+        // Opened first and failed at once: nothing before it, one lost.
+        write(
+          INSIDE,
+          `-- cosmo: no-transaction
+BEGIN;
+SELECT 1/0;`,
+        );
+        const opening = await runCli([...base, '--no-pull']);
+        assertContains(
+          opening.err,
+          'it failed inside the transaction it opened: statement 1 rolled back with it, nothing before it stayed applied; the file stays pending',
+        );
+        write(
+          INSIDE,
+          `-- cosmo: no-transaction
+CREATE TABLE IF NOT EXISTS nt_kept (id int);
+BEGIN;
+CREATE TABLE nt_gone (id int);
+COMMIT;`,
+        );
+        const fixed = await runCli([...base, '--no-pull']);
+        assert(fixed.code === 0, `fixed: ${fixed.err}`);
       },
     );
 
@@ -761,6 +850,49 @@ test('cosmo migrate: racing ledger create, session state a file sets, splitter b
       );
 
       await t.step(
+        "B409: SET SESSION AUTHORIZATION is the file's, never the ledger's",
+        async () => {
+          // pg_dump --use-set-session-authorization writes ownership this
+          // way; RESET ROLE does not undo it, and neither does RESET ALL.
+          write(
+            '20260201000410_auth.sql',
+            `SET SESSION AUTHORIZATION ${ROLE};\nCREATE TABLE auth_t (id int);\n`,
+          );
+          write(
+            '20260201000420_auth_nt.sql',
+            `-- cosmo: no-transaction\nSET SESSION AUTHORIZATION ${ROLE};\nCREATE TABLE auth_nt (id int);\n`,
+          );
+          write(
+            '20260201000430_auth_after.sql',
+            'CREATE TABLE auth_after AS SELECT session_user::text AS who;\n',
+          );
+          const result = await runCli(base);
+          assert(result.code === 0, `applied: ${result.err}`);
+          const [{ me }] = await admin.unsafe('SELECT session_user AS me');
+          const names = await ledgerNames(url);
+          for (
+            const name of [
+              '20260201000410_auth.sql',
+              '20260201000420_auth_nt.sql',
+              '20260201000430_auth_after.sql',
+            ]
+          ) {
+            assert(names.includes(name), `${name} recorded`);
+          }
+          const owners = await admin.unsafe(
+            "SELECT tablename, tableowner FROM pg_tables WHERE tablename LIKE 'auth_%' ORDER BY tablename",
+          );
+          assertSame(
+            owners.map((row) => `${row.tablename}:${row.tableowner}`).join(),
+            `auth_after:${me},auth_nt:${ROLE},auth_t:${ROLE}`,
+            'each file owns what it wrote',
+          );
+          const [{ who }] = await admin.unsafe('SELECT who FROM auth_after');
+          assertSame(who, me, 'the next file runs as the session user');
+        },
+      );
+
+      await t.step(
         'B125: a multi-action rule and a BEGIN ATOMIC body apply whole',
         async () => {
           const [{ version }] = await admin.unsafe(
@@ -857,6 +989,10 @@ test('cosmo migrate: baseline, status before the ledger, config surface, pull ha
           [
             { ...config, migrations: { lockTimeout: '5s' } },
             'migrations.lockTimeout',
+          ],
+          [
+            { ...config, migrations: { statementTimeout: 1.5 } },
+            'migrations.statementTimeout',
           ],
         ] as [unknown, string][]
       ) {
@@ -2050,5 +2186,136 @@ export type Models = { gadget: ModelEntry<Gadget>; post: ModelEntry<Post> };
       }
     });
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+test('cosmo migrate: statement_timeout and the shape hints (B411)', async (t) => {
+  await withDatabase('migrate_timeouts', undefined, async (url) => {
+    const dir = makeProjectDir();
+    const migrations = join(dir, 'migrations');
+    mkdirSync(migrations);
+    const write = (name: string, text: string): void =>
+      writeFileSync(join(migrations, name), text);
+    const admin = postgres(url, { prepare: false, onnotice: () => {} });
+    const database = new URL(url).pathname.slice(1);
+    const base = ['migrate', '--url', url, '--dir', migrations, '--no-pull'];
+    try {
+      await t.step(
+        "a database's statement_timeout guards app queries, not migrations",
+        async () => {
+          // A guard against runaway app queries, as production sets it.
+          await admin.unsafe(
+            `ALTER DATABASE "${database}" SET statement_timeout = '100ms'`,
+          );
+          write(
+            '20260101000100_slow.sql',
+            'CREATE TABLE slow (id int);\nSELECT pg_sleep(0.3);',
+          );
+          write(
+            '20260101000200_slow_nt.sql',
+            '-- cosmo: no-transaction\nSELECT pg_sleep(0.3);\nCREATE TABLE slow_nt (id int);',
+          );
+          const result = await runCli(base);
+          assert(result.code === 0, `both apply: ${result.err}`);
+          assert(
+            await tableExists(url, 'slow') && await tableExists(url, 'slow_nt'),
+            'both ran whole',
+          );
+        },
+      );
+
+      await t.step('a directive caps a file', async () => {
+        write(
+          '20260101000300_capped.sql',
+          '-- cosmo: statement-timeout 50\nSELECT pg_sleep(0.3);',
+        );
+        const result = await runCli(base);
+        assert(result.code === 4, `capped: ${result.code}`);
+        assertContains(
+          result.err,
+          'canceling statement due to statement timeout',
+        );
+        write(
+          '20260101000300_capped.sql',
+          '-- cosmo: statement-timeout 50\nSELECT 1;',
+        );
+        const fixed = await runCli(base);
+        assert(fixed.code === 0, `fixed: ${fixed.err}`);
+      });
+
+      await t.step('migrations.statementTimeout caps every file', async () => {
+        await admin.unsafe(
+          `ALTER DATABASE "${database}" RESET statement_timeout`,
+        );
+        writeFileSync(
+          join(dir, 'cosmo.json'),
+          JSON.stringify({
+            migrations: { dir: 'migrations', statementTimeout: 50 },
+          }),
+        );
+        write('20260101000400_setting.sql', 'SELECT pg_sleep(0.3);');
+        const result = await runCli([
+          ...base,
+          '--config',
+          join(dir, 'cosmo.json'),
+        ]);
+        assert(result.code === 4, `the setting caps: ${result.code}`);
+        assertContains(
+          result.err,
+          'canceling statement due to statement timeout',
+        );
+        // A file's directive wins over the setting.
+        write(
+          '20260101000400_setting.sql',
+          '-- cosmo: statement-timeout 0\nSELECT pg_sleep(0.3);',
+        );
+        const wins = await runCli([
+          ...base,
+          '--config',
+          join(dir, 'cosmo.json'),
+        ]);
+        assert(wins.code === 0, `the directive wins: ${wins.err}`);
+      });
+
+      await t.step(
+        'a statement that refuses a transaction names the opt-out',
+        async () => {
+          write(
+            '20260101000500_concurrently.sql',
+            'CREATE INDEX CONCURRENTLY slow_id ON slow (id);',
+          );
+          const result = await runCli(base);
+          assert(result.code === 4, 'refused');
+          assertContains(result.err, 'cannot run inside a transaction block');
+          assertContains(
+            result.err,
+            'hint: this statement cannot run inside a transaction — put `-- cosmo: no-transaction` in the leading comment block of a file of its own',
+          );
+          rmSync(join(migrations, '20260101000500_concurrently.sql'));
+        },
+      );
+
+      await t.step(
+        'a new enum value used where it is added names the split',
+        async () => {
+          await admin.unsafe(`CREATE TYPE mood AS ENUM ('calm')`);
+          write(
+            '20260101000600_enum.sql',
+            "ALTER TYPE mood ADD VALUE 'tense';\nCREATE TABLE moods (m mood DEFAULT 'tense');",
+          );
+          const result = await runCli(base);
+          assert(result.code === 4, 'refused');
+          assertContains(result.err, 'unsafe use of new value');
+          assertContains(
+            result.err,
+            'hint: an enum value cannot be used in the transaction that adds it — move its first use into a later migration file',
+          );
+          rmSync(join(migrations, '20260101000600_enum.sql'));
+        },
+      );
+    } finally {
+      await admin.end();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

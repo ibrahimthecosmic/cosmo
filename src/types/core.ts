@@ -470,12 +470,15 @@ export interface BytesHandle {
   readonly size: number;
   /** The bytes, pulled a chunk at a time (`chunk`, default 1 MiB). */
   stream(options?: { chunk?: number }): ReadableStream<Uint8Array>;
-  /** Bytes `[start, end)`, clamped to the value. */
+  /** Bytes `[start, end)`, its bounds read as `Blob.slice` reads them: a
+   * negative bound counts from the end (`slice(-5)` is the last five
+   * bytes), then both clamp to `[0, size]`; `end <= start` is empty. */
   slice(start: number, end?: number): Promise<Uint8Array>;
   /** The whole value. */
   bytes(): Promise<Uint8Array>;
   /** Throws: a handle is not data — read its bytes, or leave the column out
-   * of the `select`. */
+   * of the `select`. (`structuredClone`, and so `postMessage`, cannot be
+   * refused: a handle clones as a bare `{ size }`.) */
   toJSON(): never;
 }
 

@@ -201,8 +201,8 @@ export async function runStatement<T extends unknown[]>(
     // Built here, inside the caller's await, so the stack reaches the call
     // site (B371): a deadline's error rather than in the timer that fired
     // it, and a pass-through with the caller's frames and the statement.
-    if (timeout !== undefined && error === timeout.signal.reason) {
-      error = (error as TimeoutReason).error();
+    if (error instanceof TimeoutReason) {
+      error = error.error();
     } else if (isPostgresError(error)) passThrough(error, op);
     if (core.ended !== undefined) {
       error = aborted(core.ended, error);
@@ -257,9 +257,13 @@ export function bytesReader(
 
 /** What a `queryTimeout` deadline aborts with: the `QueryTimeoutError`'s
  * facts, taken when the timer fired, for `runStatement` to build the error
- * from inside the caller's await (B371). */
-interface TimeoutReason {
-  error(): QueryTimeoutError;
+ * from inside the caller's await (B371) — its own deadline's, or a span's
+ * (`spanDeadline`). */
+class TimeoutReason {
+  readonly error: () => QueryTimeoutError;
+  constructor(error: () => QueryTimeoutError) {
+    this.error = error;
+  }
 }
 
 /** A driver error cosmo does not map (a trigger's `RAISE`, a missing
@@ -479,34 +483,53 @@ export const WRITE_GRACE_MS = 2000;
 function deadline(
   core: ClientCore,
   op: Op,
-  statement: Fragment,
+  statement?: Fragment,
 ): { signal: AbortSignal; clear(): void } | undefined {
   const ms = core.queryTimeout;
   if (ms === undefined || op.untimed === true) return undefined;
   const controller = new AbortController();
   const timer = setTimeout(() => {
     // Which wait it was (B238): `startedAt` is set once the statement is
-    // the one its connection's backend works on (timing, above).
-    const started =
+    // the one its connection's backend works on (timing, above). A span
+    // of statements (`spanDeadline`) is under way by construction.
+    const started = statement === undefined ||
       (statement as unknown as { startedAt?: number }).startedAt! > 0;
     const pool = started || core.transaction === true
       ? undefined
       : poolMetrics(core.sql);
     // The facts now; the error itself in the awaiting function (B371).
-    const reason: TimeoutReason = {
-      error: () =>
-        new QueryTimeoutError({
-          model: op.model,
-          verb: op.verb,
-          timeoutMs: ms,
-          started,
-          pool,
-        }),
-    };
+    const reason = new TimeoutReason(() =>
+      new QueryTimeoutError({
+        model: op.model,
+        verb: op.verb,
+        timeoutMs: ms,
+        started,
+        pool,
+      })
+    );
     controller.abort(reason);
   }, ms);
   (timer as { unref?: () => void }).unref?.();
   return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+/** A `queryTimeout` deadline over a span of work rather than one statement
+ * (B407): a streamed `LazyBytes` write, whose COPY waits on the app's source
+ * and is no statement `runStatement` could time. Its signal goes to every
+ * statement of the span, which `runStatement` turns into the
+ * `QueryTimeoutError` as it does its own; `timedOut` does the same for what
+ * rejected outside one. Undefined without the option. */
+export function spanDeadline(
+  core: ClientCore,
+  op: Op,
+): { signal: AbortSignal; clear(): void } | undefined {
+  return deadline(core, op);
+}
+
+/** `raised` as the caller sees it: a deadline's reason becomes its
+ * `QueryTimeoutError`, built here, in the awaiting function (B371). */
+export function timedOut(raised: unknown): unknown {
+  return raised instanceof TimeoutReason ? raised.error() : raised;
 }
 
 /** Await one dispatched statement under the caller's cancellation contract

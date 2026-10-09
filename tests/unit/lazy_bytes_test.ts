@@ -90,21 +90,47 @@ test('lazy bytes: a null descriptor reads null', () => {
 test('lazy bytes: a chunk is one statement pinned to key and xmin', async () => {
   // The driver hands back a Buffer on Node: the handle returns a plain view.
   const stored = new Uint8Array([9, 1, 2, 3, 4, 5, 9]).subarray(1, 6);
-  const reader = readerOf(() => [{ b: stored }]);
-  const bytes = await handle(reader, 5).slice(-3, 99);
-  assertEq([...bytes], [1, 2, 3, 4, 5], 'clamped to [0, size)');
+  const reader = readerOf((statement) => {
+    const [from, length] = render(statement).params as number[];
+    return [{ b: stored.subarray(from - 1, from - 1 + length) }];
+  });
+  const bytes = await handle(reader, 5).slice(0, 99);
+  assertEq([...bytes], [1, 2, 3, 4, 5], 'clamped to [0, size]');
   assert(bytes.constructor === Uint8Array, 'a plain Uint8Array');
-  const { text, params } = render(reader.ran[0]);
+  const { text, params, types } = render(reader.ran[0]);
   assertEq(
     text,
     'select substring("picture" from $1 for $2) as b from "public"."uploads" where "id" = $3::integer and "kind" = $4::text and xmin = $5::xid',
     'the chunk statement',
   );
   assertEq(params, [1, 5, '7', 'a', '42'], 'its parameters');
+  // Each key's text binds untyped, parsed by its cast (B404): typed by the
+  // cast, the driver would serialize it as that type.
+  assertEq(types.slice(2, 4), [705, 705], 'the keys bind as unknown');
+  // Bounds as Blob.slice reads them (B412): a negative one counts from the
+  // end, then both clamp.
+  for (
+    const [start, end, want] of [
+      [-3, undefined, [3, 4, 5]],
+      [-3, 99, [3, 4, 5]],
+      [0, -1, [1, 2, 3, 4]],
+      [-99, 2, [1, 2]],
+      [1, -99, []],
+      [-1, -2, []],
+      [-Infinity, Infinity, [1, 2, 3, 4, 5]],
+    ] as [number, number | undefined, number[]][]
+  ) {
+    assertEq(
+      [...await handle(reader, 5).slice(start, end)],
+      want,
+      `slice(${start}, ${end})`,
+    );
+  }
+  const ran = reader.ran.length;
   // A range past the end, or backwards, reads nothing and runs nothing.
   assertEq((await handle(reader, 5).slice(4, 2)).length, 0, 'backwards');
   assertEq((await handle(reader, 5).slice(NaN, 0)).length, 0, 'NaN start');
-  assertEq(reader.ran.length, 1, 'no statement for an empty range');
+  assertEq(reader.ran.length, ran, 'no statement for an empty range');
 });
 
 test('lazy bytes: the failures a read names', async () => {
@@ -321,6 +347,116 @@ test('lazy bytes: COPY aborts on a bad chunk or a broken sink', async () => {
     copyBytes(copyDriver(late), 't', chunks(new Uint8Array([1])), 'x'),
     (error) => error instanceof Error && error.message === 'late',
     'a failed end',
+  );
+});
+
+test('lazy bytes: a signal aborts the COPY at any wait (B407)', async () => {
+  const reason = new Error('withdrawn');
+  // Already aborted: nothing opens.
+  let opened = false;
+  const never = (() => ({
+    writable: () => {
+      opened = true;
+      return Promise.resolve(new Sink(10));
+    },
+  })) as unknown as Sql;
+  await rejects(
+    copyBytes(never, 't', chunks(), 'x', AbortSignal.abort(reason)),
+    (error) => error === reason,
+    'aborted before',
+  );
+  assert(!opened, 'no COPY for an aborted call');
+  // A stream that stalls: the abort settles the pending read, cancels the
+  // stream with the reason and destroys the sink.
+  const stalled = new Sink(10);
+  let cancelled: unknown;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1]));
+    },
+    cancel(why) {
+      cancelled = why;
+    },
+  });
+  const controller = new AbortController();
+  const pending = copyBytes(
+    copyDriver(stalled),
+    't',
+    stream,
+    'x',
+    controller.signal,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.abort(reason);
+  await rejects(pending, (error) => error === reason, 'a stalled stream');
+  assertEq(cancelled, reason, 'the stream cancelled with the reason');
+  assertEq(stalled.destroyed, reason, 'the COPY aborted');
+  assertEq(stalled.lines.length, 1, 'what came before was written');
+  // A drain that never comes.
+  const full = new Sink(10);
+  full.write = (line) => (full.lines.push(line), false);
+  const drain = new AbortController();
+  let returned = false;
+  const source = (async function* () {
+    try {
+      yield new Uint8Array([1]);
+      yield new Uint8Array([2]);
+    } finally {
+      returned = true;
+    }
+  })();
+  const waiting = copyBytes(copyDriver(full), 't', source, 'x', drain.signal);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  drain.abort(reason);
+  await rejects(waiting, (error) => error === reason, 'a drain');
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert(returned, 'the iterator returned');
+  // An end that never finishes.
+  const stuck = new Sink(10);
+  stuck.end = () => {};
+  const ending = new AbortController();
+  const finishing = copyBytes(
+    copyDriver(stuck),
+    't',
+    chunks(new Uint8Array([1])),
+    'x',
+    ending.signal,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  ending.abort(reason);
+  await rejects(finishing, (error) => error === reason, 'the end');
+  assertEq(stuck.destroyed, reason, 'destroyed at the end too');
+  // A failure cancels a stream source, and an iterable with no `return`
+  // is left as it is.
+  let streamCancelled: unknown;
+  const bad = new ReadableStream<unknown>({
+    start(controller) {
+      controller.enqueue('text');
+    },
+    cancel(why) {
+      streamCancelled = why;
+    },
+  });
+  await rejects(
+    copyBytes(
+      copyDriver(new Sink(10)),
+      't',
+      bad as ReadableStream<Uint8Array>,
+      'x',
+    ),
+    (error) => error instanceof CosmoError,
+    'a bad chunk from a stream',
+  );
+  assert(streamCancelled instanceof CosmoError, 'the stream cancelled');
+  const bare: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]: () => ({
+      next: () => Promise.resolve({ done: false, value: 'x' as never }),
+    }),
+  };
+  await rejects(
+    copyBytes(copyDriver(new Sink(10)), 't', bare, 'x'),
+    (error) => error instanceof CosmoError,
+    'an iterator without return',
   );
 });
 

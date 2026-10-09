@@ -37,7 +37,7 @@ export interface BytesHandle {
   readonly size: number;
   /** The bytes, pulled chunk by chunk (default 1 MiB). */
   stream(options?: { chunk?: number }): ReadableStream<Uint8Array>;
-  /** Bytes `[start, end)`, clamped to the value. */
+  /** Bytes `[start, end)`, read as `Blob.slice` reads its bounds. */
   slice(start: number, end?: number): Promise<Uint8Array>;
   /** The whole value. */
   bytes(): Promise<Uint8Array>;
@@ -103,6 +103,17 @@ select substring(picture from $1 for $2) as b
 from public.uploads where id = $3::integer and xmin = $4::xid
 ```
 
+Each key binds as the text the descriptor read (`key::text`), typed `unknown`
+and parsed by its cast (B404). Typed by the cast, the driver serialized the
+string as that type: a `bool` key's `'true'` became `f`, and a handle read
+another row's bytes; a timestamp went through `Date`, losing microseconds; a
+`bytea` key was hex-encoded from its text's own characters.
+
+**`slice(start, end)`** reads its bounds as `Blob.slice` does (B412): a negative
+bound counts from the end of the value, then both clamp to `[0, size]`, and
+`end <= start` is empty — `slice(-5)` is the last five bytes. A bound is
+truncated to an integer, and `NaN` is `0`.
+
 **Consistency: the row version is pinned.** Outside a transaction a chunk that
 finds no row raises **`BytesChangedError`** (a `CosmoError` subclass carrying
 `model` and `prop`): the row was updated or deleted since the read; read it
@@ -121,7 +132,11 @@ a web `ReadableStream`, so it runs on Node, Deno, Bun and workerd alike.
 
 **Leaving the process.** `toJSON` throws a `CosmoError` (`invalid-query`) naming
 the field — a silent marker in a JSON response would hide missing data. Read the
-bytes, or leave the column out of the `select`.
+bytes, or leave the column out of the `select`. `structuredClone` — what
+`postMessage` to a worker does — cannot be refused the same way: a class
+instance clones as a plain object of its own fields, so a handle arrives as
+`{ size }`, with no methods and no way to read its bytes (B412). Read the bytes
+before handing a row to a worker.
 
 ## Writes
 
@@ -142,6 +157,34 @@ Not chunked `col = col || $chunk`: that rewrites the value per chunk. The
 server's 1 GB field limit stands. A stream value anywhere else — `createMany`,
 `upsert`, a nested write — is refused by name; a `Uint8Array` works everywhere,
 as on any `bytea` column.
+
+**What triggers see** (B412). The row is written in two statements, so its row
+triggers fire twice: a streamed `create` fires `INSERT` with the column empty
+(`''::bytea`, the placeholder a `NOT NULL` column needs), then `UPDATE` with the
+bytes; a streamed `update` fires `UPDATE` for the rest of the payload (when it
+has any) and `UPDATE` again for the bytes. An audit trigger logs both, and a
+`BEFORE UPDATE` trigger that bumps an `updated_at` or a version column bumps it
+twice. Both statements run in one transaction, so no other session sees the
+placeholder.
+
+**Cancellation** (B407). The COPY waits on the app's source, which no statement
+deadline sees: a stalled upload used to hold its connection, its transaction and
+its row locks until the process ended. The call's `signal` and `queryTimeout`
+now cover the whole streamed write — `queryTimeout` armed once, at the call's
+start, over every statement and the COPY between them. On an abort or the
+deadline the COPY is aborted (its transaction rolls back) and the call rejects
+with the signal's reason or a `QueryTimeoutError`, as any statement does. Any
+failure — an abort, a chunk that is not a `Uint8Array`, a COPY error — cancels a
+`ReadableStream` source with the error and returns an `AsyncIterable`'s
+iterator, so a file or network stream behind it is closed.
+
+**Beside other statements in one transaction** (B408). A streamed write holds
+its transaction's connection in COPY mode for as long as the source takes. A
+statement issued meanwhile on that transaction — `Promise.all` over a streamed
+`create` and a `count`, two streamed writes, a `$execute` — waits behind the
+COPY and runs when it ends, in the order it came (driver fork v3.8.18; before,
+it failed with the driver's raw `COPY_IN_PROGRESS`). Outside a transaction each
+call takes a pool connection of its own.
 
 ## Not large objects
 

@@ -15,8 +15,10 @@ error messages read, a memory-starved host, and every Postgres type; then the
 twenty-third's (B379–B394): randomized aggregates and concurrency, injection
 fuzz, DDL under a warm app, sharing the database, a year compressed, an agent
 writing the app, and the suite mutated; then the twenty-fourth's (B395–B402):
-randomized nested reads, one huge value, and randomized schema evolution; and
-`LazyBytes` (B403), the large `bytea` it called for.
+randomized nested reads, one huge value, and randomized schema evolution;
+`LazyBytes` (B403), the large `bytea` it called for; and the twenty-fifth's
+(B404–B412): `LazyBytes` attacked, values JavaScript and Postgres disagree on,
+and the migration pipeline fuzzed.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -99,8 +101,35 @@ failing with it no longer retries on a timer. A cursor over a `distinct` read
 pages through the rows of the plain `distinct` read (B398): each group once, a
 backward page the same rows.
 
+`BytesHandle.slice()` reads its bounds as `Blob.slice` does (B412): a negative
+bound counts from the end (`slice(-5)` is the last five bytes) where it clamped
+to 0. A streamed `LazyBytes` write obeys its `signal` and `queryTimeout`, which
+covers the whole write (B407): a stalled source used to hold its connection and
+transaction forever; it now rejects with the signal's reason or a
+`QueryTimeoutError`, and a failed write cancels its source. A handle over a
+`bool`, timestamp, `date` or `bytea` primary key reads its own row (B404; a
+`bool` key read another row's bytes). A live query keyed by a `numeric` past
+2^53 or by timestamps microseconds apart follows every row again (B405; an
+update could leave it stale). The driver fork moves to **v3.8.18** (B408): a
+statement issued in a `$transaction` beside a streamed write waits for its
+`COPY` instead of failing with the driver's `COPY_IN_PROGRESS`.
+
+`cosmo migrate` runs each file with `statement_timeout = 0` (B411): a database's
+or role's own cap no longer kills a long index build;
+`migrations.statementTimeout` or `-- cosmo: statement-timeout <ms>` sets one. A
+`-- cosmo: no-transaction` file that leaves its own `BEGIN` open now fails by
+name and is rolled back (B406) — it used to be reported applied while its ledger
+row rolled back with it. A file that runs `SET SESSION AUTHORIZATION` records
+(B409). The splitter takes non-ASCII dollar-quote tags and an `E''` string
+continued across a newline (B410), both refused before.
+
 ### Added
 
+- **`migrations.statementTimeout` and `-- cosmo: statement-timeout <ms>`**
+  (B411): a cap on each migration statement, `0` (none) by default whatever the
+  server's own. And two hints on a failed file: a statement that cannot run
+  inside a transaction names `-- cosmo: no-transaction`, and a new enum value
+  used where it is added says to move its first use into a later file.
 - **`LazyBytes`** (B403, `specs/lazy-bytes.md`): tag a `bytea` column and a read
   carries a `BytesHandle` in its place — the value's `size`, and `stream()`,
   `slice()` and `bytes()` reading it in chunks, one statement each, pinned to

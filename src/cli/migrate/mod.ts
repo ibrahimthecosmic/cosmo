@@ -46,6 +46,7 @@ import {
 } from './ledger.ts';
 import {
   checksum,
+  firstKeyword,
   identifiers,
   isCopyFromStdin,
   isTransactionControl,
@@ -77,6 +78,9 @@ export interface MigrationFile {
   squashes?: { first: string; last: string };
   /** `-- cosmo: lock-timeout <ms>` (B236): over `migrations.lockTimeout`. */
   lockTimeout?: number;
+  /** `-- cosmo: statement-timeout <ms>` (B411): over
+   * `migrations.statementTimeout`. */
+  statementTimeout?: number;
 }
 
 /** Whether `name` falls in a squash file's range. */
@@ -206,6 +210,9 @@ export function loadMigrationFiles(dir: string): MigrationFile[] {
         ...(directives.lockTimeout === undefined
           ? {}
           : { lockTimeout: directives.lockTimeout }),
+        ...(directives.statementTimeout === undefined
+          ? {}
+          : { statementTimeout: directives.statementTimeout }),
       });
     } catch (error) {
       // parseDirectives/splitStatements throw SplitError only.
@@ -366,6 +373,9 @@ export interface MigrateOptions extends ConnectionOptions {
   /** Each statement's `lock_timeout`, ms (B236; `0` waits as long as it
    * takes). Default `DEFAULT_LOCK_TIMEOUT`; a file's directive wins. */
   lockTimeout?: number;
+  /** Each statement's `statement_timeout`, ms (B411). Default `0`, no cap
+   * whatever the server's own; a file's directive wins. */
+  statementTimeout?: number;
   /** The wait before attempt `n + 1` of a file that tripped it (tests). */
   lockBackoff?: (attempt: number) => number;
   /** The CLI's session: SIGINT / SIGTERM cancel the statement in flight
@@ -653,7 +663,10 @@ export async function applyMigrations(
       const ms = await applyWithRetry(
         session,
         file,
-        file.lockTimeout ?? options.lockTimeout ?? DEFAULT_LOCK_TIMEOUT,
+        {
+          lock: file.lockTimeout ?? options.lockTimeout ?? DEFAULT_LOCK_TIMEOUT,
+          statement: file.statementTimeout ?? options.statementTimeout ?? 0,
+        },
         options.lockBackoff ?? lockBackoff,
         1,
       );
@@ -947,11 +960,18 @@ async function recreateDatabase(
  * advisory lock makes that a backstop (B178). A no-transaction file is
  * refused when it meets an invalid index, and fails when it leaves one
  * (B176); a signal cancels the statement in flight (B179). */
+/** A file's `lock_timeout` (B236) and `statement_timeout` (B411), ms. */
+interface Timeouts {
+  lock: number;
+  statement: number;
+}
+
 async function applyFile(
   session: Session,
   file: MigrationFile,
-  lockTimeout: number,
+  timeouts: Timeouts,
 ): Promise<number> {
+  const lockTimeout = timeouts.lock;
   const { sql, guard, ledger } = session;
   const started = monotonicNow();
   // Which step failed: a statement index, or -1 for the ledger insert.
@@ -979,9 +999,13 @@ async function applyFile(
     // A lock wait counts against it from the file's first statement on
     // (B236); a failure here is reported as statement 1's, which it guards.
     current = 0;
+    // And `statement_timeout` (B411): a database's or role's own cap is a
+    // guard for app queries, and an index build that ran in dev must not
+    // die in production on one nobody set for migrations.
+    const set = SET_TIMEOUT[String(file.noTransaction)];
     await guard.run(
       tx.unsafe(
-        `${SET_LOCK_TIMEOUT[String(file.noTransaction)]}${lockTimeout}`,
+        `${set}lock_timeout = ${lockTimeout}; ${set}statement_timeout = ${timeouts.statement}`,
       ),
     );
     for (let index = 0; index < file.statements.length; index++) {
@@ -989,6 +1013,18 @@ async function applyFile(
       await guard.run(tx.unsafe(file.statements[index].text));
     }
     current = -1;
+    // A no-transaction file that opened a transaction and never ended it
+    // (B406): the ledger row would join it, and the session's close roll
+    // both back after a run that reported the file applied.
+    if (file.noTransaction && await openTransaction(session)) {
+      await guard.run(sql.unsafe('ROLLBACK'));
+      throw new MigrationError({
+        message: `cosmo migrate: ${file.name} left a transaction open: ${
+          sinceBegin(file, file.statements.length)
+        }; nothing recorded, the file stays pending — end the transaction it opens with COMMIT`,
+        file: file.name,
+      });
+    }
     const [left] = file.noTransaction ? await leftBehind() : [];
     if (left !== undefined) {
       throw new MigrationError({
@@ -1000,7 +1036,10 @@ async function applyFile(
       });
     }
     // The file's `SET ROLE` is its own, not the ledger's: a less
-    // privileged role could not record the row (B124).
+    // privileged role could not record the row (B124). So is its `SET
+    // SESSION AUTHORIZATION` (`pg_dump --use-set-session-authorization`),
+    // which `RESET ROLE` leaves in place (B409).
+    await guard.run(tx.unsafe('RESET SESSION AUTHORIZATION'));
     await guard.run(tx.unsafe('RESET ROLE'));
     await guard.run(insertLedgerRow(tx, ledger, {
       name: file.name,
@@ -1013,9 +1052,10 @@ async function applyFile(
     if (file.noTransaction) await run(sql);
     else await sql.begin((tx) => run(tx));
     // Session state a file set (a plain `SET` outlives its transaction)
-    // never reaches the next file. `RESET ALL` leaves the role alone, and
-    // takes the orphan check with it.
+    // never reaches the next file. `RESET ALL` leaves the role and the
+    // session authorization alone, and takes the orphan check with it.
     await guard.run(sql.unsafe('RESET ALL'));
+    await guard.run(sql.unsafe('RESET SESSION AUTHORIZATION'));
     await guard.run(sql.unsafe('RESET ROLE'));
     await guard.run(sql.unsafe(CHECK_CONNECTION));
   } catch (error) {
@@ -1053,8 +1093,18 @@ async function applyFile(
     }
     const statement = file.statements[current];
     const firstLine = statement.text.split('\n')[0];
+    // A failure inside a transaction the file opened itself (B406) took
+    // that transaction's statements with it: end it, so the next read and
+    // the message see what stayed.
+    const own = file.noTransaction && guard.signal === undefined &&
+      await openTransaction(session).catch(() => false);
+    if (own) await sql.unsafe('ROLLBACK').catch(() => {});
     const left = file.noTransaction ? await leftBehind().catch(() => []) : [];
-    const outcome = (file.noTransaction && current > 0
+    const outcome = (own
+      ? `no-transaction file: it failed inside the transaction it opened: ${
+        sinceBegin(file, current)
+      }; the file stays pending`
+      : file.noTransaction && current > 0
       ? `no-transaction file: statements 1–${current} stayed applied and ` +
         'the file stays pending; make them idempotent and re-run'
       : file.noTransaction
@@ -1082,7 +1132,9 @@ async function applyFile(
     }
     throw new MigrationError({
       message:
-        `cosmo migrate: ${where}: ${message}\n  ${firstLine}\n  ${outcome}`,
+        `cosmo migrate: ${where}: ${message}\n  ${firstLine}\n  ${outcome}${
+          shapeHint(error, file)
+        }`,
       ...detail,
     });
   } finally {
@@ -1091,12 +1143,68 @@ async function applyFile(
   return Math.round(monotonicNow() - started);
 }
 
-/** `SET [LOCAL] lock_timeout = `, by `noTransaction`: a transactional
- * file's ends with its transaction, a no-transaction file's with the
- * `RESET ALL` after it. A lookup, as `MODE` is. */
-const SET_LOCK_TIMEOUT: Record<string, string> = lookup({
-  true: 'SET lock_timeout = ',
-  false: 'SET LOCAL lock_timeout = ',
+/** The way out of a failure the file's shape caused (B411), as a line to
+ * append; empty for any other. */
+function shapeHint(error: unknown, file: MigrationFile): string {
+  const code = (error as { code?: string }).code;
+  // 25001: CREATE INDEX CONCURRENTLY, VACUUM, REINDEX CONCURRENTLY, ALTER
+  // SYSTEM… refuse a transaction block.
+  if (code === '25001' && !file.noTransaction) {
+    return '\n  hint: this statement cannot run inside a transaction — put `-- cosmo: no-transaction` in the leading comment block of a file of its own (specs/migrations.md)';
+  }
+  // 55P04: an enum value added by ALTER TYPE … ADD VALUE is unusable until
+  // the transaction that added it commits.
+  if (code === '55P04') {
+    return '\n  hint: an enum value cannot be used in the transaction that adds it — move its first use into a later migration file';
+  }
+  return '';
+}
+
+/** Whether the session is inside a transaction block, open or failed
+ * (B406): `SAVEPOINT` is refused outside one (25P01) and in a failed one
+ * (25P02), and taken in an open one — which the `ROLLBACK` that follows a
+ * true answer ends with the rest. Any other refusal (a lost connection)
+ * answers true too: that `ROLLBACK` then fails with the real error. */
+async function openTransaction(session: Session): Promise<boolean> {
+  try {
+    await session.sql.unsafe('SAVEPOINT cosmo_transaction_status');
+  } catch (error) {
+    return (error as { code?: string }).code !== '25P01';
+  }
+  return true;
+}
+
+/** What a transaction a no-transaction file opened, rolled back as of
+ * statement `until` (exclusive), took with it: the statements from its last
+ * `BEGIN` / `START TRANSACTION` on. */
+function sinceBegin(file: MigrationFile, until: number): string {
+  let begin = -1;
+  for (let index = 0; index < until; index++) {
+    const word = firstKeyword(file.statements[index].text);
+    if (word === 'BEGIN' || word === 'START') begin = index;
+  }
+  // deno-coverage-ignore-start -- a transaction block opens only through a
+  // BEGIN or START TRANSACTION statement; the guard words a file that hides
+  // one where the splitter cannot see it.
+  if (begin === -1) {
+    return 'its statements since the transaction opened rolled back';
+  }
+  // deno-coverage-ignore-stop
+  const kept = begin === 0
+    ? 'nothing before it stayed applied'
+    : `statements 1–${begin} stayed applied`;
+  const lost = begin + 1 === until
+    ? `statement ${until}`
+    : `statements ${begin + 1}–${until}`;
+  return `${lost} rolled back with it, ${kept}`;
+}
+
+/** `SET [LOCAL] `, by `noTransaction`, for a file's timeouts: a
+ * transactional file's end with its transaction, a no-transaction file's
+ * with the `RESET ALL` after it. A lookup, as `MODE` is. */
+const SET_TIMEOUT: Record<string, string> = lookup({
+  true: 'SET ',
+  false: 'SET LOCAL ',
 });
 
 /** A transactional file that trips `lock_timeout` is tried this many times
@@ -1127,12 +1235,13 @@ function lockTimedOut(error: unknown): boolean {
 async function applyWithRetry(
   session: Session,
   file: MigrationFile,
-  lockTimeout: number,
+  timeouts: Timeouts,
   backoff: (attempt: number) => number,
   attempt: number,
 ): Promise<number> {
+  const lockTimeout = timeouts.lock;
   try {
-    return await applyFile(session, file, lockTimeout);
+    return await applyFile(session, file, timeouts);
   } catch (error) {
     if (!lockTimedOut(error)) throw error;
     const failed = error as MigrationError;
@@ -1147,7 +1256,7 @@ async function applyWithRetry(
       return await applyWithRetry(
         session,
         file,
-        lockTimeout,
+        timeouts,
         backoff,
         attempt + 1,
       );

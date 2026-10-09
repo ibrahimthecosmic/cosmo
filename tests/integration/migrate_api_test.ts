@@ -56,6 +56,10 @@ test('cosmo/migrate: options are checked before anything connects', async () => 
       { url: 'postgres://x/y', lockTimeout: 1.5 },
       '`lockTimeout` must be a whole number of milliseconds',
     ],
+    [
+      { url: 'postgres://x/y', statementTimeout: -1 },
+      '`statementTimeout` must be a whole number of milliseconds (0 runs as long as it takes)',
+    ],
   ];
   for (const [options, fragment] of cases) {
     // deno-lint-ignore no-explicit-any
