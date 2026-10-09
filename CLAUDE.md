@@ -20,7 +20,9 @@ shipping on **Node.js and Deno**. It grew out of a specs‑and‑typings repo
    `cosmo migrate` (SQL migration files + ledger; `src/cli/migrate/`),
    `cosmo seed` (a module run against a client the command builds),
 4. `specs/` — per‑feature contracts (`specs/README.md` is the roadmap),
-5. `docs/` — user-facing guides, snippets type-checked (`deno task check:docs`).
+5. `docs/` — user-facing guides, snippets type-checked (`deno task check:docs`);
+   they ship in the package, and an error message cites the part that explains
+   it.
 
 Where the work stands — status, what is in flight, what is next, the release
 ritual and the environment bootstrap — lives in
@@ -42,7 +44,7 @@ managed with **pnpm** (`nodeModulesDir: manual` — Deno resolves the pnpm
 
 ````sh
 deno task check   # deno check src/mod.ts, src/migrate.ts, src/cli/main.ts, tests/type-tests.ts
-deno task check:docs  # type-check every ```ts snippet in docs/*.md (docs/check.ts)
+deno task check:docs  # type-check every ```ts snippet in docs/ (docs/check.ts)
 deno task check:docs --run  # …and run them against the seeded blog (needs Postgres)
 deno task test    # runtime + e2e tests (deno test; needs Postgres, see below)
 deno task test:coverage  # same + enforce 100% line/branch on src/cli, src/runtime
@@ -98,10 +100,13 @@ src/
                 migrate/ (mod = commands, split = statement splitter, ledger)
   runtime/      env/args/exit adapters — the only runtime-specific code
 specs/          per-feature contracts; README.md = roadmap + reading guide
-docs/           user guides (README.md = index); check.ts concatenates each
-                guide's ```ts blocks into a probe against examples/blog's
-                schema and `deno check`s it — a guide cannot drift from the
-                types; rejected shapes carry `// @ts-expect-error`
+docs/           user guides (README.md = index; agents.md = the map for
+                an app's coding agent), shipped in the package; a large guide
+                is a directory of parts (≤ 12 KB each, README.md lists them).
+                check.ts concatenates each guide's ```ts blocks into a probe
+                against examples/blog's schema and `deno check`s it — a guide
+                cannot drift from the types; rejected shapes carry
+                `// @ts-expect-error`
 examples/blog/  a consumer project installed from GitHub (own pnpm workspace,
                 own deno.json); CI runs its script on Node, Deno and Bun, and
                 `cosmo seed` over its src/seed.ts

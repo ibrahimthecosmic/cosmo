@@ -1,12 +1,14 @@
-// Type-checks the guides, plus ../README.md. Every ```ts block in docs/*.md
-// and README.md is a real snippet against the examples/blog schema: the
-// blocks of one guide are concatenated (imports hoisted, `./x.ts` imports
-// pointed at examples/blog/src, `cosmo` and `cosmo/migrate` mapped to src/)
-// into one probe module and `deno check`ed, so a snippet that stops compiling
-// fails `deno task check:docs`. Rejections a guide demonstrates carry
-// `// @ts-expect-error`, which fails the check when the line unexpectedly
-// compiles. A block preceded by `<!-- docs-check: skip -->` is documentation
-// only.
+// Type-checks the guides, plus ../README.md. Every ```ts block in docs/*.md,
+// in a guide directory's parts (docs/<guide>/*.md, read in the order its
+// README.md's "In this guide" lists them, B427) and in README.md is a real
+// snippet against the examples/blog schema: the blocks of one guide — a
+// file, or a directory's parts as one — are concatenated (imports hoisted,
+// `./x.ts` imports pointed at examples/blog/src, `cosmo` and `cosmo/migrate`
+// mapped to src/) into one probe module and `deno check`ed, so a snippet
+// that stops compiling fails `deno task check:docs`. Rejections a guide
+// demonstrates carry `// @ts-expect-error`, which fails the check when the
+// line unexpectedly compiles. A block preceded by `<!-- docs-check: skip -->`
+// is documentation only.
 //
 // `--run` (B277) executes the guides instead: each against a fresh copy of
 // a database built from examples/blog's migrations and seed (docs/run-db.ts,
