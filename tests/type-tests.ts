@@ -5829,6 +5829,26 @@ void client.user.findMany({
   cursor: { after: { name: 'a' } },
   take: 10,
 });
+// B424: a cursor token — the same values, as one string that survives JSON.
+const _token: string = client.user.cursorOf({ name: 'a', id: 3 });
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  cursor: { after: _token },
+  take: 10,
+});
+// A token read from a request is a plain string: no cast.
+declare const fromRequest: string;
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  cursor: { after: fromRequest },
+  take: 10,
+});
+// @ts-expect-error cursorOf takes the same values `after` does
+void client.user.cursorOf({ name: 1, id: 3 });
+// @ts-expect-error the primary key is always one of them
+void client.user.cursorOf({ name: 'a' });
+// Views walk by cursor too.
+const _viewToken: string = client.articleStats.cursorOf({ articleId: 1 });
 // B273: every live surface keeps its last emission.
 const _liveOne = client.user.findOne({ where: { id: 1 }, subscribe: true });
 type _liveCurrent = Expect<

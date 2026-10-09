@@ -1022,7 +1022,12 @@ export async function executeSingular(
 /** The returned tree of a write that set off a foreign-key action, read
  * again after it (B320, `mutate.ts#compileReread`) on `on` — the write's
  * transaction. Uncached: it runs only for such writes, and its values are
- * the row's. */
+ * the row's.
+ *
+ * `deleted` is a delete's own projection of its row, read before the
+ * cascade (B425): a translated model's shadow rows go with a hard-deleted
+ * row, so the re-read finds none — the translated columns come from the
+ * projection instead, and their absence is no missing translation. */
 export async function rereadSingular(
   core: ClientCore,
   op: Op,
@@ -1031,13 +1036,20 @@ export async function rereadSingular(
   on: Sql | undefined,
   image: readonly (string | null)[],
   signal?: AbortSignal,
+  deleted?: Rec,
 ): Promise<Rec> {
   const ctx = ctxFor(core, query, on);
+  if (deleted !== undefined) delete ctx.missingTranslation;
   const read = compileReread(ctx, model, query, image);
   const rows = await runStatement<Rec[]>(core, op, read.statement, signal);
   // On the scope's own node, not `on`: a batch's connection is back in the
   // pool by the time a caller reads the handle.
   const row = decodeRows(read.plan, rows, false, bytesReader(core))[0];
+  if (deleted !== undefined) {
+    for (const prop of model.shadowProps) {
+      if (Object.hasOwn(row, prop)) row[prop] = deleted[prop];
+    }
+  }
   await runCustoms(read.plan, [row]);
   return row;
 }

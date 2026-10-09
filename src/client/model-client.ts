@@ -97,6 +97,7 @@ import {
   isSubscribeQuery,
   type LiveContext,
 } from './subscription.ts';
+import { cursorToken, untokenCursor } from './cursor-token.ts';
 import { lookup } from './lookup.ts';
 import { staleCachedPlan } from './transaction.ts';
 
@@ -738,6 +739,12 @@ export function buildModelClient(
     const query = withoutUnselected(core.schema, model, raw);
     return tenancy === undefined ? query : { ...query, $scope: tenancy };
   };
+  /** A cursor token in `cursor.after` (B424) decoded to its values,
+   * before the statement cache reads the query. */
+  const untoken = (query: Rec): Rec => {
+    const cursor = untokenCursor(model, 'findMany', query.cursor);
+    return cursor === query.cursor ? query : { ...query, cursor };
+  };
   /** The effective signal of one call (specs/cancellation.md): the query's
    * own `signal` beside the connection scope's — a $transaction's `signal`
    * option, when this client is a transaction's. A batch adoption ands in
@@ -930,6 +937,7 @@ export function buildModelClient(
             on,
             result.image,
             signal,
+            verb === 'delete' ? result.row : undefined,
           );
           return { row, images: result.images };
         };
@@ -1337,6 +1345,7 @@ export function buildModelClient(
   };
 
   const client: Rec = {
+    cursorOf: (values: unknown) => cursorToken(model, values),
     findOne: (raw: Rec = {}) => {
       const query = scoped(intake(model, 'findOne', raw));
       lockGuard('findOne', query);
@@ -1381,7 +1390,7 @@ export function buildModelClient(
     },
 
     findMany: (raw: Rec = {}) => {
-      const query = scoped(intake(model, 'findMany', raw));
+      const query = untoken(scoped(intake(model, 'findMany', raw)));
       lockGuard('findMany', query);
       // `stream` owns the pagination keys before the mode rule does: a
       // streamed read paginates with none of them, so "`take` needs a

@@ -202,6 +202,13 @@ function wide(
 /** The sub-millisecond digits `date` was read with, while it still holds
  * the instant it was read as (`setTime`, or a `Date` the app built, has
  * none). */
+/** A `Date` at `time` carrying `digits` as if read with them: what a
+ * cursor token's timestamp decodes to (B424). */
+export function dateWithMicros(time: number, digits?: string): Date {
+  const date = new Date(time);
+  return digits === undefined ? date : carry(date, digits);
+}
+
 export function microsOf(date: Date): string | undefined {
   const micros = MicrosCarrier.of(date);
   return micros !== undefined && micros.time === date.getTime()

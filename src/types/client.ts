@@ -56,6 +56,8 @@ import type {
   UpsertQuery,
 } from './query.ts';
 import type {
+  CursorToken,
+  CursorValues,
   Having,
   OrderByGroupBy,
   PrimaryKeyWhere,
@@ -432,6 +434,13 @@ export type ModelClient<
         : QueryPromise<R[]>;
     };
 
+    /** A value cursor's anchor as an opaque string (B424,
+     * specs/pagination.md "Cursor tokens"): the values a page ends on —
+     * one per key of the walk's order and the primary key — kept exactly
+     * through JSON, for `cursor: { after: token }` on the next request.
+     * Not a secret: it carries the values, readable. */
+    cursorOf(values: CursorValues<Model>): CursorToken;
+
     // A raw row source (specs/raw-sql.md): the caller's SELECT as the root
     // FROM, projected and decoded through the model's plan; select / include
     // / where / orderBy / pagination compose on top. Lazy and adoptable like
@@ -680,7 +689,13 @@ export type ReadonlyModelClient<
   HasI18n extends boolean = false,
 > = Pick<
   ModelClient<Model, Lang, HasI18n>,
-  'findOne' | 'findMany' | '$raw' | 'count' | 'aggregate' | 'groupBy'
+  | 'findOne'
+  | 'findMany'
+  | 'cursorOf'
+  | '$raw'
+  | 'count'
+  | 'aggregate'
+  | 'groupBy'
 >;
 
 export type MaterializedViewClient<

@@ -49,6 +49,7 @@ import {
 import { type LiveEngine, nextLiveId, type RegChange } from './live.ts';
 import { rowKey, type TableReg } from './matcher.ts';
 import type { RowPlan } from './decode.ts';
+import { untokenCursor } from './cursor-token.ts';
 import {
   canonical,
   type Delivered,
@@ -1142,6 +1143,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
     for (const key of ['select', 'include', 'omit', 'subscribe', '$scope']) {
       if (this.query[key] !== undefined) merged[key] = this.query[key];
       else delete merged[key];
+    }
+    // A cursor token (B424) decodes before the query is compiled or keyed.
+    if (merged.cursor !== undefined) {
+      merged.cursor = untokenCursor(this.model, 'patch', merged.cursor);
     }
     this.carryPaging(merged);
     this.validate(merged);

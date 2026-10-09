@@ -953,14 +953,26 @@ export type PrimaryKeyWhere<Model> = [PKeyKey<Model>] extends [never] ? never
  * walk's order — the caller's keys, then the primary key; the type holds
  * the primary key and each value's type, the runtime the exact key set. */
 export type ValueCursor<Model, _ScalarPart = ScalarPart<Model>> = {
-  after:
-    & { [Key in PKeyKey<Model>]-?: NonNullable<Unwrap<Model[Key]>> }
-    & {
-      [Key in Exclude<keyof _ScalarPart, PKeyKey<Model>>]?: Unwrap<
-        _ScalarPart[Key]
-      >;
-    };
+  after: CursorValues<Model, _ScalarPart> | CursorToken;
 };
+
+/** A value cursor's anchor spelled out: the primary key required, any
+ * other scalar column optional, each typed as the column. */
+export type CursorValues<Model, _ScalarPart = ScalarPart<Model>> =
+  & { [Key in PKeyKey<Model>]-?: NonNullable<Unwrap<Model[Key]>> }
+  & {
+    [Key in Exclude<keyof _ScalarPart, PKeyKey<Model>>]?: Unwrap<
+      _ScalarPart[Key]
+    >;
+  };
+
+/** What `client.<model>.cursorOf(values)` returns (B424, specs/pagination.md
+ * "Cursor tokens"): a value cursor's anchor as one opaque string that
+ * survives JSON — a timestamp keeps its microseconds — for an API to hand
+ * out and take back as `cursor: { after: token }`. A plain `string`, so a
+ * token read from a request needs no cast; the runtime refuses one cosmo
+ * did not make, or one made for another model. */
+export type CursorToken = string;
 
 export type UniqueWhere<Model> =
   | PrimaryKeyWhere<Model>

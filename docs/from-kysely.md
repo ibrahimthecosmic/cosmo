@@ -120,7 +120,8 @@ A Kysely API hands out `(created_at, id)` and pages with
 `eb(eb.refTuple('created_at', 'id'), '<', eb.tuple(a, b))`. The cosmo spelling
 is a value cursor: the order's keys and the primary key, as the last row held
 them, and the page starts strictly after them — whether or not that row still
-exists ([querying](querying.md#pagination)):
+exists. `cursorOf` makes it one string that survives JSON with every value
+exact, a timestamp's microseconds included ([querying](querying.md#pagination)):
 
 ```ts
 const first = await client.post.findMany({
@@ -128,7 +129,7 @@ const first = await client.post.findMany({
   pageSize: 2,
   select: { id: true, slug: true },
 });
-const token = { slug: first[1].slug, id: first[1].id };
+const token = client.post.cursorOf({ slug: first[1].slug, id: first[1].id });
 const second = await client.post.findMany({
   cursor: { after: token },
   take: 2,

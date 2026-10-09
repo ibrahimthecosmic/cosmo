@@ -498,7 +498,8 @@ exist: when the end row of a page is hard-deleted before the next request, the
 next page is empty and the walk ends early. An API that hands out a token
 anchors on **values** instead — the order's keys and the primary key, as the
 last row held them — and the page starts strictly after them, whether or not
-that row is still there:
+that row is still there. `cursorOf` turns those values into the token: one
+string, safe in a URL, that keeps every value exactly through JSON:
 
 ```ts
 const listed = await client.post.findMany({
@@ -507,22 +508,31 @@ const listed = await client.post.findMany({
   select: { id: true, createdAt: true, title: true },
 });
 const end = listed[listed.length - 1];
-// The token: { createdAt, id } — hand it out, take it back.
+// Hand `token` to the client; it sends it back for the following page.
+const token = client.post.cursorOf({ createdAt: end.createdAt, id: end.id });
 const following = await client.post.findMany({
-  cursor: { after: { createdAt: end.createdAt, id: end.id } },
+  cursor: { after: token },
   take: 20, // exclusive already: no `skip`
   orderBy: { createdAt: 'desc' },
   select: { id: true, createdAt: true, title: true },
 });
 ```
 
-`after` takes a value for every key of the walk's order and the primary key —
-nothing more, nothing less — over the model's own columns (a relation order
-anchors on a row). It compiles to the same keyset as a row cursor, minus the
-anchor itself; a negative `take` walks back from the values. A value is the
-column's own: a `Date` holds milliseconds, so a timestamp key with microseconds
-that differ inside one millisecond is a poor token — order by a column whose
-precision the token keeps, or tie-break on the key.
+Hand out the token, not the values. A `default now()` timestamp holds
+microseconds a `Date` cannot; cosmo keeps them on the `Date` it reads, but
+`JSON.stringify` drops them, and values that crossed JSON on their own anchor
+before every row of their millisecond — a walk over rows written in one
+millisecond then returns the same page forever. The token carries the
+microseconds (and bigints, `NaN` and the infinities), names its model, and is
+refused when it was cut, altered or made for another model. It is not a secret:
+anyone can read the values in it, and a forged one only moves where the walk
+starts — the query's `where` and scope still apply.
+
+`after` — spelled out or as a token — takes a value for every key of the walk's
+order and the primary key — nothing more, nothing less — over the model's own
+columns (a relation order anchors on a row). It compiles to the same keyset as a
+row cursor, minus the anchor itself; a negative `take` walks back from the
+values.
 
 `distinct` (an array of scalar columns, `DISTINCT ON`-style) is available in
 both modes.

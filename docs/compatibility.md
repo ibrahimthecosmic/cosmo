@@ -704,6 +704,10 @@ database. Within a major release (B416):
   a cosmo rewrites the part it owns and keeps every key it does not know (B415).
 - **The migrations ledger**: a column a minor adds is nullable, and an older
   cosmo reads and writes the rows without it.
+- **Cursor tokens** (`cursorOf`, B424): a token one 1.x release made is read by
+  every later 1.x, so a client holding a page token across a deploy keeps its
+  place. A token's text is otherwise opaque — its spelling is not covered, only
+  that `cursor: { after: token }` takes it.
 
 ## What is not covered
 
