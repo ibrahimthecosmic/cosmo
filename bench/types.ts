@@ -440,7 +440,11 @@ const GATES: {
     // `JsonPatch`'s segment-list form (B307: ~17 of the 73); proportional
     // growth, not a new closure. Round 21 (2026-10-07): 42.9K — `Unwrap`'s
     // `Codec` and JSON-null branches (B358, B360), asked of every column.
-    assignability: { registry: 44_000 },
+    // Round 26 (2026-10-09): 44,001 before the round (rounds 22–25 crept
+    // up to the ceiling) and 44,052 after it, with no `src/types/` change —
+    // the check reads the client's own source too, and B413's intake
+    // (`checkCustomNames`, `closedEntry`) is what it added.
+    assignability: { registry: 44_500 },
     ceilings: {
       // B75 — linear, paid once per program. 151K until 2026-09-29, then
       // 166.2K with B154's brand test and 174.4K with B155's enum guard.

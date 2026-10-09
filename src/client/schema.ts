@@ -684,9 +684,7 @@ function checkCustomNames(
   const option = (message: string): never => {
     throw new CosmoError({ reason: 'invalid-option', message });
   };
-  if (typeof custom !== 'object' || custom === null) {
-    option('cosmo: `custom` is an object of per-model entries');
-  }
+  // `createClient` already held `custom` to an object (options.ts).
   const models = Object.keys(metadata.models);
   for (const [modelKey, entry] of Object.entries(custom)) {
     if (!Object.hasOwn(metadata.models, modelKey)) {

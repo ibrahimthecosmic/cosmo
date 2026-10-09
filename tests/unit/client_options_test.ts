@@ -436,6 +436,13 @@ test('client options: custom and scalars name what the artifact has (B413)', () 
       "cosmo: custom['user'].resolvers['score'] has an unknown key 'dep' (did you mean 'deps'?) — it takes `deps`, `resolve`",
     ],
     [
+      'a stray key far from any the entry takes',
+      client({
+        user: { ...good.user, resolvers: { score: { resolve, zzzzzz: 1 } } },
+      }),
+      "cosmo: custom['user'].resolvers['score'] has an unknown key 'zzzzzz' — it takes `deps`, `resolve`",
+    ],
+    [
       'a stray key in an expression',
       client({
         user: { ...good.user, expressions: { slug: { sql: sqlOf, read: [] } } },
