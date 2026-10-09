@@ -30,6 +30,7 @@ import {
   scopeFrom,
   showPath,
   showValue,
+  tableRef,
   tenantPredicate,
   undefinedFilter,
   unorderable,
@@ -56,11 +57,13 @@ import {
   type RawBuilder,
   rawColumnRef,
   refuseCodecColumn,
+  refuseLazy,
   tsQuery,
   vectorDistance,
 } from './where.ts';
 import {
   levelReadsShadow,
+  recordAllColumns,
   recordTable,
   sharesEmbedScope,
   tableKey,
@@ -87,6 +90,7 @@ import {
   type Transport,
 } from './decode.ts';
 import { ident } from './names.ts';
+import { lazyColumn, lazyDecoder } from './lazy-bytes.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -457,6 +461,7 @@ export function valueExpr(
   const column = columnOf(scope.model, prop);
   const ref = colRef(ctx, scope, prop, args, argsAt);
   const family = column.decode;
+  if (column.lazy === true) return lazyExpr(ctx, scope, ref);
   if (family === 'geometry' || family === 'geography') {
     // `- 'crs'`: PostGIS appends a crs member for non-4326 SRIDs; the typed
     // carrier speaks `srid` instead.
@@ -502,6 +507,43 @@ export function valueExpr(
   return ref;
 }
 
+/** A `LazyBytes` column's descriptor (specs/lazy-bytes.md): its size, the
+ * row's `xmin` and primary key as text — never the value, on either
+ * transport. `octet_length` reads the TOAST pointer. A handle is pinned to
+ * `xmin`, which any update of the row moves, so a live query reading one
+ * watches every column of the row. */
+function lazyExpr(ctx: Ctx, scope: Scope, ref: Fragment): Fragment {
+  const { sql } = ctx;
+  const { model } = scope;
+  if (ctx.footprint !== undefined) {
+    recordAllColumns(
+      ctx.footprint,
+      model.meta.schema,
+      model.meta.table,
+      ctx.neutral,
+    );
+  }
+  const keys = model.meta.primaryKey.map((key) => colRef(ctx, scope, key));
+  let xmin: Fragment;
+  if (scope.source === true) {
+    // A `$raw` source's rows carry no xmin: the table's row by its key, in
+    // the statement's snapshot. A row the source made up has none, and its
+    // handle reads as changed.
+    const row = model.meta.primaryKey.map((key, index) =>
+      sql`x.${ident(sql, columnOf(model, key).column)} = ${keys[index]}`
+    );
+    xmin = sql`(select x.xmin from ${
+      tableRef(ctx, model.meta.schema, model.meta.table)
+    } as x where ${joinFragments(ctx, row, ' and ')})`;
+  } else {
+    scope.xmin = true;
+    xmin = sql`${ident(sql, scope.alias)}.xmin`;
+  }
+  return sql`case when ${ref} is null then null else jsonb_build_array(octet_length(${ref}), ${xmin}::text, ${
+    joinFragments(ctx, keys.map((key) => sql`${key}::text`), ', ')
+  }) end`;
+}
+
 export function valueDecoder(
   ctx: Ctx,
   column: ColumnMeta,
@@ -510,6 +552,9 @@ export function valueDecoder(
   prop: string,
 ): Decoder | undefined {
   const label = `${model}.${prop}`;
+  if (column.lazy === true) {
+    return lazyDecoder(lazyColumn(ctx.schema.models[model], prop));
+  }
   // A value that arrives in another carrier than the artifact's family is
   // a column retyped under the client (B396) — unless the column is an
   // expression of the app's own (CustomSql), whose type is the app's.
@@ -739,8 +784,12 @@ function buildProjection(
         ? { kind: 'value', alias, decode, shared: true }
         : { kind: 'value', alias, decode };
     // Natively, the result's column type tells a retype apart once per
-    // statement (B396). A CustomSql expression's type is the app's.
-    if (transport === 'native' && column.custom === undefined) {
+    // statement (B396). A CustomSql expression's type is the app's, and a
+    // LazyBytes column reads its descriptor, never the value.
+    if (
+      transport === 'native' && column.custom === undefined &&
+      column.lazy !== true
+    ) {
       const expect = nativeExpectation(column.decode, {
         model: scope.model.key,
         prop,
@@ -2272,9 +2321,15 @@ function levelParts(
   if (where !== undefined) preds.push(where);
   if (extraPredicate !== undefined) preds.push(extraPredicate);
 
-  const distinctExprs = (query.distinct ?? []).map((prop) =>
-    colRef(ctx, scope, prop)
-  );
+  const distinctExprs = (query.distinct ?? []).map((prop, index) => {
+    refuseLazy(
+      scope.model.key,
+      [...at, 'distinct', index],
+      columnOf(scope.model, prop),
+      'distinct',
+    );
+    return colRef(ctx, scope, prop);
+  });
 
   // Everything that can reference the i18n lateral has compiled; assemble
   // the FROM clause now.
@@ -2514,6 +2569,8 @@ function windowFirst(
       ctx,
       [
         sql`${root}.*`,
+        // A LazyBytes descriptor names the row's xmin, which `*` omits.
+        ...(scope.xmin === true ? [sql`${root}.xmin`] : []),
         ...order.map((item, index) => sql`${item.expr} as ${aliases[index]}`),
       ],
       ', ',
@@ -2657,6 +2714,8 @@ export function compileRaw(
     });
   }
   const scope = newScope(ctx, model);
+  // The source's rows carry no xmin: a LazyBytes descriptor looks it up.
+  scope.source = true;
   const from = ctx.sql`(${source}) as ${ident(ctx.sql, scope.alias)}`;
   const core = buildLevelCore(
     ctx,
@@ -3413,6 +3472,8 @@ function buildLiveWindow(
   const aliases = order.map((_, index) => ident(sql, `__o${index}`));
   const keys = [
     sql`${root}.*`,
+    // A LazyBytes descriptor names the row's xmin, which `*` omits.
+    ...(scope.xmin === true ? [sql`${root}.xmin`] : []),
     ...order.map((item, index) => sql`${item.expr} as ${aliases[index]}`),
     ...(walk === undefined ? [] : compareProjection(ctx, order)),
   ];

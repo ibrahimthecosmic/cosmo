@@ -8,6 +8,7 @@ import type {
   CustomSqlKey,
   DeletedAtKey,
   GeneratedKey,
+  LazyBytesKey,
   PKeyKey,
   Refused,
   ScalarKey,
@@ -176,7 +177,10 @@ export type FindOneQuery<
 // specs/custom-columns.md).
 type DistinctKey<Model> = Exclude<
   ScalarKey<Model>,
-  TsVectorKey<Model> | CustomKey<Model> | CustomSqlKey<Model>
+  | TsVectorKey<Model>
+  | CustomKey<Model>
+  | CustomSqlKey<Model>
+  | LazyBytesKey<Model>
 >;
 
 // findMany paginates in exactly one of two modes (specs/pagination.md). Each
@@ -398,6 +402,7 @@ export type GroupByKey<Model> = Exclude<
   | ArgsCustomSqlKey<Model>
   | UnorderableKey<Model>
   | CodecKey<Model>
+  | LazyBytesKey<Model>
 >;
 
 export type GroupByQuery<

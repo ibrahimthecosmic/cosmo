@@ -32,6 +32,7 @@ import type {
   JsonShape,
   JsonTag,
   KeyOfType,
+  LazyBytesTag,
   NullableKey,
   Numeric,
   NumericPure,
@@ -471,7 +472,8 @@ type ElementClass<E> = E extends UuidTag ? 'uuid'
   : never;
 
 type RefClassOf<T> = T extends
-  CustomTag | CustomSqlTag | JsonTag | TsVectorTag | CodecTag ? never
+  CustomTag | CustomSqlTag | JsonTag | TsVectorTag | CodecTag | LazyBytesTag
+  ? never
   : T extends ScalarListTag
     ? T extends readonly (infer Element)[] ? `list:${ElementClass<Element>}`
     : never
@@ -777,6 +779,10 @@ export type WhereCondition<
           | string
           | number
           | Kit<S, 'numeric'>['eq']
+        // Lazy bytes (specs/lazy-bytes.md): whether there is a value, nothing
+        // about it — a comparison would read the whole of it. Before Bytes,
+        // whose tag it carries too.
+      : [T] extends [LazyBytesTag] ? { isNull?: boolean }
       : [T] extends [BytesTag] ? BytesOperators<Kit<S, 'bytes'>>
       : [T] extends [IntervalTag] ?
           | IntervalOperators<Kit<S, 'interval'>>
@@ -1139,6 +1145,8 @@ export type OrderByScalar<
     // A codec column has no sort (B358): its stored form orders by an
     // encoding, which says nothing about the carrier.
     : [NonNullable<_ScalarPart[Key]>] extends [CodecTag] ? never
+    // Lazy bytes have no sort (specs/lazy-bytes.md): it would read the value.
+    : [NonNullable<_ScalarPart[Key]>] extends [LazyBytesTag] ? never
     // Geo columns order by distance ONLY (specs/postgis.md): plain asc/desc
     // on geometry compares bounding boxes — a trap that looks meaningful
     // and isn't, so it's typed away rather than documented around.

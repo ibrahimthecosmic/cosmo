@@ -2,6 +2,7 @@
 // Public entry point: the full type layer plus the client factory.
 export type * from './types/mod.ts';
 export {
+  BytesChangedError,
   CheckViolationError,
   ConcurrencyError,
   ConnectionError,

@@ -2026,6 +2026,9 @@ function fieldConditionTerm(
   refs: RefSite,
 ): Term {
   const column = columnOf(scope.model, prop);
+  if (column.lazy === true) {
+    return lazyCondition(ctx, scope, prop, condition, at);
+  }
   const args = typeof condition === 'object' && condition !== null
     ? (condition as Record<string, unknown>).args
     : undefined;
@@ -2038,6 +2041,36 @@ function fieldConditionTerm(
     scope.model.key,
     refs,
   );
+}
+
+/** A `LazyBytes` column's filter (specs/lazy-bytes.md): `isNull` alone —
+ * whether there is a value, nothing about it. */
+function lazyCondition(
+  ctx: Ctx,
+  scope: Scope,
+  prop: string,
+  condition: unknown,
+  at: Path,
+): Term {
+  const { sql } = ctx;
+  // A plain object: an empty `Uint8Array` has no keys either.
+  const plain = typeof condition === 'object' && condition !== null &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(condition)) &&
+    Object.keys(condition).every((key) => key === 'isNull');
+  const isNull = plain ? (condition as { isNull?: unknown }).isNull : null;
+  if (isNull !== undefined && typeof isNull !== 'boolean') {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${scope.model.key}: \`${
+        showPath(at)
+      }\` is a LazyBytes column — it filters by \`{ isNull: boolean }\` alone, got ${
+        showValue(condition)
+      }; a comparison would read the whole value (specs/lazy-bytes.md)`,
+    });
+  }
+  if (isNull === undefined) return undefined;
+  const ref = colRef(ctx, scope, prop);
+  return isNull ? sql`${ref} is null` : sql`${ref} is not null`;
 }
 
 // ---------------------- aggregate expressions ----------------------
@@ -2081,12 +2114,30 @@ export function refuseCodecColumn(
   column: ColumnMeta,
   what: string,
 ): void {
+  refuseLazy(model, at, column, what);
   if (column.codec === undefined) return;
   throw new CosmoError({
     reason: 'invalid-query',
     message: `cosmo: ${model}: \`${
       showPath(at)
     }\` is a codec column (codecs['${column.codec}']) — it filters by identity and is never ${what} (specs/extensible-scalars.md)`,
+  });
+}
+
+/** Refuse a `LazyBytes` column where its value would be read
+ * (specs/lazy-bytes.md): ordered, grouped, aggregated, distinct. */
+export function refuseLazy(
+  model: string,
+  at: Path,
+  column: ColumnMeta,
+  what: string,
+): void {
+  if (column.lazy !== true) return;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message: `cosmo: ${model}: \`${
+      showPath(at)
+    }\` is a LazyBytes column — it is never ${what}: that would read the whole value (specs/lazy-bytes.md)`,
   });
 }
 

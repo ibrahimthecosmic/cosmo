@@ -23,6 +23,7 @@ sentinel, and the error classes.
 <!-- surface: cosmo values -->
 
 ```text
+BytesChangedError
 CheckViolationError
 ConcurrencyError
 ConnectionError
@@ -76,6 +77,7 @@ BelongsTo
 BooleanOperators
 BulkConflict
 Bytes
+BytesHandle
 BytesOperators
 Client
 ClientModel
@@ -156,6 +158,8 @@ JsonPatch
 JsonPure
 JsonScalar
 LangConfig
+LazyBytes
+LazyBytesWrite
 LockMode
 LockWait
 MaterializedView
@@ -203,9 +207,9 @@ ScalarListOperators
 ScalarsConfig
 ScalarsOption
 SchemaDifference
-ScopeValue
 ScopedClient
 ScopedTransactionClient
+ScopeValue
 SeedClientOptions
 SeedModule
 Select
@@ -247,8 +251,8 @@ ValidationIssue
 Validator
 ValidatorOptions
 Validators
-Vector
 ValueCursor
+Vector
 VectorMetric
 VectorOperators
 Version
@@ -264,7 +268,7 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (170)</summary>
+<summary>The machinery type exports (172)</summary>
 
 <!-- surface: cosmo machinery -->
 
@@ -330,13 +334,15 @@ I18nLang
 IfStrictNullChecks
 IntervalTag
 JsonDocument
-JsonPathSegment
 JsonNullTag
+JsonPathSegment
 JsonShape
 JsonTag
 JsonUpdate
 KeyNotOfType
 KeyOfType
+LazyBytesKey
+LazyBytesTag
 ListSubscribeKnob
 ListUpdateRefs
 Lockable

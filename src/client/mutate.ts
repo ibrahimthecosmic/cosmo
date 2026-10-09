@@ -899,6 +899,9 @@ function physicalColumns(ctx: Ctx, model: RuntimeModel): Fragment {
     if (model.shadowProps.has(prop)) continue;
     cols.push(ctx.sql`${ident(ctx.sql, column.column)}`);
   }
+  // A read-back's root rows: a LazyBytes descriptor names their xmin, which
+  // the chain's rows carry (`returning`).
+  if (hasLazy(model)) cols.push(ctx.sql`xmin`);
   return joinFragments(ctx, cols, ', ');
 }
 
@@ -1208,8 +1211,12 @@ function createChain(
     // shares a column, so none is here.
     const guard = allOf(ctx, guards);
     body = guard === undefined
-      ? sql`insert into ${target} default values${conflict} returning *`
-      : sql`insert into ${target} select where ${guard}${conflict} returning *`;
+      ? sql`insert into ${target} default values${conflict} returning ${
+        returning(ctx, model)
+      }`
+      : sql`insert into ${target} select where ${guard}${conflict} returning ${
+        returning(ctx, model)
+      }`;
   } else {
     const colList = joinFragments(
       ctx,
@@ -1228,7 +1235,9 @@ function createChain(
     const guard = allOf(ctx, guards);
     if (guard !== undefined) select = sql`${select} where ${guard}`;
     body =
-      sql`insert into ${target} (${colList}) ${select}${conflict} returning *`;
+      sql`insert into ${target} (${colList}) ${select}${conflict} returning ${
+        returning(ctx, model)
+      }`;
   }
   const root = addCte(ctx, chain, body);
   const reach = options.reach;
@@ -1498,7 +1507,7 @@ function connectByFk(
       ident(sql, scope.alias)
     } set ${joinFragments(ctx, sets, ', ')} where ${
       joinFragments(ctx, preds, ' and ')
-    } returning ${ident(sql, scope.alias)}.*`,
+    } returning ${returning(ctx, target, scope.alias)}`,
   );
   recordWrite(chain, target.meta.schema, target.meta.table, {
     cte,
@@ -1926,7 +1935,7 @@ function connectOrCreateByFk(
       ident(sql, scope.alias)
     } set ${joinFragments(ctx, sets, ', ')} where ${
       joinFragments(ctx, preds, ' and ')
-    } returning ${ident(sql, scope.alias)}.*`,
+    } returning ${returning(ctx, target, scope.alias)}`,
   );
   recordWrite(chain, target.meta.schema, target.meta.table, {
     cte: updated,
@@ -2213,7 +2222,10 @@ function mutateRows(
       ident(sql, scope.alias)
     }.ctid as __tid, `
     : sql``;
-  let selBody = sql`select ${physical}${ident(sql, scope.alias)}.*${
+  // The addressed rows are the read-back's source when nothing is set (an
+  // update of a streamed column alone, specs/lazy-bytes.md): `returning`'s
+  // xmin rule holds for them too.
+  let selBody = sql`select ${physical}${returning(ctx, model, scope.alias)}${
     transItems.length === 0
       ? sql``
       : sql`, ${joinFragments(ctx, transItems, ', ')}`
@@ -2375,7 +2387,7 @@ function mutateRows(
       chain,
       sql`delete from ${table} as ${
         ident(sql, alias)
-      } where ${addressed} returning ${ident(sql, alias)}.*`,
+      } where ${addressed} returning ${returning(ctx, model, alias)}`,
     );
     recordWrite(chain, model.meta.schema, model.meta.table, {
       cte: out,
@@ -2420,7 +2432,7 @@ function mutateRows(
         chain,
         sql`update ${table} as ${ident(sql, alias)} set ${
           joinFragments(ctx, sets, ', ')
-        } where ${addressed} returning ${ident(sql, alias)}.*`,
+        } where ${addressed} returning ${returning(ctx, model, alias)}`,
       );
       recordWrite(chain, model.meta.schema, model.meta.table, {
         cte: out,
@@ -3238,7 +3250,7 @@ function detachChildren(
       ident(sql, scope.alias)
     } set ${joinFragments(ctx, sets, ', ')} where ${
       joinFragments(ctx, preds(scope), ' and ')
-    } returning ${ident(sql, scope.alias)}.*`,
+    } returning ${returning(ctx, target, scope.alias)}`,
   );
   recordWrite(chain, target.meta.schema, target.meta.table, {
     cte,
@@ -3334,7 +3346,10 @@ function overrideFor(
   writes: Write[],
 ): Fragment {
   const { sql } = ctx;
-  let base = sql`select b.* from ${ident(sql, schema)}.${
+  const model = ctx.schema.tables.get(`${schema}.${table}`);
+  // The chain's rows of a LazyBytes model carry their xmin (`returning`).
+  const xmin = model !== undefined && hasLazy(model) ? sql`, b.xmin` : sql``;
+  let base = sql`select b.*${xmin} from ${ident(sql, schema)}.${
     ident(sql, table)
   } as b`;
   const exclusions: Fragment[] = [];
@@ -3356,6 +3371,27 @@ function overrideFor(
     .filter((write) => write.kind !== 'delete')
     .map((write) => sql`select * from ${ident(sql, write.cte)}`);
   return joinFragments(ctx, [base, ...unions], ' union all ');
+}
+
+/** Whether a model has a `LazyBytes` column (specs/lazy-bytes.md). */
+function hasLazy(model: RuntimeModel): boolean {
+  return Object.values(model.meta.columns).some((column) =>
+    column.lazy === true
+  );
+}
+
+/** A write's `returning` list: its rows whole — and, for a model with a
+ * `LazyBytes` column, the row's `xmin`, which `*` omits and the read-back's
+ * descriptor names (specs/lazy-bytes.md). The new row version's `xmin` is
+ * the writing transaction's: a handle the write returns reads it after
+ * commit. */
+function returning(ctx: Ctx, model: RuntimeModel, alias?: string): Fragment {
+  const { sql } = ctx;
+  const all = alias === undefined ? sql`*` : sql`${ident(sql, alias)}.*`;
+  if (!hasLazy(model)) return all;
+  return alias === undefined
+    ? sql`${all}, xmin`
+    : sql`${all}, ${ident(sql, alias)}.xmin`;
 }
 
 function buildOverrides(ctx: Ctx, chain: Chain): void {
@@ -3691,6 +3727,9 @@ export function compileReread(
       keys.map((key) => sql`t.${key} = i.${key}`),
       ' and ',
     );
+  // A LazyBytes descriptor names the row's xmin (specs/lazy-bytes.md): the
+  // table's, or none for a root that is gone — its handle reads as changed.
+  const lazy = hasLazy(model);
   const rootFrom = keys.length === 0
     ? sql`select ${names} from ${imaged()}`
     : sql`select ${
@@ -3699,7 +3738,11 @@ export function compileReread(
         columns.map(([, column]) => sql`t.${ident(sql, column.column)}`),
         ', ',
       )
-    } from ${table} as t join ${imaged()} on ${same()} union all select ${names} from ${imaged()} where not exists (select 1 from ${table} as t where ${same()})`;
+    }${
+      lazy ? sql`, t.xmin` : sql``
+    } from ${table} as t join ${imaged()} on ${same()} union all select ${names}${
+      lazy ? sql`, null::xid as xmin` : sql``
+    } from ${imaged()} where not exists (select 1 from ${table} as t where ${same()})`;
   const scope = newScope(ctx, model);
   const level: Rec = {
     select: query.select,
@@ -4131,7 +4174,7 @@ function batchInsert(
       joinFragments(ctx, values, ', ')
     } from unnest(${joinFragments(ctx, arrays, ', ')}) as u(${
       joinFragments(ctx, names, ', ')
-    })${guard}${conflict} returning *`,
+    })${guard}${conflict} returning ${returning(ctx, model)}`,
   );
   recordWrite(chain, model.meta.schema, model.meta.table, {
     cte: root,

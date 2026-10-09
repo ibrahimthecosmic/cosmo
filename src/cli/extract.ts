@@ -161,6 +161,14 @@ interface ModelHandle {
 
 /** The decode families a `Tenant` column can have — the same rule `pull`
  * tags by (emit.ts#tenantFamily). */
+/** `attstorage`'s letters, as `ALTER … SET STORAGE` spells them. */
+const STORAGE: Record<string, string> = {
+  p: 'PLAIN',
+  e: 'EXTERNAL',
+  m: 'MAIN',
+  x: 'EXTENDED',
+};
+
 const TENANT_FAMILY =
   /^(number|bigint|string|uuid|decimal|boolean|date|interval|time|bytes|enum:.+)$/;
 
@@ -414,6 +422,15 @@ class Extractor {
         }
         updatedAt = name;
       }
+      if (hasProp(nonNull, '__lazyBytes')) {
+        columns[name] = this.lazyColumn(
+          handle,
+          name,
+          nonNull,
+          column.meta,
+          i18n,
+        );
+      }
       if (hasProp(nonNull, '__version')) {
         if (column.meta.decode !== 'number') {
           throw new CliError(
@@ -594,6 +611,52 @@ class Extractor {
         ...(hasProp(nonNull, '__hidden') ? { hidden: true } : {}),
       },
     };
+  }
+
+  /** A `LazyBytes` column (specs/lazy-bytes.md, B403): a `bytea` column of
+   * a table with a primary key — a handle reads its row back by its key and
+   * `xmin`, which a view has none of — that is neither the key nor
+   * translated. A storage other than `EXTERNAL` is a warning: every chunk
+   * read decompresses the value's prefix, so a chunked read of a compressed
+   * value is quadratic, but a column of small values loses nothing. */
+  private lazyColumn(
+    handle: ModelHandle,
+    name: string,
+    nonNull: ts.Type,
+    meta: ColumnMeta,
+    i18n: I18nExtraction | undefined,
+  ): ColumnMeta {
+    const { cacheModel } = handle;
+    const at = `cosmo: ${handle.key}.${name}: LazyBytes`;
+    const refuse = (why: string): never => {
+      throw new CliError(`${at} ${why} (specs/lazy-bytes.md)`);
+    };
+    if (meta.decode !== 'bytes') {
+      refuse(`needs a bytea column, got '${meta.pgType}'`);
+    }
+    if (cacheModel.kind !== 'table' && cacheModel.kind !== 'partitionedTable') {
+      refuse(
+        'needs a table — a handle reads its row back by primary key and xmin, which a view or materialized view has none of',
+      );
+    }
+    if (cacheModel.primaryKey.length === 0) {
+      refuse(
+        `needs a primary key on ${cacheModel.schema}.${cacheModel.table} — a handle reads its row back by it`,
+      );
+    }
+    if (hasProp(nonNull, '__pKey')) refuse('cannot mark a primary-key column');
+    if (i18n?.shadowColumns[name] !== undefined) {
+      refuse('cannot mark a translated column');
+    }
+    const storage = cacheModel.columns[name]?.storage;
+    if (storage !== undefined && storage !== 'e') {
+      this.warnings.push(
+        `${at}: ${cacheModel.schema}.${cacheModel.table}.${meta.column} is stored '${
+          STORAGE[storage]
+        }', so every chunk read decompresses the value up to the chunk — a chunked read is quadratic in the value's size. Store it out of line, uncompressed: ALTER TABLE ${cacheModel.schema}.${cacheModel.table} ALTER COLUMN ${meta.column} SET STORAGE EXTERNAL (it applies to new writes; existing values keep their storage until rewritten) (specs/lazy-bytes.md)`,
+      );
+    }
+    return { ...meta, lazy: true };
   }
 
   private tsVectorColumn(

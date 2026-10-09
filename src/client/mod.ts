@@ -74,6 +74,7 @@ import {
   TIMER_BOUND,
 } from '../runtime/timers.ts';
 export {
+  BytesChangedError,
   CheckViolationError,
   ConcurrencyError,
   ConnectionError,

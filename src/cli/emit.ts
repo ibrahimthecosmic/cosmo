@@ -772,6 +772,7 @@ function renderColumn(
       ...(mapped.srid !== undefined ? { srid: mapped.srid } : {}),
       ...(mapped.dims !== undefined ? { dims: mapped.dims } : {}),
       ...(column.nondeterministic === true ? { nondeterministic: true } : {}),
+      ...(column.storage !== undefined ? { storage: column.storage } : {}),
       ...(tenant ? { tenant: true } : {}),
       ...(column.cast !== undefined ? { cast: column.cast } : {}),
       ...(column.eqSchema !== undefined ? { eqSchema: column.eqSchema } : {}),

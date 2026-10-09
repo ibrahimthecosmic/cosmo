@@ -35,6 +35,7 @@ import {
   type RowPlan,
   runCustoms,
 } from './decode.ts';
+import { type BytesReader, readingWith } from './lazy-bytes.ts';
 import { scopeReaches } from './tenancy.ts';
 import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
@@ -237,6 +238,21 @@ export async function runStatement<T extends unknown[]>(
   }
   if (failed) throw error;
   return rows!;
+}
+
+/** How a scope reads a `LazyBytes` handle's chunks (specs/lazy-bytes.md):
+ * through `runStatement` on its core — timed, hooked, mapped, and refused
+ * once a transaction scope has ended — on `sql`, the node or connection
+ * the read ran on. */
+export function bytesReader(
+  core: ClientCore,
+  sql: Sql = core.sql,
+): BytesReader {
+  return {
+    sql,
+    run: (op, statement) => runStatement(core, op, statement),
+    ended: () => endedAs(core.ended) !== undefined,
+  };
 }
 
 /** What a `queryTimeout` deadline aborts with: the `QueryTimeoutError`'s
@@ -562,6 +578,8 @@ export async function* runCursor(
   chunk: number,
   signal?: AbortSignal,
   remap?: (raised: unknown) => Error | undefined,
+  /** The node the walk reads (a replica, or the scope's own). */
+  on: Sql = core.sql,
 ): AsyncGenerator<Rec, void, undefined> {
   refuseEnded(core);
   if (core.verify?.open === false) await core.verify.ready;
@@ -583,7 +601,7 @@ export async function* runCursor(
       // has not landed yet; breaking out closes the cursor.
       signal?.throwIfAborted();
       core.settings?.();
-      const rows = decodeRows(plan, raw);
+      const rows = decodeRows(plan, raw, false, bytesReader(core, on));
       await runCustoms(plan, rows);
       for (const row of rows) {
         // Counted before the hand-off: a consumer that breaks at this row
@@ -950,7 +968,7 @@ export async function executeSingular(
   }
   const plan = compiled.plan!;
   checkCarriers(plan, rows);
-  const decoded = decodeRow(plan, row);
+  const decoded = readingWith(bytesReader(core), () => decodeRow(plan, row));
   // A foreign-key action ran after the projection read (B320): the caller
   // re-reads, and the custom columns resolve there.
   if (compiled.reread === true) {
@@ -976,7 +994,9 @@ export async function rereadSingular(
   const ctx = ctxFor(core, query, on);
   const read = compileReread(ctx, model, query, image);
   const rows = await runStatement<Rec[]>(core, op, read.statement, signal);
-  const row = decodeRows(read.plan, rows)[0];
+  // On the scope's own node, not `on`: a batch's connection is back in the
+  // pool by the time a caller reads the handle.
+  const row = decodeRows(read.plan, rows, false, bytesReader(core))[0];
   await runCustoms(read.plan, [row]);
   return row;
 }
@@ -997,7 +1017,7 @@ export async function executeRows(
     signal,
   );
   const plan = compiled.plan!;
-  const rows = decodeRows(plan, raw);
+  const rows = decodeRows(plan, raw, false, bytesReader(core));
   await runCustoms(plan, rows);
   return { rows, images: raw.length === 0 ? [] : imagesOf(compiled, raw[0]) };
 }
