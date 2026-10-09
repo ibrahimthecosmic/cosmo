@@ -10,13 +10,14 @@
 # Locally it is a container named cosmo-postgis on 127.0.0.1:5432; PG_NAME /
 # PG_PORT override both, for running the script beside a local cosmo-postgis.
 #
-# Under GitHub Actions the jobs run on a persistent self-hosted machine that has
-# its own Postgres on 5432 and may run jobs side by side, so each job gets its
-# own container name and a port Docker picks (PG_PORT=0). The script hands
-# PG_NAME, PG_PORT and COSMO_TEST_ADMIN_URL to the later steps through
-# $GITHUB_ENV; the job removes the container in an `if: always()` step. A job
-# that dies before that step leaves its container behind, so the script first
-# removes any CI container older than three hours.
+# Under GitHub Actions each job gets its own container name and a port Docker
+# picks (PG_PORT=0) — needed while CI shared a persistent machine with a
+# Postgres of its own on 5432 (until B428), and harmless on a hosted runner, or
+# on any runner of your own. The script hands PG_NAME, PG_PORT and
+# COSMO_TEST_ADMIN_URL to the later steps through $GITHUB_ENV; the job removes
+# the container in an `if: always()` step. A job that dies before that step
+# leaves its container behind, so the script first removes any CI container
+# older than three hours.
 #
 # The port is published on the loopback interface only: the image's
 # postgres/postgres superuser must never be reachable from outside the host.
@@ -52,8 +53,9 @@ fi
 # 2026-10-05) to its archive host, so the pgdg source is pointed there. 18 is
 # trixie and needs none of it.
 #
-# Built once and kept, rather than installed into every container: on the
-# self-hosted runner that saves each job the apt round trip and a server restart.
+# Built once and kept, rather than installed into every container: on a machine
+# that keeps its images (a local one, a runner of your own) that saves each run
+# the apt round trip and a server restart.
 # It is rebuilt when this recipe changes (the label holds its hash) and once it
 # is a week old, pulling the base again so a new minor release arrives.
 image="cosmo-postgres:$tag"

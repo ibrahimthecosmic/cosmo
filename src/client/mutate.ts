@@ -368,7 +368,7 @@ function partitionData(
           reason: 'tenant-scope',
           message: `cosmo: ${model.key} update: ${
             showPath([...at, prop, 'connect'])
-          } re-points ${model.meta.tenant}, the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
+          } re-points ${model.meta.tenant}, the tenant column — rows never move between tenants through cosmo; $execute does it (docs/tenancy/writes.md)`,
         });
       }
       // From the parent's side too: linking or unlinking a child through a
@@ -388,7 +388,7 @@ function partitionData(
           reason: 'tenant-scope',
           message: `cosmo: ${model.key} ${verb}: ${
             showPath([...at, prop, linking])
-          } re-points ${relation.target}.${child}, the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
+          } re-points ${relation.target}.${child}, the tenant column — rows never move between tenants through cosmo; $execute does it (docs/tenancy/writes.md)`,
         });
       }
       partition.relations.push([prop, relation, value]);
@@ -399,7 +399,7 @@ function partitionData(
         reason: 'tenant-scope',
         message: `cosmo: ${model.key} update: ${
           showPath([...at, prop])
-        } is the tenant column — rows never move between tenants through cosmo; $execute does it (specs/tenant-scopes.md)`,
+        } is the tenant column — rows never move between tenants through cosmo; $execute does it (docs/tenancy/writes.md)`,
       });
     }
     const column = columnOf(model, prop);
@@ -427,7 +427,7 @@ function partitionData(
         reason: 'invalid-query',
         message: `cosmo: ${model.key}: \`${
           showPath([...at, prop])
-        }\` is a search column — it filters (\`where\`) and orders (\`orderBy: { rank }\`), and is filled by the database: a generated column or a trigger (specs/full-text-search.md)`,
+        }\` is a search column — it filters (\`where\`) and orders (\`orderBy: { rank }\`), and is filled by the database: a generated column or a trigger (docs/postgres-types/full-text-search.md)`,
       });
     }
     if (model.shadowProps.has(prop)) partition.shadow.push([prop, value]);
@@ -680,7 +680,7 @@ function unscopedCreate(model: RuntimeModel, at: Path): never {
     reason: 'tenant-scope',
     message: `cosmo: ${model.key} create on $unscoped needs ${
       showPath(at)
-    } — $unscoped stamps no tenant; name it, or create through db.$scope({ ${model.meta.tenant} }) (specs/tenant-scopes.md)`,
+    } — $unscoped stamps no tenant; name it, or create through db.$scope({ ${model.meta.tenant} }) (docs/tenancy/writes.md)`,
   });
 }
 
@@ -743,7 +743,7 @@ function uniquePredicate(
         reason: 'invalid-query',
         message: `cosmo: ${
           subjectAt(ctx, scope.model.key, [...at, prop])
-        } is null — a unique selector names one row by value, and a unique column holds any number of NULLs, so null names none; find such rows with findMany({ where: { ${prop}: null } }) (specs/unique.md)`,
+        } is null — a unique selector names one row by value, and a unique column holds any number of NULLs, so null names none; find such rows with findMany({ where: { ${prop}: null } }) (docs/querying/verbs.md)`,
       });
     }
     preds.push(
@@ -800,7 +800,7 @@ function tenantUnique(
     reason: 'tenant-scope',
     message: `cosmo: ${model.key}: ${
       showPath(at)
-    } is unique only with ${prop}, and $unscoped has no tenant to supply it — name ${prop} (specs/tenant-scopes.md)`,
+    } is unique only with ${prop}, and $unscoped has no tenant to supply it — name ${prop} (docs/tenancy/writes.md)`,
   });
 }
 
@@ -1048,7 +1048,7 @@ function createChain(
         reason: 'invalid-query',
         message: `cosmo: \`${
           showPath([...at, prop, 'create'])
-        }\`: a row \`skipDuplicates\` may skip cannot create its ${relation.target} — the ${relation.target} would be written either way. Use \`connect: { where, create }\`, which finds the ${relation.target} or creates it (specs/mutations.md)`,
+        }\`: a row \`skipDuplicates\` may skip cannot create its ${relation.target} — the ${relation.target} would be written either way. Use \`connect: { where, create }\`, which finds the ${relation.target} or creates it (docs/querying/bulk-writes.md)`,
       });
     }
     const source = entry.create !== undefined
@@ -2041,7 +2041,7 @@ export function checkClaim(query: Rec): void {
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        'cosmo: `orderBy` on a bulk mutation needs `limit` — an order without a bound changes nothing (specs/row-locking.md)',
+        'cosmo: `orderBy` on a bulk mutation needs `limit` — an order without a bound changes nothing (docs/transactions/row-locks.md)',
     });
   }
   if (
@@ -2187,7 +2187,7 @@ function mutateRows(
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: ${model.key} has no Version column — \`ifVersion\` needs one (specs/timestamps-versions.md)`,
+        `cosmo: ${model.key} has no Version column — \`ifVersion\` needs one (docs/timestamps-versions.md)`,
     });
   }
   const scope = newScope(ctx, model);

@@ -148,14 +148,14 @@ export class QueryTimeoutError extends CosmoError {
     super({
       message: options.message ??
         (started
-          ? `cosmo: ${options.model}.${options.verb} did not settle within queryTimeout (${options.timeoutMs} ms) and was cancelled — raise the option, or give this query a signal of its own (specs/cancellation.md)`
+          ? `cosmo: ${options.model}.${options.verb} did not settle within queryTimeout (${options.timeoutMs} ms) and was cancelled — raise the option, or give this query a signal of its own (docs/cancellation.md)`
           : `cosmo: ${options.model}.${options.verb} never started: it waited queryTimeout (${options.timeoutMs} ms) for ${
             pool === undefined
               ? 'an earlier statement of its transaction to finish'
               : `a connection (pool: max ${pool.max}, busy ${pool.busy}, idle ${pool.idle}, waiting ${pool.waiting})`
           } — something is holding ${
             pool === undefined ? 'the transaction' : 'the connections'
-          }: a transaction or a reservation left open, or long statements; raising the timeout only lengthens the wait (docs/transactions.md "A transaction that never ends")`),
+          }: a transaction or a reservation left open, or long statements; raising the timeout only lengthens the wait (docs/transactions/row-locks.md "A transaction that never ends")`),
     });
     this.model = options.model;
     this.verb = options.verb;
@@ -1091,7 +1091,7 @@ function stringTooLong(
   return new CosmoError({
     reason: 'limit',
     message:
-      `cosmo: ${op.model}.${op.verb}: ${which} is past JavaScript's string limit (~512 MiB of text; a bytea arrives as hex, twice its size) — read it in parts with a \`$sql\` column of \`substring(…)\`, leave it out of the select, or tag a bytea column \`LazyBytes\` to stream it in chunks (docs/postgres-types.md)`,
+      `cosmo: ${op.model}.${op.verb}: ${which} is past JavaScript's string limit (~512 MiB of text; a bytea arrives as hex, twice its size) — read it in parts with a \`$sql\` column of \`substring(…)\`, leave it out of the select, or tag a bytea column \`LazyBytes\` to stream it in chunks (docs/postgres-types/lazy-bytes.md)`,
     cause: error,
   });
 }

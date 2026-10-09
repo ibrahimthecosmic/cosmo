@@ -99,6 +99,8 @@ CreatePayload
 CreateQuery
 CursorFindManyQuery
 CursorPaginatedResult
+CursorToken
+CursorValues
 Custom
 CustomConfig
 CustomResolver
@@ -268,7 +270,7 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (172)</summary>
+<summary>The machinery type exports (173)</summary>
 
 <!-- surface: cosmo machinery -->
 
@@ -352,6 +354,7 @@ MaterializedTag
 MinMaxFields
 NoListUpdateRefs
 NoRefs
+NotAVerb
 NullableKey
 NumericPure
 NumericTag
@@ -488,8 +491,9 @@ value) stays refused.
 
 ### Errors
 
-- The class hierarchy in [errors.md](errors.md), each class's fields, and its
-  constructor: one options object, the message derived when omitted (B231).
+- The class hierarchy in [the errors guide](errors/classes.md), each class's
+  fields, and its constructor: one options object, the message derived when
+  omitted (B231).
 - `reason` on an error cosmo raises as the base `CosmoError`, from the closed
   set `CosmoErrorReason` lists. A new reason may arrive in a minor release; an
   existing one keeps its meaning.
@@ -525,8 +529,8 @@ seed
 relay
 ```
 
-The flags (`cosmo --help` says which command reads each, and a command refuses
-one it does not read):
+The flags (`cosmo <command> --help` lists the ones a command reads, and a
+command refuses one it does not read):
 
 <!-- surface: cli flags -->
 
@@ -704,6 +708,10 @@ database. Within a major release (B416):
   a cosmo rewrites the part it owns and keeps every key it does not know (B415).
 - **The migrations ledger**: a column a minor adds is nullable, and an older
   cosmo reads and writes the rows without it.
+- **Cursor tokens** (`cursorOf`, B424): a token one 1.x release made is read by
+  every later 1.x, so a client holding a page token across a deploy keeps its
+  place. A token's text is otherwise opaque — its spelling is not covered, only
+  that `cursor: { after: token }` takes it.
 
 ## What is not covered
 

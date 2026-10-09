@@ -155,5 +155,5 @@ sub.destroy();
   entirely; a column the entry does not declare is not part of the client's
   surface at all.
 - **A computed value you want on demand.** That is a `Custom` / `CustomSql`
-  column ([custom columns](custom-columns.md)) — opt-in for the same reason, but
-  computed rather than stored.
+  column ([custom columns](custom-columns/README.md)) — opt-in for the same
+  reason, but computed rather than stored.

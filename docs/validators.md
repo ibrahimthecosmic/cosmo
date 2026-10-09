@@ -162,12 +162,13 @@ await client.post.update({ where: { slug: 'hello' }, data: update });
 
 An op object with no operation in it, or with a key that is not an op, is an
 issue rather than a silent no-op. A
-[column reference](column-references.md#writes) (`{ $ref: 'createdAt' }`) is a
-`type` issue in any value or op position: a payload that arrived must not choose
-which column a value is copied from — it could copy a hidden column into a
-visible one. The [database clock](querying.md#the-database-clock)
-(`{ now: true }`) is a `type` issue too: which clock stamps a row is the server
-code's choice, so write it after validating, not from the body.
+[column reference](column-references/writes.md#writes) (`{ $ref: 'createdAt' }`)
+is a `type` issue in any value or op position: a payload that arrived must not
+choose which column a value is copied from — it could copy a hidden column into
+a visible one. The
+[database clock](querying/nested-writes.md#the-database-clock) (`{ now: true }`)
+is a `type` issue too: which clock stamps a row is the server code's choice, so
+write it after validating, not from the body.
 
 ### Nested writes recurse
 
@@ -274,7 +275,8 @@ const cleaned = lenient.comment.create.parse({
   onto a typed `where` rather than accepting one from a client.
 - **Anything that needs the database.** Uniqueness, foreign-key existence, check
   constraints. Those answers live in Postgres and arrive as typed
-  [errors](errors.md) — a validator that guessed would be wrong half the time.
+  [errors](errors/README.md) — a validator that guessed would be wrong half the
+  time.
 - **Business rules.** There is no `.refine()`. Check your own invariants on the
   parsed value, or wrap the validator in the schema library you already use: it
   is a Standard Schema, so it composes as a leaf.

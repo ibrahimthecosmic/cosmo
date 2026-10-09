@@ -166,7 +166,7 @@ export function checkOptions(
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (specs/transactions.md)`,
+        `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (docs/transactions/manual-form.md)`,
     });
   }
   return options as TransactionOptions;
@@ -213,7 +213,7 @@ export function beginOptions(options: TransactionOptions | undefined): string {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          "cosmo: $transaction deferrable needs isolationLevel 'serializable' and readOnly: true — Postgres ignores DEFERRABLE on any other transaction (specs/transactions.md)",
+          "cosmo: $transaction deferrable needs isolationLevel 'serializable' and readOnly: true — Postgres ignores DEFERRABLE on any other transaction (docs/transactions/retry.md)",
       });
     }
     parts.push('deferrable');
@@ -765,7 +765,7 @@ function rolledBack(ended: Ended): TransactionAbortedError {
     })`;
   return new TransactionAbortedError({
     message:
-      `cosmo: $commit: the transaction was aborted${by} and Postgres rolled it back — nothing in it was written; a failure caught inside a manual transaction still aborts it unless it ran inside a \`$savepoint\` (specs/transactions.md)`,
+      `cosmo: $commit: the transaction was aborted${by} and Postgres rolled it back — nothing in it was written; a failure caught inside a manual transaction still aborts it unless it ran inside a \`$savepoint\` (docs/transactions/manual-form.md)`,
     code: '25P02',
     cause: failure?.error as Error | undefined,
   });
@@ -863,7 +863,7 @@ async function manualTransaction(
     throw new CosmoError({
       reason: 'invalid-state',
       message:
-        `cosmo: ${what} on a $transaction that has already ${ended.reason} — the transaction is over and its connection back in the pool; open another $transaction (specs/transactions.md)`,
+        `cosmo: ${what} on a $transaction that has already ${ended.reason} — the transaction is over and its connection back in the pool; open another $transaction (docs/transactions/manual-form.md)`,
     });
   };
   // Ended whatever the command answers: either way the connection is

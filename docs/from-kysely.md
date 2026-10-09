@@ -9,7 +9,7 @@ ported 38 idiomatic Kysely queries over an issue tracker and diffed the values:
 values differ at all it is the types: `pg` returns `int8` and `count(*)` as
 strings, cosmo as `bigint` and `number`.
 
-The snippets run against [`examples/blog/`](../examples/blog/): authors, posts
+The snippets run against [`examples/blog/`](../examples/blog): authors, posts
 (translated, soft-deletable), comments.
 
 ```ts
@@ -30,14 +30,14 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 
 ## Schema and workflow
 
-| Kysely                                            | cosmo                                                                                                                                        |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| A hand-written `DB` interface (or kysely-codegen) | `cosmo pull` writes the base interfaces from the database; your entry file extends them ([the schema workflow](schema-workflow.md)).         |
-| `Generated<T>`, `ColumnType<S, I, U>`             | `Auto<T>` for a column the database fills; `Json<T>`, `Hidden<T>`, `DeletedAt`, `Version` and the rest add the semantics a type cannot hold. |
-| `new Kysely<DB>({ dialect })`                     | `createClient<Models>({ connection, metadata })`.                                                                                            |
-| `Migrator` + `FileMigrationProvider`              | `cosmo migrate`: SQL files and a checksummed ledger ([migrations](migrations.md)); `cosmo migrate baseline` adopts a database that has them. |
-| `db.transaction().execute(async (trx) => …)`      | `client.$transaction(async (tx) => …)`, with isolation, `retry` and savepoints ([transactions](transactions.md)).                            |
-| ``sql`…`.execute(db)``                            | `` client.$execute`…` `` — the postgres.js tagged template.                                                                                  |
+| Kysely                                            | cosmo                                                                                                                                               |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A hand-written `DB` interface (or kysely-codegen) | `cosmo pull` writes the base interfaces from the database; your entry file extends them ([the schema workflow](schema-workflow/README.md)).         |
+| `Generated<T>`, `ColumnType<S, I, U>`             | `Auto<T>` for a column the database fills; `Json<T>`, `Hidden<T>`, `DeletedAt`, `Version` and the rest add the semantics a type cannot hold.        |
+| `new Kysely<DB>({ dialect })`                     | `createClient<Models>({ connection, metadata })`.                                                                                                   |
+| `Migrator` + `FileMigrationProvider`              | `cosmo migrate`: SQL files and a checksummed ledger ([migrations](migrations/README.md)); `cosmo migrate baseline` adopts a database that has them. |
+| `db.transaction().execute(async (trx) => …)`      | `client.$transaction(async (tx) => …)`, with isolation, `retry` and savepoints ([transactions](transactions/README.md)).                            |
+| ``sql`…`.execute(db)``                            | `` client.$execute`…` `` — the postgres.js tagged template.                                                                                         |
 
 ## Queries that port directly
 
@@ -120,7 +120,9 @@ A Kysely API hands out `(created_at, id)` and pages with
 `eb(eb.refTuple('created_at', 'id'), '<', eb.tuple(a, b))`. The cosmo spelling
 is a value cursor: the order's keys and the primary key, as the last row held
 them, and the page starts strictly after them — whether or not that row still
-exists ([querying](querying.md#pagination)):
+exists. `cursorOf` makes it one string that survives JSON with every value
+exact, a timestamp's microseconds included
+([querying](querying/pagination.md#pagination)):
 
 ```ts
 const first = await client.post.findMany({
@@ -128,7 +130,7 @@ const first = await client.post.findMany({
   pageSize: 2,
   select: { id: true, slug: true },
 });
-const token = { slug: first[1].slug, id: first[1].id };
+const token = client.post.cursorOf({ slug: first[1].slug, id: first[1].id });
 const second = await client.post.findMany({
   cursor: { after: token },
   take: 2,
@@ -159,8 +161,8 @@ created[0].createdAt; // a Date; an `int8` column would read as a bigint
 - **A computed projection** — `coalesce(display_name, email)`, an aggregate with
   `filter (where …)`, `date_trunc('week', created_at)` as a group key: declare
   it once as a `CustomSql` column in the entry file and select it, filter on it,
-  group by it (an argless one) — ([custom columns](custom-columns.md)). `$sql`
-  adds predicates and order expressions, not output columns.
+  group by it (an argless one) — ([custom columns](custom-columns/README.md)).
+  `$sql` adds predicates and order expressions, not output columns.
 - **Window functions** — `rank() over (partition by …)` has no form; `$raw`
   replaces the root table's source but returns the model's own columns. Read it
   through `$execute`, or a view the schema pulls.
@@ -169,7 +171,7 @@ created[0].createdAt; // a Date; an `int8` column would read as a bigint
 - **`is distinct from`** — spelled
   `OR: [{ c: { neq: v } }, { c: { isNull: true } }]`; between two columns, a
   column reference with `nullsEqual`
-  ([column references](column-references.md)).
+  ([column references](column-references/README.md)).
 
 ```ts
 const copied = await client.$execute`

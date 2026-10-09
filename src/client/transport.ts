@@ -154,7 +154,7 @@ export class DirectTransport implements Transport {
           message:
             `cosmo: replication slot "${slot}" is already streaming to pid ${
               String(holders[0].active_pid)
-            } — each client instance needs its own slot; stop that consumer or configure a different subscribe.slot (specs/durable-slots.md)`,
+            } — each client instance needs its own slot; stop that consumer or configure a different subscribe.slot (docs/durable-slots.md)`,
         });
       }
     }

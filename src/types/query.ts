@@ -683,7 +683,24 @@ export type RestoreManyQuery<
 // keys it meant.
 type UnknownQueryKey<K = never> = [K] extends [never]
   ? { 'unknown query key': never }
+  : K extends keyof ForeignKeyHints
+    ? { [P in `unknown query key: ${K}; ${ForeignKeyHints[K]}`]: never }
   : { [P in `unknown query key: ${K & string}`]: never };
+
+/** Keys another ORM's habit writes where cosmo has its own spelling (B430):
+ * an unknown one of these names cosmo's in the same error. */
+type ForeignKeyHints = {
+  mode:
+    'case-insensitive matching is iContains / iEq / iStartsWith / iEndsWith';
+  equals: 'cosmo spells it eq';
+  not: 'cosmo spells it neq, or NOT: { … } around operators';
+  has: 'a list filter is contains: [x]';
+  hasSome: 'a list filter is overlap: [ … ]';
+  hasEvery: 'a list filter is contains: [ … ]';
+  isEmpty: 'a list filter is length: { eq: 0 }';
+  connectOrCreate: 'cosmo spells it connect: { where, create }';
+  createMany: 'cosmo spells it create: { data, skipDuplicates? }';
+};
 
 // Every key any constituent of a shape union knows.
 type AnyKey<C> = C extends object ? keyof C : never;

@@ -409,7 +409,7 @@ function stickyNames(
       if (held && before.derived === derived) continue;
       if (held) {
         nameNotes.push(
-          `relation ${model}Base.${rel.prop} (${key}) keeps its name, as the last pull named it — derived from this schema alone it would be ${derived}. Names stick to the committed introspection cache (B318)`,
+          `relation ${model}Base.${rel.prop} (${key}) keeps its name, as the last pull named it — derived from this schema alone it would be ${derived}. Names stick to the committed introspection cache (docs/schema-workflow/cosmo-pull.md)`,
         );
         continue;
       }
@@ -419,7 +419,7 @@ function stickyNames(
           holder === undefined
             ? ''
             : `, which ${model}Base.${derived} keeps, as the last pull named it`
-        } (B318)`,
+        } (docs/schema-workflow/cosmo-pull.md)`,
       );
     }
   }

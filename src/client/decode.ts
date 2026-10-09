@@ -202,6 +202,13 @@ function wide(
 /** The sub-millisecond digits `date` was read with, while it still holds
  * the instant it was read as (`setTime`, or a `Date` the app built, has
  * none). */
+/** A `Date` at `time` carrying `digits` as if read with them: what a
+ * cursor token's timestamp decodes to (B424). */
+export function dateWithMicros(time: number, digits?: string): Date {
+  const date = new Date(time);
+  return digits === undefined ? date : carry(date, digits);
+}
+
 export function microsOf(date: Date): string | undefined {
   const micros = MicrosCarrier.of(date);
   return micros !== undefined && micros.time === date.getTime()
@@ -478,7 +485,7 @@ export function driftError(
     return new CosmoError({
       reason: 'unexpected-value',
       message:
-        `cosmo: ${label} decodes as ${carrier}, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment.md)`,
+        `cosmo: ${label} decodes as ${carrier}, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment/poolers.md)`,
     });
   }
   return new CosmoError({

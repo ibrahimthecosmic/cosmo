@@ -13,11 +13,11 @@ decoding and the live-query wiring, cosmo lets raw SQL in at two places:
   `where`, `orderBy` and pagination compose on top.
 
 Comparing one column with another needs neither: a
-[column reference](column-references.md) (`{ $ref: 'publishedAt' }`) says it in
-the typed blocks, through relations too.
+[column reference](column-references/README.md) (`{ $ref: 'publishedAt' }`) says
+it in the typed blocks, through relations too.
 
 The contract is [`specs/raw-sql.md`](../specs/raw-sql.md); the snippets run
-against [`examples/blog/`](../examples/blog/).
+against [`examples/blog/`](../examples/blog).
 
 ```ts
 import process from 'node:process';
@@ -136,8 +136,8 @@ a new comment. Bare builders and `{ expr, reads }` entries mix in one array.
 value, with no write for a live query to hear, so a subscription over it keeps
 its first answer until something else marks it. Give such a subscription
 `subscribe: { every: ms }` to re-run it on an interval as well
-([Live queries](live-queries.md#queries-over-the-clock)). A plain read is
-unaffected, and a `$sql` read never enters the read cache.
+([Live queries](live-queries/refreshes.md#queries-over-the-clock)). A plain read
+is unaffected, and a `$sql` read never enters the read cache.
 
 ## `$sql` in `orderBy`
 
@@ -220,9 +220,9 @@ Outside an aggregate, a column must be one of the `by` columns, as everywhere in
 a grouped query; Postgres enforces that one (`42803`). To group by an expression
 — counts per day, `group by date_trunc('day', created_at)` — declare it as an
 argless `CustomSql` column and put that in `by`
-([custom columns](custom-columns.md#sql-expressions)); no `$sql` is needed.
-`reads` works here as it does in `where`, and a live `groupBy` treats a raw
-`having` like a raw `where`: every column of the table counts as read.
+([custom columns](custom-columns/sql-expressions.md#sql-expressions)); no `$sql`
+is needed. `reads` works here as it does in `where`, and a live `groupBy` treats
+a raw `having` like a raw `where`: every column of the table counts as read.
 
 ## `$raw`: a typed result from your own `SELECT`
 
@@ -304,4 +304,4 @@ model's rows: DDL, maintenance, multi-row inserts from a file, reports over
 several tables. It is untyped and undecoded, on purpose. That includes a
 `timestamp without time zone`, which the driver parses as host-local time where
 cosmo's own reads, `$raw` among them, read it as UTC
-([Naive timestamps](typing.md#naive-timestamps)).
+([Naive timestamps](typing/rows.md#naive-timestamps)).

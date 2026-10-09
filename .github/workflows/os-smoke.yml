@@ -7,7 +7,7 @@
 # Git for Windows' default `core.autocrlf=true`, so the committed artifacts,
 # entry file and migrations arrive CRLF — what a Windows developer has (B346).
 #
-# GitHub's runners (khidmat is Linux). Not per push, to bound the cost of two
+# GitHub's runners, as every job is (B428). Not per push, to bound the cost of two
 # hosted jobs: weekly, on every release tag, by hand, and on pushes touching
 # the CLI, the runtime adapters, the dependencies or the smoke itself — the
 # same shape as pg-matrix.yml.

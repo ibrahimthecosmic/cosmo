@@ -113,7 +113,39 @@ out. A negative `take` flips the walk as for a row cursor, so it reads the rows
 before the values. A live cursor surface opens on values too; its `next()` /
 `prev()` anchor on `endCursor` / `startCursor`, which are rows the live result
 holds. A token for a stateless API is built from the page's last row (its order
-keys selected), not from `endCursor`, which only the live surface has.
+keys selected) with `cursorOf` ("Cursor tokens" below), not from `endCursor`,
+which only the live surface has.
+
+### Cursor tokens (B424, decided 2026-10-09)
+
+A value cursor an API hands out crosses JSON, and a `Date` there keeps
+milliseconds only: the microseconds a `default now()` column holds — which cosmo
+keeps on the `Date` it reads (B146) — are dropped, so `after.createdAt` lands
+before every row of its millisecond and a walk over rows written in one
+millisecond returns the same page forever. `client.<model>.cursorOf(values)`
+returns the anchor as one opaque string (`CursorToken`, a plain `string`), and
+`cursor: { after }` takes that string wherever it takes the values, a live
+surface's `patch` included.
+
+- **Values.** The same object `after` takes (`CursorValues<Model>`), each value
+  kept exactly: a `Date`'s instant and the microseconds it was read with, a
+  bigint's digits, `NaN` and the infinities, text, booleans, `null`. A value no
+  cursor key can hold (an object, bytes, an invalid `Date`) and a key that is
+  not a column are refused at minting; which keys the walk needs is checked
+  where the token is used, exactly as for values spelled out.
+- **Format.** `c1.` and base64url over JSON `[model, [[key, value]…]]`, a
+  non-JSON value as a one-key tag (`{ d, u }`, `{ b }`, `{ f }`). Safe in a URL
+  unescaped. The prefix versions it: a token one 1.x release made is read by
+  every later 1.x (docs/compatibility.md "Between processes").
+- **Refusals** (`invalid-query`): a string cosmo did not make, or cut or altered
+  (any part fails to decode), and a token made by another model's `cursorOf`.
+- **Not a secret.** The values are readable, and a caller could spell them in
+  `after` directly. A forged token moves where the walk starts and nothing else:
+  its values bind as typed parameters, and the query's `where`, tenant scope and
+  soft-delete visibility apply as to any cursor.
+- **Where it decodes.** At `findMany`'s intake and in `patch`, before the
+  statement cache reads the query, so the values bind along `cursor.after.<key>`
+  like spelled-out ones and share their cache entries.
 
 ### Result surface (`results.ts`, `client.ts`)
 

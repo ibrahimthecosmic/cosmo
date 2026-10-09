@@ -20,17 +20,36 @@ const SMALL_SQL = `
   CREATE TABLE gadgets (id serial PRIMARY KEY, name text NOT NULL);
 `;
 
-test('cli: --help prints usage and exits 0', async () => {
+test('cli: --help prints the commands and exits 0', async () => {
   const result = await runCli(['--help']);
   assert(result.code === 0, 'help exit code');
-  assertContains(result.out, 'Usage:');
-  assertContains(result.out, 'cosmo pull');
+  assertContains(result.out, 'Usage: cosmo <command> [options]');
+  assertContains(result.out, '\n  subscription-setup ');
+  // One command's options are its own page (B431).
+  assert(
+    !result.out.includes('--replay-bytes'),
+    `no relay options: ${result.out}`,
+  );
 });
 
-test('cli: -h with a command also prints usage', async () => {
+test("cli: -h with a command prints that command's page (B431)", async () => {
   const result = await runCli(['pull', '-h']);
   assert(result.code === 0, '-h exit code');
-  assertContains(result.out, 'Usage:');
+  assertContains(result.out, 'Usage: cosmo pull [options]');
+  assertContains(result.out, '--no-scaffold');
+  assert(!result.out.includes('--dry-run'), `only pull's: ${result.out}`);
+  const sub = await runCli(['migrate', 'new', '--help']);
+  assert(sub.code === 0, 'subcommand -h exit code');
+  assertContains(sub.out, 'Usage: cosmo migrate new <name> [options]');
+  const unknown = await runCli(['genrate', '--help']);
+  assert(unknown.code === 2, 'unknown command -h exit code');
+  assertContains(
+    unknown.err,
+    "unknown command 'genrate' (did you mean 'generate'?)",
+  );
+  const badSub = await runCli(['migrate', 'undo', '--help']);
+  assert(badSub.code === 2, 'unknown subcommand -h exit code');
+  assertContains(badSub.err, "cosmo migrate: unknown subcommand 'undo'");
 });
 
 test('cli: no arguments prints usage and exits 2', async () => {
@@ -64,7 +83,7 @@ test('cli: an unknown option is one line, with the nearest one', async () => {
   assert(result.code === 2, 'bad-flag exit code');
   assertContains(
     result.err,
-    'cosmo: unknown option --frobnicate — `cosmo --help` lists every option',
+    'cosmo: unknown option --frobnicate — `cosmo pull --help` lists its options',
   );
   assert(!result.err.includes('Usage:'), `no help: ${result.err}`);
   assert(!result.err.includes("'--'"), `no parseArgs advice: ${result.err}`);
@@ -79,7 +98,11 @@ test('cli: an unknown option is one line, with the nearest one', async () => {
   const missing = await runCli(['pull', '--url']);
   assert(missing.code === 2, 'missing-value exit code');
   assertContains(missing.err, "Option '--url <value>' argument missing");
-  assertContains(missing.err, '`cosmo --help` lists every option');
+  assertContains(missing.err, '`cosmo pull --help` lists its options');
+  assertContains(
+    near.err,
+    "`cosmo <command> --help` lists a command's options",
+  );
 });
 
 test('cli: --version and -v print the package version', async () => {
@@ -307,7 +330,7 @@ test('cli: subprocess entry (isMain + exit code)', async () => {
 
   const ok = await run(['--help']);
   assert(ok.code === 0, `subprocess --help failed: ${ok.stderr}`);
-  assertContains(ok.stdout, 'Usage:');
+  assertContains(ok.stdout, 'Usage: cosmo <command>');
 
   const bad = await run(['frobnicate']);
   assert(bad.code === 2, 'subprocess unknown command should exit 2');

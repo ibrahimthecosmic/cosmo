@@ -43,10 +43,7 @@ concurrency:
 jobs:
   e2e:
     name: e2e on Postgres ${{ matrix.major }}
-    # GitHub's runners: five suites at once would swamp the self-hosted
-    # machine, and one at a time there (~75 min) would queue in front of CI's
-    # Node e2e job (see ci.yml).
-    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -63,9 +60,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # The store persists on the self-hosted runner; only a hosted one
-          # round-trips it through the Actions cache.
-          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
+          cache: pnpm
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x

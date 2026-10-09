@@ -76,8 +76,8 @@ const recent = await client.post.findMany({
 
 That is a client-side deadline: it stops cosmo waiting and cancels the
 statement. For a bound the _server_ enforces on a long statement, use a
-transaction's `statementTimeout` ([Transactions](transactions.md)), which is
-Postgres's own `statement_timeout`.
+transaction's `statementTimeout` ([Transactions](transactions/README.md)), which
+is Postgres's own `statement_timeout`.
 
 ## A connection that stopped answering
 

@@ -45,11 +45,18 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-The twenty-seventh round (agents as the users, context economy, going public;
-B424–B433) is filed and decided in `plans/backlog.md` and builds before 1.0.0:
-both repositories go public with 1.0 (decided 2026-10-09), CI moves to GitHub's
-runners (B428) and cosmo takes Apache-2.0 (B429). The twenty-sixth round (the
-1.0 surface swept again, formats that must last through 1.x, the upgrade to 1.0
+Nothing is on a branch. The twenty-seventh round (agents as the users, context
+economy, going public; B424–B433) merged on `main` 2026-10-09: cursor tokens,
+the guides split into parts that ship in the package with `docs/agents.md` as
+the map, messages citing those parts, one help page per command, GitHub's
+runners, Apache-2.0 (0BSD snippets), `SECURITY.md` / `CONTRIBUTING.md`. The four
+agent tasks re-measured at 82k / 78k / 82k / 86k tokens (was 86k / 95k / 89k /
+113k; −31% above a no-op agent's 50.6k). What they still looked for is B434,
+open; B435 (a relay-matched read-cache eviction that missed its 10 s once in a
+full run) is open and unexplained — the user decides whether it holds the tag.
+Both repositories go public with 1.0 (decided 2026-10-09); the fork's README
+header is committed there (b886b73), unpushed. The twenty-sixth round (the 1.0
+surface swept again, formats that must last through 1.x, the upgrade to 1.0
 executed, defaults and config fuzzed; B413–B423), the last before 1.0, merged on
 `main` 2026-10-09, after the twenty-fifth (B404–B412), the twenty-fourth
 (B395–B402) and B403 (`LazyBytes`, `specs/lazy-bytes.md`), the twenty-third
@@ -58,17 +65,16 @@ the twentieth (B340–B352), the nineteenth (B328–B339), the eighteenth
 (B318–B327) and B316/B317 — all under `CHANGELOG.md`'s `Unreleased`. The driver
 pin is fork **v3.8.18**.
 
-**Next: build round 27, then cut 1.0.0** by the ritual below, straight from
-`0.17.0-dev` with no v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule
-is retired). Ask before pushing: the user's call on 2026-10-09 was no push yet,
-and `main` has not reached GitHub since. When it does, `os-smoke.yml` (B352)
-first runs; macOS and Windows are outside the 1.0 promise (B421) and may be
-covered in a later minor. The release ships a format 4 artifact and cache
-version 3 (its upgrading note says to re-run `pull` then `generate`); the
-examples' re-pin must regenerate them with it and move their lockfiles to fork
-v3.8.18. The bump goes to `1.1.0-dev` after 1.0.0. One gap left open by the
-round: the compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs
-`v2.x`).
+**Next: cut 1.0.0** by the ritual below, straight from `0.17.0-dev` with no
+v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule is retired). Ask
+before pushing: the user's call on 2026-10-09 was no push yet, and `main` has
+not reached GitHub since. When it does, `os-smoke.yml` (B352) first runs; macOS
+and Windows are outside the 1.0 promise (B421) and may be covered in a later
+minor. The release ships a format 4 artifact and cache version 3 (its upgrading
+note says to re-run `pull` then `generate`); the examples' re-pin must
+regenerate them with it and move their lockfiles to fork v3.8.18. The bump goes
+to `1.1.0-dev` after 1.0.0. One gap left open by the round: the compatibility
+page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Cutting a release
 
@@ -98,25 +104,20 @@ round: the compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs
   pgvector included. Tests read `COSMO_TEST_ADMIN_URL` (default
   `postgres://postgres:postgres@127.0.0.1:5432/postgres`) and create and drop
   `cosmo_e2e_*` scratch databases.
-  - On ibrahim's machine 5432 is an unrelated Postgres without PostGIS. The
-    suite's server is the `cosmo-postgis` container (`postgis/postgis:18-3.6`,
-    **port 5433**): export
-    `COSMO_TEST_ADMIN_URL=postgres://postgres:postgres@127.0.0.1:5433/postgres`.
-    It does not restart with the machine (`docker start cosmo-postgis`) — every
-    e2e file failing within a minute on `ECONNREFUSED 127.0.0.1:5433` is the
-    container being down, not a regression.
+  - If 5432 is another Postgres (one without PostGIS), run the suite's on
+    another port (`PG_PORT=5433 .github/start-postgres.sh 18-3.6`) and export
+    `COSMO_TEST_ADMIN_URL` to match. A container does not restart with the
+    machine: every e2e file failing within a minute on `ECONNREFUSED` is the
+    server being down, not a regression.
   - A streaming standby of it for `tests/integration/standby_test.ts` (B299):
-    `PG_NAME=cosmo-postgis STANDBY_PORT=5436 .github/start-standby.sh 18-3.6`
+    `PG_NAME=<primary's container> STANDBY_PORT=<port> .github/start-standby.sh 18-3.6`
     (needs the `cosmo-postgres:18-3.6` image `start-postgres.sh` builds), then
     export the `COSMO_TEST_STANDBY_*` lines it prints. Without them that file
     skips; the test promotes the standby and rebuilds it through
     `COSMO_TEST_STANDBY_REBUILD`.
-  - Leave the non-`cosmo_e2e_*` databases in it (the examples' dogfood data, and
-    a `cosmo_relay_cosmo_tasks` slot in `cosmo_example_tasks`); the suite drops
-    only its own.
-- **Deno** ≥ 2.9. On ibrahim's machine the `deno` on PATH is his own flow
-  runtime; `export PATH="$HOME/.flow/bin:$PATH"` makes `deno task …` resolve. CI
-  runs upstream Deno.
+  - The suite drops only its own `cosmo_e2e_*` databases; anything else on the
+    server (the examples' data, a relay's slot) is left alone.
+- **Deno** ≥ 2.9 (CI runs upstream Deno).
 - **pnpm** (version from `package.json#packageManager`). The git-hosted fork's
   build script is allowed in `pnpm-workspace.yaml`. `typescript` is a runtime
   dependency pinned `^5.9` (`extract.ts` needs its JS compiler API, which TS 7
@@ -127,8 +128,8 @@ round: the compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs
 - **Bun** for the unit suite: `bun test --timeout 120000 tests/unit/`.
 - Deno and Node runs share the `cosmo_e2e_*` names, and so do two agents on one
   container — run gates one after another, never side by side.
-- CI runs mostly on `khidmat`, a self-hosted machine (the header of
-  `.github/workflows/ci.yml` says which job runs where); set the repository
-  variable `RUNS_ON=ubuntu-latest` when it is down. The `gh` CLI's default
-  account here is not the repo owner — use
-  `GH_TOKEN=$(gh auth token --user ibrahimthecosmic)`.
+- CI runs on GitHub's hosted runners, every job (B428: the repository is public,
+  and a pull request's code must not reach a machine of ours).
+- **A machine's own facts** (which port its container is on, a custom `deno`,
+  which `gh` account owns the repository) live in `CLAUDE.local.md`, which git
+  ignores; Claude Code reads it beside `CLAUDE.md`.

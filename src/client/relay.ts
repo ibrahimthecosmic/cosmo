@@ -129,7 +129,7 @@ export function validateRelayOptions(
     throw new CosmoError({
       reason: 'invalid-option',
       message:
-        'cosmo: subscribe.relay and subscribe.slot are exclusive — a relay-mode client holds no replication slot (specs/relay.md)',
+        'cosmo: subscribe.relay and subscribe.slot are exclusive — a relay-mode client holds no replication slot (docs/relay/running.md)',
     });
   }
   const urls = typeof options.url === 'string' ? [options.url] : options.url;
@@ -137,7 +137,7 @@ export function validateRelayOptions(
     throw new CosmoError({
       reason: 'invalid-option',
       message:
-        "cosmo: subscribe.relay.url is an empty list — give the relay's URL, or every relay of an --ha pair (specs/relay-ha.md)",
+        'cosmo: subscribe.relay.url is an empty list — give the relay\'s URL, or every relay of an --ha pair (docs/relay/running.md "Pointing a client at it")',
     });
   }
   for (const entry of urls) {
@@ -389,7 +389,7 @@ export class RelayTransport implements Transport {
           reason: 'live-stream',
           message: `cosmo: cannot reach the relay at ${
             [...this.refusals].map(([url, why]) => `${url} (${why})`).join(', ')
-          } — is \`cosmo relay\` running, does subscribe.relay.url name its stream path (${STREAM_PATH}; any other path is refused), does subscribe.relay.token match its token, and (with \`--ha\`) does subscribe.relay.url list the leader's address? (specs/relay.md, specs/relay-ha.md)`,
+          } — is \`cosmo relay\` running, does subscribe.relay.url name its stream path (${STREAM_PATH}; any other path is refused), does subscribe.relay.token match its token, and (with \`--ha\`) does subscribe.relay.url list the leader's address? (docs/relay/running.md, docs/relay/failover.md)`,
           cause: error,
         }),
       );
@@ -455,7 +455,7 @@ export class RelayTransport implements Transport {
           this.declined = true;
           this.warn(
             'relay-matching-declined',
-            "the relay did not take this client's registrations — it is an older `cosmo relay`, or this client parses types with its own driver `types`; live queries keep working, matched in-process (specs/relay-matching.md)",
+            "the relay did not take this client's registrations — it is an older `cosmo relay`, or this client parses types with its own driver `types`; live queries keep working, matched in-process (docs/relay/matching.md)",
           );
         }
         if (this.ever) {
@@ -534,7 +534,7 @@ export class RelayTransport implements Transport {
         this.advance(parseLsn(frame.position));
         this.sink.lost(
           new Error(frame.reason),
-          `cosmo: the relay's replication stream is down (${frame.reason}) — live results lag until it is back, or until the relay hands over (specs/relay-ha.md)`,
+          `cosmo: the relay's replication stream is down (${frame.reason}) — live results lag until it is back, or until the relay hands over (docs/relay/failover.md)`,
         );
         return;
       case 'streaming':

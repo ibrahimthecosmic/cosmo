@@ -9,6 +9,338 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Agents as the users, context economy, going public (assessment 2026-10-09, twenty-seventh round; landed 2026-10-09)
+
+Requested 2026-10-09: cosmo's main users will be coding agents (Claude Code and
+others), and both repositories (cosmo and the driver fork) go public with 1.0.
+Three lenses, inline, Postgres 18 (`cosmo-postgis`, 5433) as the referee:
+
+- **An agent as the user.** `pnpm pack` of `main` (what a git install ships:
+  `dist/`, `src/`, `README.md`, `package.json`) installed into a copy of
+  `examples/blog` outside the repo, one project and database per task
+  (`cosmo_probe_agent_t1`–`t4`). Four fresh agents, each told to stay inside its
+  project and given a task worded as a developer would word it, with no cosmo
+  hints: likes (a migration, a model, idempotent insert, top-N by relation
+  count), a live homepage feed, optimistic-lock publish plus a foreign-key
+  outcome, an author report plus comment paging. **All four succeeded**; tokens
+  per task **86k, 95k, 89k, 113k** (14–31 tool calls) — the baseline the build
+  re-measures. Every agent named the same top cost unprompted: no guides in the
+  package, so each read `src/types/*.ts` in ranges to learn the API (B426).
+- **Context economy.** What an agent pays to read: `docs/` is 584 KB (~145k
+  tokens; `querying.md` alone ~11k), `specs/` 1.35 MB (~340k); 20 guides are
+  over 3k tokens. Held: type errors for the common Prisma habits are short and
+  name their fix (five mistakes ≈ 350 tokens through `tsc`); CLI output is one
+  line per command; generated `.ts` files carry a "generated — do not edit"
+  header.
+- **Going public.** Both histories scanned (`git log --all -p`) for tokens, keys
+  and credentials: only local test URLs and placeholders; khidmat's address
+  never appears. The fork keeps the Unlicense (upstream's); cosmo has no license
+  at all (B429). `ci.yml` runs `pull_request` jobs on khidmat (B428).
+
+**Decided 2026-10-09:** build all ten in one pass on branch `round27`, then cut
+1.0.0 — the two bugs first (B424, B425), then the license and CI (B429, B428),
+then the agent-facing docs (B426, B427, B430, B431, B432), then the front doors
+(B433); re-run the four agent tasks and report tokens per task. B424 takes the
+**opaque token** (`cursorOf(row)` → string, `cursor: { after: token }`). B427
+**splits** the large guides into topic files before 1.0, while links are not yet
+shared. Ask before any push.
+
+### B424 — a value cursor that went through JSON never leaves rows sharing a millisecond (landed 2026-10-09)
+
+- **Where from:** agent task 4 (comment paging) reported repeats; reproduced.
+- **What a user hits:** the paginated API every app writes — hand the client
+  `{ createdAt, id }` of the last row, take it back on the next request, pass it
+  as `cursor: { after }`. `JSON.stringify` drops the microseconds a
+  `default now()` column holds (cosmo keeps them on the `Date` it returns,
+  B146), so `after.createdAt` sits _before_ every row in its millisecond. Three
+  comments at `.000100`, `.000200`, `.000300`, one per page: in memory the walk
+  is `57,58,59`; through JSON it is `57,57,57,…` — **forever**. Any bulk insert
+  (several rows per millisecond) makes this an infinite pagination loop. The
+  guides teach exactly this shape (`from-kysely.md` "Keyset tokens",
+  `querying.md` "Pagination") and say nothing of it.
+- **Candidate fix:** a token that round-trips: e.g.
+  `client.post.cursorOf(row,
+  orderBy)` → an opaque string carrying the keys at
+  full precision, accepted by `cursor: { after: token }`, plus a
+  `Date`-with-microseconds text form that `after` accepts (intake already
+  renders one, `intake.ts`, B146). Decide the surface; whatever lands, the
+  guides' keyset examples use it, and a test walks a page boundary inside one
+  millisecond through `JSON.parse(JSON.stringify())`.
+- **Landed (2ff205a):** `client.<model>.cursorOf(values)` returns `c1.` +
+  base64url JSON of `[model, [[key, value]…]]`; a `Date` is tagged with its time
+  and the microsecond digits (`decode.ts#dateWithMicros` rebuilds it), a bigint
+  as its digits, `NaN` / the infinities by name (`src/client/cursor-token.ts`).
+  `cursor: { after }` takes the values or a token; `findMany` and a live
+  `patch()` untoken it before the statement cache sees the query (the cache
+  reads bound values along recorded paths). `cursorOf` refuses a non-record, an
+  unknown column and an unencodable value; a token cut, altered or made for
+  another model is refused by name. Typed: `CursorValues<Model>`,
+  `CursorToken = string`; a string from a request needs no cast. The e2e
+  `cursor_token_test` walks rows sharing a millisecond through
+  `JSON.parse(JSON.stringify())`, a bigint key, `NaN` / infinities, a live
+  patch; the unit test covers the module. `specs/pagination.md` "Cursor tokens";
+  `docs/compatibility.md` promises 1.x reads every 1.x token. The guides' keyset
+  examples use the token.
+
+### B425 — `delete({ force: true })` on a translated row returns its translated columns as `null` (landed 2026-10-09)
+
+- **Where from:** agent task 2's cleanup printed a warning; reproduced.
+- **What a user hits:** `post.delete({ where, force: true })` returns
+  `title:
+  null, body: null` (typed `string`) and prints
+  `post.title read null, but it
+  is a required translated column and its row has no translation row — rows
+  written outside cosmo … must carry one`,
+  which blames the data. A soft delete returns them correctly.
+- **Cause (to confirm):** the returning read joins `posts_i18n` after the
+  `ON DELETE CASCADE` has removed the translation rows in the same statement.
+- **Candidate fix:** read the translated columns before the delete (a CTE over
+  the i18n rows ahead of the cascade), so the returned row is the row as it was;
+  a pin per verb that hard-deletes (`delete`, `deleteMany` streamed, nested
+  `delete`).
+- **Landed (2ff205a):** the cause was as suspected: the B320 re-read runs after
+  the cascade took the translation rows. `execute.ts#rereadSingular` takes the
+  deleted row, drops the missing-translation warning and copies the model's
+  translated (shadow) props from what the delete returned; `delete` and a
+  streamed `deleteMany` pass it. `i18n_cascade_test` (a guide with steps and
+  translations, cascades on both) covers a forced delete, soft then purge, and a
+  streamed `deleteMany`, with no warning; it fails without the fix.
+
+### B426 — the installed package carries no guides; messages cite files it does not have (landed 2026-10-09)
+
+- **Where from:** all four agents; the context-economy lens.
+- **What a user hits:** `node_modules/cosmo` has `README.md`, `dist/`, `src/` —
+  no `docs/`, no `specs/`. The README links ~40 guides that are not there, so an
+  agent reads `src/types/*.ts` by line range (each agent 6–11 such reads).
+  Runtime and CLI messages cite `(specs/<file>.md)` in **87** places and a guide
+  without a section in 20 (9 name a section); the most-cited specs cost 5k–19k
+  tokens to open (`subscriptions.md` 13.6k, `column-refs.md` 19k, `relay-ha.md`
+  15.4k). Searching the package also returns every hit twice (`src/x.ts` and
+  `dist/x.js`).
+- **Candidate fix:** `package.json#files` gains `docs` (not `specs`: 340k tokens
+  is a trap for an agent that greps). Every message cites a guide _section_ that
+  exists in the package (`docs/x.md "Heading"`), never a spec; a unit test
+  resolves each cited file and heading against the shipped `docs/`. Specs stay
+  linked from the guides by GitHub URL at the tag (public with 1.0).
+- **Landed (68637cc, with B432):** `package.json#files` is `dist`,
+  `docs/**/*.md`, `src` (110 guide files; no `docs/*.ts`, no `specs/`). 141
+  citations in `src/` string literals were remapped to the guide part that
+  explains them — by script against a spec → guide map, then by hand where a
+  message carries a CLI flag (the SQL-comment skip had passed over `--x`) or
+  pointed at the wrong part (full-text search, type families, aggregates).
+  `message_refs_test` walks every literal under `src/` through the TypeScript
+  API: a cited `docs/…md` must exist and a quoted heading must be one of its
+  headings; `specs/…md` and `(B123)` are refused; a line starting `--` (SQL a
+  server reads) is exempt. Planted bad citations fail it.
+
+### B427 — no entry point for an agent: one guide costs up to 11k tokens to answer one question (landed 2026-10-09)
+
+- **Where from:** the context-economy lens; the agents' "what would have saved
+  the most" answers (an API cheat sheet, the adding-a-table steps, paging
+  first/next, errors and outcomes).
+- **What a user hits:** an agent has nothing sized for it: the README (4k
+  tokens) is a tour, a guide is read whole (Claude Code's Read loads a file),
+  and nothing tells it what not to read (`cosmo.metadata.json`,
+  `models.base.meta.json` grow with the schema; `src/` vs `dist/`).
+- **Candidate fix:** three layers, each loaded only when needed —
+  1. a ~20-line project snippet for the user's own `CLAUDE.md` / `AGENTS.md`
+     (`getting-started.md` shows it): what cosmo is, the `migrate new` → SQL →
+     `migrate` → `models.ts` → `generate` → `subscription-setup` loop,
+     `generate
+     --check` after a schema change, where to read next, what
+     never to read;
+  2. `AGENTS.md` at the package root (≤ ~3k tokens): the mental model, the verbs
+     and options as one cheat sheet (`findOne` not `findFirst`, `orderBy` one
+     object, `pageSize` / value cursors, `skipDuplicates`, `_count`), question →
+     guide-section map, the habits from other ORMs that fail;
+  3. guides split so no file passes a budget (~3k tokens; `querying.md`,
+     `postgres-types.md`, `relay.md`, `live-queries.md`, `errors.md`, … become
+     topic files). A unit test holds each layer to its budget. **Re-measure:**
+     the four tasks above, same prompts, fresh agents — tokens per task is the
+     number the build reports against 86k / 95k / 89k / 113k.
+- **Landed (68637cc, 465c6b2, 2e97592):** the 19 guides over budget are
+  directories: `README.md` (the intro and an "In this guide" list in reading
+  order) plus parts of at most 12 KB, cut at ~7 KB by largest section (full-text
+  search split out of `postgres-types/` by hand). Links rewritten repo-wide, the
+  examples' included. `docs/check.ts` reads a directory as one guide in its
+  list's order (a part the list misses fails), so the 349 snippets still
+  type-check and `--run` reports a failure by part and line. `docs/agents.md` (≤
+  9 KB): the project's files and what not to read, the schema loop, the client
+  on one screen (type-checked; after the re-measure it gained a live query,
+  ordering by a relation's count, `ForeignKeyError`), the other-ORM habits that
+  do not compile (`@ts-expect-error`), the `as const` note, a question → part
+  list. Not a root `AGENTS.md`: that name, at a repository's root, means "agents
+  working on this repository" (B433). `getting-started.md` §7 is the project
+  snippet (672 bytes). `docs/README.md`'s index became a list (tables padded the
+  agent-facing pages by 17%). `docs_budget_test`: parts ≤ 12 KB
+  (`compatibility.md` exempt), the map ≤ 9 KB, the snippet ≤ 1.2 KB.
+  **Re-measured** with a fresh `pnpm pack` and the snippet as each project's
+  `CLAUDE.md`, same four prompts, fresh agents: **82k, 78k, 82k, 86k** tokens
+  (was 86k / 95k / 89k / 113k), 14 / 9 / 9 / 14 tool calls (was 14 / 19 / 19 /
+  31). A no-op agent costs 50.6k, so the part a task spends reading and working
+  went 35k → 31k, 44k → 27k, 38k → 32k, 62k → 35k: 180k → 125k in all (−31%).
+  All four passed first time; none opened cosmo's `src/`. Their remaining wishes
+  are B434.
+
+### B428 — CI moves to GitHub's runners: `pull_request` jobs run on khidmat (landed 2026-10-09)
+
+- **Where from:** the going-public lens. **Decided 2026-10-09:** GitHub-hosted
+  runners from now on.
+- **What a user hits:** `ci.yml` runs on `pull_request` with
+  `runs-on:
+  self-hosted` (static, Bun, workerd, consumer jobs) and
+  `[self-hosted,
+  postgres]` (Node e2e). Once the repository is public, a
+  stranger's pull request runs its code on khidmat, a machine that also hosts
+  unrelated services. Public repositories get GitHub-hosted minutes free, which
+  removes the reason for the machine.
+- **Candidate fix:** every job
+  `runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}`; drop the khidmat notes in
+  the workflow headers, `.github/start-postgres.sh`'s persistence remarks,
+  `plans/implementation-state.md` and the routing rule (one e2e suite per
+  machine no longer applies; re-check the live-query throttle pins on hosted
+  cores). Removing the three runners from the repository and their services from
+  khidmat is the user's step.
+- **Landed (9df9f0d):** every job `runs-on: ubuntu-latest` (no `RUNS_ON`
+  variable: nothing else is meant to take the jobs), pnpm's store cached by
+  `setup-node`; the workflow headers, `start-postgres.sh`, the pnpm action and
+  the state file no longer describe khidmat. actionlint clean. The live-query
+  throttle pins get their first hosted-core run on the next push. Removing the
+  runners and their services is the user's step.
+
+### B429 — cosmo has no license (landed 2026-10-09)
+
+- **Where from:** the going-public lens. **Decided 2026-10-09 (interview):**
+  widest adoption, no commercial plans, the user personally as holder,
+  contributions inbound = outbound.
+- **What a user hits:** no `LICENSE`, no `package.json#license`: public code
+  with no grant is all rights reserved — nobody may use it.
+- **Fix:** `LICENSE` with the Apache-2.0 text, `Copyright 2026 MD. Ibrahim`;
+  `"license": "Apache-2.0"`; no NOTICE file; no CLA or DCO (§5). Code in `docs/`
+  and everything under `examples/` is **0BSD** (pasted snippets carry no
+  obligation): one sentence in `docs/README.md` and the README's new License
+  section, `"license": "0BSD"` in each example's `package.json`. Lands before
+  the 1.0.0 tag; earlier tags stay unlicensed. The fork keeps the Unlicense.
+- **Landed (9df9f0d):** as decided. `LICENSE` is the canonical Apache-2.0 text
+  under `Copyright 2026 MD. Ibrahim`; `examples/LICENSE` is 0BSD and each
+  example's `package.json` says so; `docs/README.md` "The snippets are checked,
+  and yours to copy"; the README's License section. The package carries
+  `LICENSE`.
+
+### B430 — four habits whose compiler error names no fix (landed 2026-10-09)
+
+- **Where from:** agents 2 and 4 (array `orderBy`, `findFirst`, a hoisted
+  `select`); a probe (`createClient` without `custom`).
+- **What a user hits:** unlike `skip`/`take`
+  (`take needs a cursor; offset
+  pages are page / pageSize`), these say nothing
+  usable:
+  - `orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }]` → TS2322 against a
+    four-member union of `OrderBy<ResolveMembers<…>>`; and the read's result
+    type falls back, so `.on` then fails too (TS2339).
+  - `findFirst` → TS2339 "does not exist on type ModelClient<…>"; at runtime
+    `TypeError: client.author.findFirst is not a function`.
+  - `createClient<Models>({ connection, metadata })` on a schema with Custom
+    columns → TS2345 against
+    `ClientOptionsBase<…> & { scalars?… } & { codecs?…
+    } & { ...; }` —
+    `custom` is never named.
+  - a `select` held in a `const` without `as const` → every field optional
+    (`number | undefined`); no guide mentions it.
+- **Candidate fix:** branded refusals in the house style — an array `orderBy` →
+  `'orderBy is one object; its key order is the sort order'`; `findFirst` /
+  `findUnique` as `never`-typed members whose text names `findOne` (and a
+  runtime `CosmoError` saying the same, not a `TypeError`); a missing `custom`
+  names the models that need resolvers. `typing.md` gains the `as const` note.
+  Pins in `type-tests.ts`.
+- **Landed (68637cc, b716270):** `findFirst`, `findUnique` and the `OrThrow`
+  forms are `NotAVerb<'…'>` members (`{ readonly [text]: never }`): a call is
+  "not callable" and the type's key is the message; at runtime a `CosmoError`
+  names `findOne` and `docs/querying/verbs.md`. `UnknownQueryKey` carries a hint
+  for keys another ORM spells (`mode`, `equals`, `not`, `has`, `hasSome`,
+  `hasEvery`, `isEmpty`, `connectOrCreate`, `createMany`) — it reaches the error
+  only beside a known sibling key (`{ contains, mode }`, the shape the habit
+  writes); a lone foreign key meets TypeScript's own excess-property check first
+  ("'equals' does not exist in type …"), so `where.ts`'s unknown- operator
+  refusal names cosmo's spelling for the same keys at runtime. An `orderBy`
+  list: the intake refusal ("must be an object, got an array") and
+  `buildOrder`'s (an include's or a relation's order) say its key order is the
+  sort order; it read as columns `0`, `1` and sent the caller to re-run
+  `generate`. A type-level refusal of the list (an extra `FindManyArgs` arm) was
+  tried and **dropped**: it broke the `Strict` check on valid cursor queries.
+  `createClient` without `custom` **held** on a re-probe: the error's second
+  line is "Property 'custom' is missing … required in type '{ custom:
+  CustomConfig<Models> }'", and the runtime names the column and the option. The
+  `as const` note is in `docs/typing/rows.md`, checked both ways. **Found on the
+  way:** an operator roster is an object literal, so
+  `where: { title: { toString: 'x' } }` read `Object.prototype.toString` and
+  bound its output as the condition; rosters are read by own key, pinned in
+  `proto_keys_test` for every inherited name. Pins: `type-tests.ts`,
+  `intake_test`.
+
+### B431 — `cosmo <command> --help` prints the whole 8.3 KB help (landed 2026-10-09)
+
+- **Where from:** agent task 1.
+- **What a user hits:** `cosmo migrate --help` prints every command's options
+  (~2k tokens) — the same text as `cosmo --help`. An agent asks for one
+  command's help and pays for all of it.
+- **Candidate fix:** per-command help (usage, its options, one example; a few
+  hundred bytes); `cosmo --help` lists commands with one line each and says
+  `cosmo <command> --help`. A unit test holds each block to a budget.
+- **Landed (5f14025):** `src/cli/help.ts`. `cosmo --help` (1.3 KB) lists the
+  commands, what every command takes, the exit codes; `cosmo <command> --help`
+  and `cosmo migrate <subcommand> --help` print the usage, the options, an
+  example and the guide part: 0.4–2.7 KB (relay the largest). A page's options
+  are `INVOCATIONS`' flags for it, so `--insecure-no-auth`, which had no line,
+  has one; `migrate` names its hand-off flags in one line pointing at pull's and
+  generate's pages. An unknown command or subcommand beside `--help` is refused,
+  exit 2. A refused flag names its command's page. `cli_help_test`: each page
+  lists exactly its command's flags, ≤ 3 KB, overview ≤ 1.5 KB, 80 columns.
+  `specs/cli.md` describes the pages.
+
+### B432 — backlog numbers in user-facing messages (landed 2026-10-09)
+
+- **What a user hits:**
+  `cosmo generate: the introspection cache predates
+  foreign-key actions — re-run cosmo pull, … (B320)`;
+  `pull`'s kept-name note ends `(B318)`. A B-number resolves only in this
+  repository's archive; to a user or an agent it is noise or a dead end.
+- **Candidate fix:** drop B-numbers from every message (they stay in comments),
+  cite a guide section instead (B426); a unit test refuses `\(B[0-9]+\)` in
+  string literals under `src/`.
+- **Landed (68637cc, with B426):** "(B318)", "(B320)" and every other backlog
+  number left the messages (they stay in comments); `message_refs_test` refuses
+  one in any string literal under `src/`.
+
+### B433 — the public repositories' front doors (landed 2026-10-09)
+
+- **Where from:** the going-public lens.
+- **What a user hits:** a visitor to the fork sees postgres.js's README
+  (`npm install postgres`, upstream's Gitter and Twitter) with nothing saying
+  what the fork is or that it exists for cosmo (`FORK.md` is not linked). cosmo
+  has no `SECURITY.md` (how to report a vulnerability privately) and no
+  `CONTRIBUTING.md` (the gate in `CLAUDE.md`, the e2e Postgres, one item at a
+  time); `plans/implementation-state.md`'s bootstrap reads as one person's
+  machine ("On ibrahim's machine 5432 is …").
+- **Candidate fix:** a header on the fork's README (what it adds, link to
+  `FORK.md`, "used by cosmo; for general use prefer upstream"); `SECURITY.md`
+  (GitHub private vulnerability reporting); `CONTRIBUTING.md` pointing at
+  `CLAUDE.md`'s gate; the bootstrap's machine-specific lines generalised (they
+  move to local notes).
+- **Landed (e363152; the fork's b886b73):** the fork's README opens with what it
+  is, that it is maintained for cosmo, what it adds, a link to `FORK.md`, and
+  "for general use prefer upstream"; `FORK.md`'s install line names the owner
+  and the current tag. cosmo gains `SECURITY.md` (GitHub's private reporting,
+  what counts, latest 1.x), `CONTRIBUTING.md` (issue first, setup, the gate, the
+  license of a contribution) and a root `AGENTS.md` sending a contributor's
+  agent to `CLAUDE.md` and an app's agent to `docs/agents.md`. The bootstrap's
+  machine-specific lines (the port, the custom `deno`, the `gh` account, the
+  standby) moved to `CLAUDE.local.md`, git-ignored, which Claude Code loads
+  beside `CLAUDE.md`. On the way: the README's CLI section said five commands
+  (relay made six) and linked the pre-split relay guide. Enabling private
+  vulnerability reporting in the repository's settings is the user's step, once
+  it is public.
+
 ## The 1.0 surface swept again, formats that must last through 1.x, the upgrade to 1.0 executed, defaults and config fuzzed (assessment 2026-10-09, twenty-sixth round, the last before 1.0; landed 2026-10-09)
 
 The round before 1.0 (the user's call, 2026-10-09: one last assessment, then

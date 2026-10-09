@@ -368,7 +368,7 @@ function unwritableSearch(tables: IntrospectedTable[]): string[] {
         column.generated === true || column.default !== undefined
       ) continue;
       lines.push(
-        `${table.schema}.${table.name}.${column.name} is a NOT NULL tsvector with no default, generated expression or insert trigger — cosmo never writes a search column, so every create on this table fails; make it GENERATED ALWAYS AS (to_tsvector(…)) STORED, or fill it from a BEFORE INSERT trigger (specs/full-text-search.md)`,
+        `${table.schema}.${table.name}.${column.name} is a NOT NULL tsvector with no default, generated expression or insert trigger — cosmo never writes a search column, so every create on this table fails; make it GENERATED ALWAYS AS (to_tsvector(…)) STORED, or fill it from a BEFORE INSERT trigger (docs/postgres-types/full-text-search.md)`,
       );
     }
   }

@@ -4,8 +4,8 @@ Two schema shapes `cosmo pull` recognizes beyond plain tables: views (read-only
 models) and partitioned tables (one model standing in for a whole partition
 hierarchy). Neither exists in the blog example, so this guide declares a small
 schema of its own, the way
-[column references](column-references.md#lists-ranges-postgis-vectors-and-search)
-and [opaque columns](extensible-scalars.md) do. The contracts are
+[column references](column-references/column-classes.md#lists-ranges-postgis-vectors-and-search)
+and [opaque columns](extensible-scalars/README.md) do. The contracts are
 [`specs/views.md`](../specs/views.md),
 [`specs/partitions.md`](../specs/partitions.md) and the `pull` parts of
 [`specs/cli.md`](../specs/cli.md).
@@ -111,7 +111,7 @@ client.authorStats.$refresh;
 A materialized view created (or left) `WITH NO DATA` has no rows to read.
 Querying it fails with `ViewNotPopulatedError` (SQLSTATE 55000), whose message
 names the fix — `$refresh()` when cosmo knows which model owns the view, the raw
-SQL command otherwise ([errors](errors.md)):
+SQL command otherwise ([errors](errors/README.md)):
 
 ```ts
 import { ViewNotPopulatedError } from 'cosmo';

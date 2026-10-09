@@ -292,7 +292,7 @@ test('aggregates: four intake gaps a JS caller reached (B393)', () => {
   // An empty `by` reached the compiler as an internal error.
   assertThrowsMessage(
     () => compileGroupBy(ctx(), post, { by: [], _count: true }),
-    "cosmo: post.groupBy: `by` names at least one column — for the whole table's aggregates, use aggregate() (specs/aggregates.md)",
+    "cosmo: post.groupBy: `by` names at least one column — for the whole table's aggregates, use aggregate() (docs/querying/aggregates.md)",
     'empty by',
   );
   // A picker other than `true` was read as picked.
@@ -323,7 +323,7 @@ test('aggregates: four intake gaps a JS caller reached (B393)', () => {
         _count: true,
         having: { _mx: { id: { gt: 1 } } },
       }),
-    'cosmo: post: `having._mx` is not an aggregate block or a column (did you mean `_max`?) — `having` takes the aggregate blocks (_count, _avg, _sum, _min, _max), the grouped columns, AND / OR / NOT and $sql (specs/aggregates.md)',
+    'cosmo: post: `having._mx` is not an aggregate block or a column (did you mean `_max`?) — `having` takes the aggregate blocks (_count, _avg, _sum, _min, _max), the grouped columns, AND / OR / NOT and $sql (docs/querying/aggregates.md)',
     'a typo of a block',
   );
   assertThrowsMessage(
@@ -353,7 +353,7 @@ test('aggregates: four intake gaps a JS caller reached (B393)', () => {
     assertThrowsMessage(
       () =>
         compileGroupBy(ctx(), post, { by: ['authorId'], _count: true, having }),
-      `cosmo: post: \`${at}\`: a count is never null — compare it (\`eq: 0\`) instead (specs/aggregates.md)`,
+      `cosmo: post: \`${at}\`: a count is never null — compare it (\`eq: 0\`) instead (docs/querying/aggregates.md)`,
       at,
     );
   }

@@ -115,9 +115,9 @@ set requires of `createClient`:
 
 - **custom columns** — a model declaring `Custom` or `CustomSql` fails
   `createClient` without its resolvers and expressions
-  ([guide](custom-columns.md)),
+  ([guide](custom-columns/README.md)),
 - **narrowed `Opaque` columns** — a carrier past `string` requires its codec in
-  `scalars` ([guide](extensible-scalars.md)).
+  `scalars` ([guide](extensible-scalars/README.md)).
 
 `options` is `createClient`'s options minus `connection` and `metadata`, so the
 object your app already builds goes straight in. Everything else it accepts —

@@ -82,7 +82,7 @@ test('client options: the two required members are stated, not crashed on', () =
     [
       'no metadata — this died reading `publication` off undefined',
       { connection: URL },
-      'cosmo: createClient: `metadata` is required — the artifact `cosmo generate` emitted (specs/metadata.md)',
+      'cosmo: createClient: `metadata` is required — the artifact `cosmo generate` emitted (docs/schema-workflow/cosmo-generate.md)',
     ],
     [
       'metadata: undefined is the same as absent',
@@ -154,7 +154,7 @@ test('client options: `connection` is one of its three forms', () => {
     [
       '{ primary } with no replicas — this died in `replicas.map`',
       { connection: { primary: URL }, metadata: METADATA },
-      'cosmo: createClient: `connection.replicas` is required — the { primary, replicas } form routes reads to standbys; a single node is the URL on its own (specs/read-replicas.md)',
+      'cosmo: createClient: `connection.replicas` is required — the { primary, replicas } form routes reads to standbys; a single node is the URL on its own (docs/read-replicas.md)',
     ],
     [
       '{ replicas } with no primary',
@@ -259,7 +259,7 @@ test('client options: every member carries the container its key means', () => {
         metadata: METADATA,
         cache: { reads: { models: ['user'] } },
       },
-      'cosmo: createClient: `cache.reads.ttl` is required — an entry no mark ever reaches must still expire (specs/read-cache.md)',
+      'cosmo: createClient: `cache.reads.ttl` is required — an entry no mark ever reaches must still expire (docs/read-cache.md)',
     ],
     [
       'cache.reads with no models',

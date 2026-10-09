@@ -79,7 +79,7 @@ function refuse(model: string, at: Path, message: string): never {
     reason: 'invalid-query',
     message: `cosmo: ${model}: \`${
       showPath(at)
-    }\` ${message} (specs/column-refs.md)`,
+    }\` ${message} (docs/column-references/outer-row.md)`,
   });
 }
 

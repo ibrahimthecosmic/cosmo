@@ -244,7 +244,7 @@ function groupedOnly(
       showPath(at)
     }\` is not one of the grouped columns (${
       [...by].join(', ')
-    }) — a groupBy reads a plain column only where it is grouped, everything else through an aggregate block (specs/aggregates.md)`,
+    }) — a groupBy reads a plain column only where it is grouped, everything else through an aggregate block (docs/querying/aggregates.md)`,
   });
 }
 
@@ -381,7 +381,7 @@ function notABlock(scope: Scope, key: string, at: Path): void {
       near === undefined ? '' : ` (did you mean \`${near}\`?)`
     } — \`having\` takes the aggregate blocks (${
       AGG_BLOCKS.join(', ')
-    }), the grouped columns, AND / OR / NOT and $sql (specs/aggregates.md)`,
+    }), the grouped columns, AND / OR / NOT and $sql (docs/querying/aggregates.md)`,
   });
 }
 
@@ -395,7 +395,7 @@ function countIsNull(scope: Scope, condition: unknown, at: Path): void {
         reason: 'invalid-query',
         message: `cosmo: ${scope.model.key}: \`${
           showPath([...at, key])
-        }\`: a count is never null — compare it (\`eq: 0\`) instead (specs/aggregates.md)`,
+        }\`: a count is never null — compare it (\`eq: 0\`) instead (docs/querying/aggregates.md)`,
       });
     }
     const entries = Array.isArray(value) ? value : [value];
@@ -505,7 +505,7 @@ function groupedColumns(scope: Scope, query: Rec): string[] {
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: ${scope.model.key}.groupBy: \`by\` names at least one column — for the whole table's aggregates, use aggregate() (specs/aggregates.md)`,
+        `cosmo: ${scope.model.key}.groupBy: \`by\` names at least one column — for the whole table's aggregates, use aggregate() (docs/querying/aggregates.md)`,
     });
   }
   by.forEach((prop, index) =>

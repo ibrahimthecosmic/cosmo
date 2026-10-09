@@ -404,7 +404,7 @@ export function recordReads(
         reason: 'invalid-query',
         message: `cosmo: ${where}: \`reads\` names ${
           showValue(key)
-        }, which is not a model (specs/raw-sql.md)`,
+        }, which is not a model (docs/raw-sql.md)`,
       });
     }
     if (ctx.footprint === undefined) continue;
@@ -700,7 +700,7 @@ export function tenantOf(
   throw new CosmoError({
     reason: 'tenant-scope',
     message:
-      `cosmo: ${model.key} is tenant-scoped (${column}): ${via} — use db.$scope({ ${prop} }) for one tenant's rows, or db.$unscoped for every tenant's (specs/tenant-scopes.md)`,
+      `cosmo: ${model.key} is tenant-scoped (${column}): ${via} — use db.$scope({ ${prop} }) for one tenant's rows, or db.$unscoped for every tenant's (docs/tenancy/writes.md "\`$unscoped\`: every tenant's rows")`,
   });
 }
 
@@ -1028,7 +1028,7 @@ export function refuseNotArray(
     reason: 'invalid-query',
     message: `cosmo: ${
       subjectAt(ctx, model, at)
-    } takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }, for "not all of these" NOT: { AND: [a, b] } (specs/query-compilation.md "Logical blocks")`,
+    } takes one condition object, got an array — for "none of these" write NOT: { OR: [a, b] }, for "not all of these" NOT: { AND: [a, b] } (docs/querying/filters.md)`,
   });
 }
 
@@ -1061,7 +1061,7 @@ export function userFragment(
     reason: 'invalid-query',
     message: `cosmo: ${what} returned ${
       showValue(value)
-    }, not a fragment — build it with the \`sql\` tag it is handed, (col, sql) => sql\`…\`; a plain template string would be bound as one value (specs/raw-sql.md)`,
+    }, not a fragment — build it with the \`sql\` tag it is handed, (col, sql) => sql\`…\`; a plain template string would be bound as one value (docs/raw-sql.md)`,
   });
 }
 
@@ -1142,7 +1142,7 @@ export function undefinedFilter(
     reason: 'invalid-query',
     message: `cosmo: ${
       subjectAt(ctx, model, at)
-    } is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)`,
+    } is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (docs/querying/filters.md)`,
   });
 }
 

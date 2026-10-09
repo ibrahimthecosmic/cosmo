@@ -136,9 +136,9 @@ mid-implementation; it is renamed, and `generate` takes the new meaning.)
 
 ### The command line
 
-Each command takes the options `--help` lists beside it, and `--url` and
-`--config` are every command's; anything else is refused, naming the command
-that takes it:
+Each command takes the options its own help lists (`cosmo <command> --help`),
+and `--url` and `--config` are every command's; anything else is refused, naming
+the command that takes it:
 
 ```
 cosmo migrate: --check is not a migrate option (generate takes it)
@@ -201,8 +201,19 @@ text — advice about `--` and positionals — followed by the whole help on std
 was what both used to print (B230):
 
 ```
-cosmo: unknown option --verison (did you mean --version?) — `cosmo --help` lists every option
+cosmo: unknown option --verison (did you mean --version?) — `cosmo <command> --help` lists a command's options
 ```
+
+The help is one page per command (B431). `cosmo --help` lists the commands, one
+line each, with the options every command takes and the exit codes;
+`cosmo <command> --help` (and `cosmo migrate <subcommand> --help`) prints that
+command's usage, its options, one example and the guide that explains it. A
+page's options are the flags the parser accepts for that invocation
+(`INVOCATIONS` in `src/cli/main.ts`), so the help cannot list a flag the command
+refuses or miss one it reads. `migrate` lists the pull and generate flags its
+hand-off passes on in one line, pointing at their pages. One text with every
+command's options (8.3 KB) was what an agent asking about one command used to
+read. A unit test holds every page to 3 KB and the overview to 1.5 KB.
 
 `cosmo --version` (`-v`) prints the installed package's version — beside a
 command too, but a word that is no command, or one the command does not take, is

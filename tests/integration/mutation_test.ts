@@ -1839,7 +1839,7 @@ test('M3 mutations', async (t) => {
           // string succeeded, and the row read typed as a map key with
           // `Taggable` non-null and null at runtime.
           const refusal =
-            "cosmo: tagging: `data.taggableType` is a discriminator — it must be one of 'Article', 'Video', the keys of its polymorphic relation's map, got \"w91\" (specs/polymorphic-relations.md)";
+            "cosmo: tagging: `data.taggableType` is a discriminator — it must be one of 'Article', 'Video', the keys of its polymorphic relation's map, got \"w91\" (docs/schema-workflow/relations.md)";
           const bad = { topicId: 1, taggableType: 'w91', taggableId: 1 };
           await assertThrows(
             () => client.tagging.create({ data: bad }),

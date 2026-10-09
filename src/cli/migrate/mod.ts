@@ -617,7 +617,7 @@ export async function applyMigrations(
                 : ''
             }if it replaces them, add \`-- cosmo: squashes ${rows[0].name} .. ${
               rows[rows.length - 1].name
-            }\` to its leading comments (docs/migrations.md "Squashing history")`
+            }\` to its leading comments (docs/migrations/from-code.md "Squashing history")`
             : `${file.name} is pending but sorts before an applied migration ` +
               '(`--allow-out-of-order` applies it anyway)',
         );
@@ -1153,7 +1153,7 @@ function shapeHint(error: unknown, file: MigrationFile): string {
   // 25001: CREATE INDEX CONCURRENTLY, VACUUM, REINDEX CONCURRENTLY, ALTER
   // SYSTEM… refuse a transaction block.
   if (code === '25001' && !file.noTransaction) {
-    return '\n  hint: this statement cannot run inside a transaction — put `-- cosmo: no-transaction` in the leading comment block of a file of its own (specs/migrations.md)';
+    return '\n  hint: this statement cannot run inside a transaction — put `-- cosmo: no-transaction` in the leading comment block of a file of its own (docs/migrations/loop.md)';
   }
   // 55P04: an enum value added by ALTER TYPE … ADD VALUE is unusable until
   // the transaction that added it commits.

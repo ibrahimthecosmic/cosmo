@@ -456,7 +456,7 @@ class Supervisor {
       if (peer.readable || this.unreadable.has(peer.id)) continue;
       this.unreadable.add(peer.id);
       this.options.log(
-        `cosmo relay: relay ${peer.id} (priority ${peer.priority}) runs as another database role — its health cannot be read, so it is ignored for preference; run every relay of a set as one role, or grant this one pg_read_all_stats (specs/relay-ha.md)`,
+        `cosmo relay: relay ${peer.id} (priority ${peer.priority}) runs as another database role — its health cannot be read, so it is ignored for preference; run every relay of a set as one role, or grant this one pg_read_all_stats (docs/relay/failover.md)`,
       );
     }
     return { activePid: row.activePid, lsn: row.lsn, peers };
@@ -823,7 +823,7 @@ export async function startRelay(
   }
   if (options.ha === true && options.temporary) {
     throw new UsageError(
-      'cosmo relay: --ha needs a durable slot — a temporary slot dies with the process that made it, so there is nothing for a standby to take over (specs/relay-ha.md)',
+      'cosmo relay: --ha needs a durable slot — a temporary slot dies with the process that made it, so there is nothing for a standby to take over (docs/relay/failover.md)',
     );
   }
   const priority = options.priority ?? RELAY_DEFAULTS.priority;

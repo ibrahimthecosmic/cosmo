@@ -343,7 +343,7 @@ function refusal(run: () => unknown, message: string, label: string): void {
 function refused(where: Rec, message: string, modelKey = 'order'): void {
   refusal(
     () => whereSql(modelKey, where),
-    `cosmo: ${modelKey}: ${message} (specs/column-refs.md)`,
+    `cosmo: ${modelKey}: ${message} (docs/column-references/outer-row.md)`,
     message,
   );
 }
@@ -757,7 +757,7 @@ test('refs: $ref inside a relation filter is the related row', () => {
   refusal(
     () =>
       whereSql('order', { subject: { id: { gt: { $ref: 'manager.score' } } } }),
-    "cosmo: product: `where.subject.id.gt` references 'manager.score': product has no column or to-one relation 'manager' (specs/column-refs.md)",
+    "cosmo: product: `where.subject.id.gt` references 'manager.score': product has no column or to-one relation 'manager' (docs/column-references/outer-row.md)",
     'a path every arm must have',
   );
 });
@@ -946,7 +946,7 @@ test('refs: $outer and $root where the chain has no such row', () => {
           orders: { where: { qty: { gt: { $root: 'qty' } } } },
         },
       }),
-    'cosmo: order: `select.orders.where.qty.gt` references the top row with `$root`, but this is the top of the `where` — here that row is `$ref`, and the row enclosing it is `$outer` (specs/column-refs.md)',
+    'cosmo: order: `select.orders.where.qty.gt` references the top row with `$root`, but this is the top of the `where` — here that row is `$ref`, and the row enclosing it is `$outer` (docs/column-references/outer-row.md)',
     "$root at an include where's top",
   );
   refusal(
@@ -955,7 +955,7 @@ test('refs: $outer and $root where the chain has no such row', () => {
         where: { qty: { gt: { $outer: 'qty' } } },
         data: { qty: 1 },
       }),
-    "cosmo: order: `where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
+    "cosmo: order: `where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (docs/column-references/outer-row.md)",
     "a bulk mutation's where top",
   );
   refusal(
@@ -971,14 +971,14 @@ test('refs: $outer and $root where the chain has no such row', () => {
           },
         },
       }),
-    "cosmo: order: `data.orders.update.where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
+    "cosmo: order: `data.orders.update.where.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (docs/column-references/outer-row.md)",
     "a nested write's where (deferred: `$outer` in writes)",
   );
   // The subject is the condition's model; the step names the outer one.
   const fromOrders = (where: Rec, message: string) =>
     refusal(
       () => whereSql('person', where),
-      `cosmo: order: ${message} (specs/column-refs.md)`,
+      `cosmo: order: ${message} (docs/column-references/outer-row.md)`,
       message,
     );
   fromOrders(
@@ -1556,7 +1556,7 @@ test('refs: an order operand refuses $outer, $root and other classes', () => {
           },
         },
       }),
-    'cosmo: order: `select.orders.orderBy.spot.distanceFrom` references `$outer` in an order operand — an order key reads its own row, named with `$ref` (an enclosing row is not reachable there yet) (specs/column-refs.md)',
+    'cosmo: order: `select.orders.orderBy.spot.distanceFrom` references `$outer` in an order operand — an order key reads its own row, named with `$ref` (an enclosing row is not reachable there yet) (docs/column-references/outer-row.md)',
     '$outer in an include order',
   );
   refusal(
@@ -1564,7 +1564,7 @@ test('refs: an order operand refuses $outer, $root and other classes', () => {
       orderText('order', {
         spot: { distanceFrom: { $root: 'spot' }, dir: 'asc' },
       }),
-    'cosmo: order: `orderBy.spot.distanceFrom` references `$root` in an order operand — an order key reads its own row, named with `$ref` (an enclosing row is not reachable there yet) (specs/column-refs.md)',
+    'cosmo: order: `orderBy.spot.distanceFrom` references `$root` in an order operand — an order key reads its own row, named with `$ref` (an enclosing row is not reachable there yet) (docs/column-references/outer-row.md)',
     '$root',
   );
   refusal(
@@ -1572,12 +1572,12 @@ test('refs: an order operand refuses $outer, $root and other classes', () => {
       orderText('order', {
         spot: { distanceFrom: { $ref: 'area' }, dir: 'asc' },
       }),
-    "cosmo: order: `orderBy.spot.distanceFrom` takes geometry (SRID 4326); 'area' is geometry (SRID 3857) (specs/column-refs.md)",
+    "cosmo: order: `orderBy.spot.distanceFrom` takes geometry (SRID 4326); 'area' is geometry (SRID 3857) (docs/column-references/outer-row.md)",
     'another SRID',
   );
   refusal(
     () => orderText('order', { search: { rank: { $ref: 'qty' }, dir: 'asc' } }),
-    "cosmo: order: `orderBy.search.rank` takes string; 'qty' is numeric (specs/column-refs.md)",
+    "cosmo: order: `orderBy.search.rank` takes string; 'qty' is numeric (docs/column-references/outer-row.md)",
     'rank takes text',
   );
   refusal(
@@ -1585,7 +1585,7 @@ test('refs: an order operand refuses $outer, $root and other classes', () => {
       orderText('order', {
         spot: { distanceFrom: { $ref: 'route', nullsEqual: true }, dir: 'asc' },
       }),
-    'cosmo: order: `orderBy.spot.distanceFrom.nullsEqual` is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only (specs/column-refs.md)',
+    'cosmo: order: `orderBy.spot.distanceFrom.nullsEqual` is null-safe equality, which exists for `eq`, `neq` and the equality shorthand only (docs/column-references/outer-row.md)',
     'no nullsEqual',
   );
 });
@@ -1662,7 +1662,7 @@ test("refs: a groupBy order operand names a by column; a cursor's anchor its own
         by: ['spot'],
         orderBy: { spot: { distanceFrom: { $ref: 'route' }, dir: 'asc' } },
       }),
-    "cosmo: order: `orderBy.spot.distanceFrom` references 'route', which is not one of the grouped columns — a group's reference names a grouped column (spot) or an aggregate — '_count._all', '_sum.<column>', '_avg.<column>', '_min.<column>', '_max.<column>', '_count.<column>' (specs/column-refs.md)",
+    "cosmo: order: `orderBy.spot.distanceFrom` references 'route', which is not one of the grouped columns — a group's reference names a grouped column (spot) or an aggregate — '_count._all', '_sum.<column>', '_avg.<column>', '_min.<column>', '_max.<column>', '_count.<column>' (docs/column-references/outer-row.md)",
     'a non-by column',
   );
   const cursor = findText('order', {
@@ -1687,7 +1687,7 @@ test('refs: unique selectors and cursors take none', () => {
         where: { token: { $ref: 'accountId' } },
         data: { qty: 1 },
       }),
-    'cosmo: order: `where.token` does not take a column reference — a unique selector names one row by value (specs/column-refs.md)',
+    'cosmo: order: `where.token` does not take a column reference — a unique selector names one row by value (docs/column-references/outer-row.md)',
     'unique shorthand',
   );
   refusal(
@@ -1696,7 +1696,7 @@ test('refs: unique selectors and cursors take none', () => {
         where: { id: { eq: { $ref: 'qty' } } },
         data: { qty: 1 },
       }),
-    'cosmo: order: `where.id.eq` does not take a column reference — a unique selector names one row by value (specs/column-refs.md)',
+    'cosmo: order: `where.id.eq` does not take a column reference — a unique selector names one row by value (docs/column-references/outer-row.md)',
     'unique eq',
   );
   refusal(
@@ -1706,7 +1706,7 @@ test('refs: unique selectors and cursors take none', () => {
         orderBy: { id: 'asc' },
         take: 2,
       }),
-    'cosmo: order.findMany: `cursor.id` must be a plain primary-key value, got an object (specs/pagination.md)',
+    'cosmo: order.findMany: `cursor.id` must be a plain primary-key value, got an object (docs/querying/pagination.md)',
     'a cursor is values',
   );
 });
@@ -1835,7 +1835,7 @@ test('refs: a having reference outside the group vocabulary is refused', () => {
           by: modelKey === 'order' ? ['qty'] : ['name'],
           having,
         }),
-      `cosmo: ${modelKey}: ${message} (specs/column-refs.md)`,
+      `cosmo: ${modelKey}: ${message} (docs/column-references/outer-row.md)`,
       message,
     );
   groupRefused(
@@ -1873,7 +1873,7 @@ test('refs: a having reference outside the group vocabulary is refused', () => {
         having: { qty: { gt: { $ref: '_sum.note' } } },
       }),
     // The aggregate compiler's own rule, as for `_sum: { note: … }`.
-    'cosmo: order: `_sum.note` needs a numeric column — it is string (specs/aggregates.md)',
+    'cosmo: order: `_sum.note` needs a numeric column — it is string (docs/querying/aggregates.md)',
     'a sum of text',
   );
   groupRefused(
@@ -1886,7 +1886,7 @@ test('refs: a having reference outside the group vocabulary is refused', () => {
         by: ['qty', 'meta'],
         having: { qty: { eq: { $ref: 'meta' } } },
       }),
-    "cosmo: order: `having.qty.eq` references 'meta', a Json column — a document has no comparison class (specs/column-refs.md)",
+    "cosmo: order: `having.qty.eq` references 'meta', a Json column — a document has no comparison class (docs/column-references/outer-row.md)",
     'a grouped Json column',
   );
   groupRefused(
@@ -2209,7 +2209,7 @@ function dataSql(data: Rec, modelKey = 'order', lang?: string): string {
 function dataRefused(data: Rec, message: string, modelKey = 'order'): void {
   refusal(
     () => dataSql(data, modelKey),
-    `cosmo: ${modelKey}: ${message} (specs/column-refs.md)`,
+    `cosmo: ${modelKey}: ${message} (docs/column-references/outer-row.md)`,
     message,
   );
 }
@@ -2351,7 +2351,7 @@ test('refs: data reads its own row, in update positions only', () => {
     'does not take a column reference — a create writes a row that does not exist yet, so there is no column to read; references in data are for `update`';
   refusal(
     () => compileCreate(refCtx(), order, { data: { note: { $ref: 'code' } } }),
-    `cosmo: order: \`data.note\` ${noRow} (specs/column-refs.md)`,
+    `cosmo: order: \`data.note\` ${noRow} (docs/column-references/outer-row.md)`,
     'create',
   );
   refusal(
@@ -2361,7 +2361,7 @@ test('refs: data reads its own row, in update positions only', () => {
         update: { note: { $ref: 'code' } },
         create: { qty: { $ref: 'qty' } },
       }),
-    `cosmo: order: \`create.qty\` ${noRow} (specs/column-refs.md)`,
+    `cosmo: order: \`create.qty\` ${noRow} (docs/column-references/outer-row.md)`,
     "upsert's create branch",
   );
   refusal(
@@ -2369,7 +2369,7 @@ test('refs: data reads its own row, in update positions only', () => {
       compileCreate(refCtx({ lang: 'de' }), modelOf('product'), {
         data: { title: { $ref: 'sku' } },
       }),
-    `cosmo: product: \`data.title\` ${noRow} (specs/column-refs.md)`,
+    `cosmo: product: \`data.title\` ${noRow} (docs/column-references/outer-row.md)`,
     "a create's translation row",
   );
   includes(

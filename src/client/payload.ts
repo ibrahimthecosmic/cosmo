@@ -147,7 +147,7 @@ function checkOps(
           near === undefined ? '' : ` (did you mean '${near}'?)`
         } — a ${family} column takes ${
           known.join(', ')
-        } (specs/mutation-payloads.md)`,
+        } (docs/querying/nested-writes.md)`,
       });
     }
     given++;
@@ -159,7 +159,7 @@ function checkOps(
         showPath(at)
       }\`: an update op object needs at least one of ${
         known.join(', ')
-      } — as written it compiles to \`set col = col\` and reports success (specs/mutation-payloads.md)`,
+      } — as written it compiles to \`set col = col\` and reports success (docs/querying/nested-writes.md)`,
     });
   }
 }
@@ -179,7 +179,7 @@ function checkPatches(
         showPath([...at, 'patch'])
       }\` must be a non-empty array of { path, value }, got ${
         showValue(patches)
-      } (specs/mutation-payloads.md)`,
+      } (docs/querying/nested-writes.md)`,
     });
   }
   patches.forEach((patch, index) => {
@@ -337,7 +337,7 @@ function checkShape(
       reason: 'invalid-query',
       message: `cosmo: \`${showPath(at)}\`: ${
         opsOf(column.decode).join('/')
-      } are update ops — this position takes a value (specs/mutation-payloads.md)`,
+      } are update ops — this position takes a value (docs/querying/nested-writes.md)`,
     });
   }
   if (encoding?.list === true) {
@@ -351,7 +351,7 @@ function checkShape(
           showPath(at)
         }\`: a \`${column.pgType}\` column takes an array, got ${
           showValue(value)
-        } (specs/mutation-payloads.md)`,
+        } (docs/postgres-types/arrays.md)`,
       });
     }
     refuseElementRefs(column, value, at, refs);
@@ -372,7 +372,7 @@ function checkShape(
         reason: 'invalid-query',
         message: `cosmo: \`${
           showPath(at)
-        }\`: a stream of bytes is taken by a top-level create or update only — pass a Uint8Array here (specs/lazy-bytes.md)`,
+        }\`: a stream of bytes is taken by a top-level create or update only — pass a Uint8Array here (docs/postgres-types/lazy-bytes.md)`,
       });
     }
     throw new CosmoError({
@@ -381,7 +381,7 @@ function checkShape(
         showPath(at)
       }\`: a \`${column.pgType}\` column takes a single value, got ${
         showValue(value)
-      } — it would be stringified into the column (specs/mutation-payloads.md)`,
+      } — it would be stringified into the column (docs/postgres-types/README.md)`,
     });
   }
   // The single value's carrier (B139, B144): the driver's serializers take
@@ -404,7 +404,7 @@ function refuseFamily(
     reason: 'invalid-query',
     message: `cosmo: \`${showPath(at)}\`: a \`${column.pgType}\` column takes ${
       family === 'boolean' ? 'true or false' : expected
-    }, got ${showValue(value)} (specs/mutation-payloads.md)`,
+    }, got ${showValue(value)} (docs/postgres-types/README.md)`,
   });
 }
 
@@ -427,7 +427,7 @@ function checkElements(
       reason: 'invalid-query',
       message: `cosmo: \`${
         showPath([...at, ...ragged])
-      }\`: a multi-dimensional \`${column.pgType}\` value is rectangular — every element at one depth is an array of the same length, or none is (specs/mutation-payloads.md)`,
+      }\`: a multi-dimensional \`${column.pgType}\` value is rectangular — every element at one depth is an array of the same length, or none is (docs/postgres-types/arrays.md)`,
     });
   }
   const leaf = (value: unknown, path: Path): void => {
@@ -480,7 +480,7 @@ function nowOp(ctx: Ctx, column: ColumnMeta, value: Rec, at: Path): Fragment {
         showPath(at)
       }\`: the database clock is { now: true } or { now: { plus: <ms> } }, got ${
         showValue(value)
-      } (specs/mutation-payloads.md)`,
+      } (docs/querying/nested-writes.md)`,
     });
   };
   if (Object.keys(value).some((key) => key !== 'now')) refuse();
@@ -573,7 +573,7 @@ function refuseUnmapped(
       [...keys].map((key) => `'${key}'`).join(', ')
     }, the keys of its polymorphic relation's map, got ${
       showValue(value)
-    } (specs/polymorphic-relations.md)`,
+    } (docs/schema-workflow/relations.md)`,
   });
 }
 
@@ -662,7 +662,7 @@ function refuseJsonNull(column: ColumnMeta, at: Path): void {
     reason: 'invalid-query',
     message: `cosmo: \`${
       showPath(at)
-    }\`: JsonNull writes the JSON document null, and this is a ${column.pgType} column — write null for SQL NULL (specs/mutation-payloads.md)`,
+    }\`: JsonNull writes the JSON document null, and this is a ${column.pgType} column — write null for SQL NULL (docs/postgres-types/jsonb.md)`,
   });
 }
 
@@ -1051,7 +1051,7 @@ export function updateValue(
           showPath([...at, 'set'])
         }\` must be an array, got ${
           showValue(ops.set)
-        } — \`set\` replaces the whole list (specs/mutation-payloads.md)`,
+        } — \`set\` replaces the whole list (docs/postgres-types/arrays.md)`,
       });
     }
     return listUpdate(ctx, column, current, ops, at, refs);

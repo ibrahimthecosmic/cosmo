@@ -781,7 +781,7 @@ function validateCodecs(
   for (const [name, column] of used) {
     if (!index.has(name)) {
       option(
-        `cosmo: codecs['${name}'] is missing — ${column} is declared Codec<'${name}', …>, and reads and writes through it (specs/extensible-scalars.md)`,
+        `cosmo: codecs['${name}'] is missing — ${column} is declared Codec<'${name}', …>, and reads and writes through it (docs/extensible-scalars/carriers.md)`,
       );
     }
   }

@@ -20,7 +20,9 @@ randomized nested reads, one huge value, and randomized schema evolution;
 (B404–B412): `LazyBytes` attacked, values JavaScript and Postgres disagree on,
 and the migration pipeline fuzzed; and the twenty-sixth's (B413–B423), the last
 before 1.0: the 1.0 surface swept again, the formats that must last through 1.x,
-the upgrade to 1.0 executed, and defaults and config fuzzed.
+the upgrade to 1.0 executed, and defaults and config fuzzed; and the
+twenty-seventh's (B424–B433): coding agents as the users, what they pay in
+context to learn cosmo, and the repositories going public.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -152,6 +154,28 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
 
 ### Added
 
+- **A license** (B429): cosmo is under the Apache License 2.0 from 1.0.0 on;
+  earlier releases had none. The code in `docs/` and everything under
+  `examples/` is under 0BSD, so a snippet pasted into an app carries no notice.
+- **The guides ship in the package, cut for coding agents** (B426, B427): the
+  installed package carries `docs/`, so an agent reads
+  `node_modules/cosmo/docs/` instead of the type sources. The nineteen largest
+  guides are directories now, one file per part of at most about 3k tokens, in
+  the order `README.md`'s "In this guide" lists (`docs/querying.md` is
+  `docs/querying/README.md`, its pagination `docs/querying/pagination.md`, …).
+  `docs/agents.md` is the one-page map — the files of a project, the schema
+  loop, the client on one screen, the habits from other ORMs that do not compile
+  — and getting-started ends with a block to paste into a project's `CLAUDE.md`
+  or `AGENTS.md`.
+- **`SECURITY.md` and `CONTRIBUTING.md`** (B433): report a vulnerability
+  privately through GitHub; the gate a pull request passes.
+- **Cursor tokens: `client.<model>.cursorOf(values)`** (B424): a value cursor's
+  anchor as one opaque string, safe in a URL, that `cursor: { after: token }`
+  takes back — for an API that hands out page tokens. Values that crossed JSON
+  on their own lost a timestamp's microseconds, and a walk over rows written in
+  one millisecond returned the same page forever; the token keeps them, and
+  bigints, `NaN` and the infinities. A token cut, altered or made for another
+  model is refused. Tokens a 1.x release made are read by every later 1.x.
 - **`migrations.statementTimeout` and `-- cosmo: statement-timeout <ms>`**
   (B411): a cap on each migration statement, `0` (none) by default whatever the
   server's own. And two hints on a failed file: a statement that cannot run
@@ -235,6 +259,22 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
 
 ### Changed
 
+- **An error message names the guide file that explains it** (B426, B432):
+  `(docs/querying/verbs.md)`, a path inside the installed package, where
+  messages cited `specs/` files that do not ship, guides by their old single
+  file, or a backlog number (`(B320)`) that meant nothing outside this
+  repository.
+- **Other ORMs' spellings are refused with cosmo's** (B430): `findFirst`,
+  `findUnique` and their `OrThrow` forms are typed as not callable, the type
+  naming `findOne`, and a call throws a `CosmoError` saying so (it was
+  `TypeError: … is not a function`); `mode: 'insensitive'` beside an operator
+  names `iContains` / `iEq` / …; an unknown operator another ORM spells
+  (`equals`, `not`, `has`, `hasSome`, `hasEvery`, `isEmpty`) names cosmo's at
+  runtime; and an `orderBy` list says its key order is the sort order.
+- **`cosmo <command> --help` prints that command's page** (B431): its usage, its
+  options, an example and its guide, a few hundred bytes to 2.7 KB, where every
+  command printed all 8.3 KB. `cosmo --help` lists the commands. A refused flag
+  names its command's page.
 - **A server's refusal at connection start is a `ConnectionError`** (B414):
   `53300`, `3D000`, class `28`, and any other `FATAL` a server answers a new
   connection with, with `retryable: false`. The CLI exits 3 on the same set, so
@@ -347,6 +387,15 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
 
 ### Fixed
 
+- **A hard delete of a translated row returned its translated columns as
+  `null`** (B425): when another table cascades from the model, the delete
+  re-reads its tree after the action ran (B320) — after the translation rows had
+  gone with the row — and warned that the row had none. The returned row now
+  carries the translations it had, and nothing is blamed on the data.
+- **A filter operator named after an `Object.prototype` member was not refused**
+  (B430): `where: { title: { toString: 'x' } }` read the prototype's function as
+  the operator and bound what it returned into the statement. It is an unknown
+  operator now, like any other.
 - **`subscription-setup` erased what a newer cosmo records in the publication's
   comment** (B415): a reconcile rewrote the record from scratch, so an older app
   deploying undid a newer one's keys. It replaces only `cosmo.members` now, and

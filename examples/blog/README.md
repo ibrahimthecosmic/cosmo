@@ -97,7 +97,7 @@ read may miss:
 `migrations/` holds two files on purpose: the schema, and a
 `-- cosmo: no-transaction` file with a concurrent index, so both execution paths
 run in CI. `cosmo migrate status` exits 1 when anything is pending or an applied
-file was edited ([guide](../../docs/migrations.md)).
+file was edited ([guide](../../docs/migrations/README.md)).
 
 `generate` fingerprints the extracted schema, not the source bytes, so a
 formatter pass over the model files leaves the committed artifact current;

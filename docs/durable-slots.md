@@ -12,8 +12,8 @@ committed during the gap arrive and invalidate exactly the subscriptions they
 affect. Nothing else about live queries changes. This guide covers when to opt
 in and what you take on; the contract is
 [`specs/durable-slots.md`](../specs/durable-slots.md). Many instances on one
-database want [the relay](relay.md) instead: one durable slot for all of them,
-and no replication privilege on the apps.
+database want [the relay](relay/README.md) instead: one durable slot for all of
+them, and no replication privilege on the apps.
 
 ## Opting in
 
@@ -67,9 +67,9 @@ delivery and marking redelivers it. Redelivery only ever causes an extra
 refresh, which is the safe direction.
 
 The one-error-per-outage rule of
-[live queries](live-queries.md#errors-and-reconnects) holds either way: a stream
-loss reaches each subscription as one `error`, and recovery shows up as `data`,
-whether that is a full reset or a replayed gap.
+[live queries](live-queries/errors.md#errors-and-reconnects) holds either way: a
+stream loss reaches each subscription as one `error`, and recovery shows up as
+`data`, whether that is a full reset or a replayed gap.
 
 ## What you take on
 

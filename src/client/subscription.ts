@@ -49,6 +49,7 @@ import {
 import { type LiveEngine, nextLiveId, type RegChange } from './live.ts';
 import { rowKey, type TableReg } from './matcher.ts';
 import type { RowPlan } from './decode.ts';
+import { untokenCursor } from './cursor-token.ts';
 import {
   canonical,
   type Delivered,
@@ -260,7 +261,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         message:
           `cosmo: ${model.key}: \`subscribe.throttle\` is a non-negative number of milliseconds, ${TIMER_BOUND} — got ${
             showValue(throttle)
-          } (specs/subscriptions.md)`,
+          } (docs/live-queries/refreshes.md "Throttling")`,
       });
     }
     this.throttle = throttle ?? live.throttle;
@@ -275,7 +276,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         message:
           `cosmo: ${model.key}: \`subscribe.every\` is an interval in milliseconds, a positive number ${TIMER_BOUND} — got ${
             showValue(every)
-          } (specs/subscriptions.md)`,
+          } (docs/live-queries/refreshes.md "Throttling")`,
       });
     }
     this.every = every;
@@ -1143,6 +1144,10 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
       if (this.query[key] !== undefined) merged[key] = this.query[key];
       else delete merged[key];
     }
+    // A cursor token (B424) decodes before the query is compiled or keyed.
+    if (merged.cursor !== undefined) {
+      merged.cursor = untokenCursor(this.model, 'patch', merged.cursor);
+    }
     this.carryPaging(merged);
     this.validate(merged);
     this.move(merged, merged);
@@ -1506,7 +1511,7 @@ class ListLive extends PaginatedLive {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          'cosmo: patch() cannot switch an offset PaginatedResult into cursor mode (specs/pagination.md)',
+          'cosmo: patch() cannot switch an offset PaginatedResult into cursor mode (docs/querying/pagination.md)',
       });
     }
   }
@@ -1758,7 +1763,7 @@ class CursorLive extends BaseLive {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          'cosmo: a CursorPaginatedResult patch needs `cursor` + `take` and no `page`/`pageSize` (specs/pagination.md)',
+          'cosmo: a CursorPaginatedResult patch needs `cursor` + `take` and no `page`/`pageSize` (docs/querying/pagination.md)',
       });
     }
   }

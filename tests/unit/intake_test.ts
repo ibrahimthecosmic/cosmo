@@ -115,7 +115,7 @@ test('intake: an unknown top-level key is named, with the nearest option', () =>
       "cosmo: user.count: unknown option 'select'",
     ],
     [
-      'soft is a retired delete spelling (specs/mutations.md)',
+      'soft is a retired delete spelling (docs/querying/bulk-writes.md)',
       () => client.post.deleteMany({ where: {}, soft: true }),
       "cosmo: post.deleteMany: unknown option 'soft'",
     ],
@@ -288,7 +288,7 @@ test('intake: a bulk verb refuses an omitted `where` — B64', () => {
   // `where: {}`". The runtime read the key as optional and compiled the
   // table-wide statement.
   const explicit =
-    '`where: {}` is the explicit spelling for every row (specs/mutations.md';
+    '`where: {}` is the explicit spelling for every row; an omitted key never means the whole table (docs/querying/verbs.md)';
   table('bulk where', [
     [
       'updateMany without where',
@@ -662,6 +662,90 @@ test('intake: nested option objects are closed too (B319)', () => {
           select: { _count: { select: { Posts: false } } },
         }).toSQL(),
       '`select._count.select.Posts` must be true or { where, withDeleted?, onlyDeleted? }, got false',
+    ],
+  ]);
+});
+
+test("intake: another ORM's habits are refused with cosmo's spelling (B430)", () => {
+  const sort =
+    " — its key order is the sort order: { createdAt: 'desc', id: 'desc' } (docs/querying/projection.md)";
+  const listed = [{ title: 'desc' }, { id: 'asc' }];
+  table('habits', [
+    [
+      'findFirst',
+      () => client.user.findFirst({ where: { id: 1 } }),
+      'cosmo: user.findFirst does not exist — use user.findOne, which takes any where (docs/querying/verbs.md)',
+    ],
+    [
+      'findUnique',
+      () => client.user.findUnique({ where: { id: 1 } }),
+      'cosmo: user.findUnique does not exist — use user.findOne, which takes a unique where too',
+    ],
+    [
+      'findFirstOrThrow',
+      () => client.user.findFirstOrThrow({}),
+      'use user.findOne, which returns null for no row',
+    ],
+    [
+      'findUniqueOrThrow',
+      () => client.user.findUniqueOrThrow({ where: { id: 1 } }),
+      'use user.findOne, which returns null for no row',
+    ],
+    [
+      'an orderBy list',
+      () => client.post.findMany({ orderBy: listed }),
+      `cosmo: post.findMany: \`orderBy\` must be an object, got an array${sort}`,
+    ],
+    [
+      'an orderBy list under a cursor',
+      () =>
+        client.post.findMany({
+          orderBy: listed,
+          cursor: { after: { title: 'a', id: 1 } },
+          take: 2,
+        }),
+      `\`orderBy\` must be an object, got an array${sort}`,
+    ],
+    [
+      "groupBy's orderBy list",
+      () =>
+        client.post.groupBy({
+          by: ['authorId'],
+          orderBy: [{ authorId: 'asc' }],
+        }),
+      `cosmo: post.groupBy: \`orderBy\` must be an object, got an array${sort}`,
+    ],
+    [
+      "an include's orderBy list",
+      () =>
+        client.user.findMany({ include: { posts: { orderBy: listed } } })
+          .toSQL(),
+      `cosmo: post: \`include.posts.orderBy\` is one object, not an array${sort}`,
+    ],
+    [
+      "a relation's orderBy list",
+      () =>
+        client.post.findMany({ orderBy: { author: [{ name: 'asc' }] } })
+          .toSQL(),
+      `cosmo: user: \`orderBy.author\` is one object, not an array${sort}`,
+    ],
+    [
+      "mode: 'insensitive'",
+      () =>
+        client.user.findMany({
+          where: { name: { contains: 'a', mode: 'insensitive' } },
+        }).toSQL(),
+      "cosmo: user: `where.name.mode`: unknown operator 'mode' — case-insensitive matching is iContains / iEq / iStartsWith / iEndsWith (docs/querying/filters.md)",
+    ],
+    [
+      'equals',
+      () => client.user.findMany({ where: { id: { equals: 1 } } }).toSQL(),
+      "unknown operator 'equals' — cosmo spells it eq (docs/querying/filters.md)",
+    ],
+    [
+      'has',
+      () => client.user.findMany({ where: { tags: { has: 'a' } } }).toSQL(),
+      "unknown operator 'has' — a list filter is contains: [x]",
     ],
   ]);
 });

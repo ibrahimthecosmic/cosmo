@@ -88,7 +88,7 @@ test('tenant root: the one table the tenant columns reference (B284)', () => {
   assertEq(
     warned,
     [
-      'cosmo generate: the tenant columns reference org.id, workspace.id — no one table is the tenant root, so a scoped client leaves their writes unaddressed by the scope (docs/tenancy.md)',
+      'cosmo generate: the tenant columns reference org.id, workspace.id — no one table is the tenant root, so a scoped client leaves their writes unaddressed by the scope (docs/tenancy/declaring.md)',
     ],
     'said',
   );

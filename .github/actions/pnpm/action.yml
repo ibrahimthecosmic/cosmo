@@ -2,7 +2,7 @@
 # cache. pnpm/action-setup npm-installs pnpm into a fresh directory on every
 # job (~30 s); the standalone release binary, kept per version under
 # $RUNNER_TOOL_CACHE, costs one download per runner — on a GitHub-hosted runner
-# that is every job, on the self-hosted one it is once.
+# that is every job, on a runner that keeps its tool cache it is once.
 name: pnpm
 description: Put the pinned pnpm on PATH, downloading it only when the tool cache lacks it.
 runs:

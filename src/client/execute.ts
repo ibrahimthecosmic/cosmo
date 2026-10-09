@@ -434,14 +434,14 @@ function refuseEnded(core: ClientCore): void {
     throw new CosmoError({
       reason: 'invalid-state',
       message:
-        `cosmo: this query's $transaction lost its connection (${lost.code}) — the transaction rolled back; \`retry: true\` runs the callback again (specs/transactions.md)`,
+        `cosmo: this query's $transaction lost its connection (${lost.code}) — the transaction rolled back; \`retry: true\` runs the callback again (docs/transactions/manual-form.md)`,
       cause: lost,
     });
   }
   throw new CosmoError({
     reason: 'invalid-state',
     message:
-      `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (specs/transactions.md)`,
+      `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (docs/transactions/manual-form.md)`,
   });
 }
 
@@ -720,7 +720,7 @@ function missingTranslation(
     seen.add(model);
     warn(
       'missing-translation',
-      `${model}.${prop} read null, but it is a required translated column and its row has no translation row — rows written outside cosmo (SQL seeds, migrations, other apps) must carry one (specs/i18n.md)`,
+      `${model}.${prop} read null, but it is a required translated column and its row has no translation row — rows written outside cosmo (SQL seeds, migrations, other apps) must carry one (docs/i18n.md)`,
     );
   };
 }
@@ -904,7 +904,7 @@ function markerError(
         reason: 'tenant-scope',
         message: `cosmo: ${op.model}.${op.verb}: ${
           tenant[1]
-        } is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written (specs/tenant-scopes.md)`,
+        } is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written (docs/tenancy/writes.md)`,
       });
     }
     const reference = REFERENCE_MARKER.exec(wire.message);
@@ -915,7 +915,7 @@ function markerError(
           reference[1]
         } names another tenant's ${
           reference[2]
-        } — a scoped client writes references into its own tenant only (connect looks the row up through the scope); nothing was written (specs/tenant-scopes.md)`,
+        } — a scoped client writes references into its own tenant only (connect looks the row up through the scope); nothing was written (docs/tenancy/writes.md)`,
       });
     }
     const agree = AGREE_MARKER.exec(wire.message);
@@ -935,7 +935,7 @@ function markerError(
         reason: 'tenant-scope',
         message: `cosmo: ${op.model}.${op.verb}: ${
           move[1]
-        } links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (specs/tenant-scopes.md)`,
+        } links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (docs/tenancy/writes.md)`,
       });
     }
     if (compiled.raising !== true) return undefined;
@@ -1022,7 +1022,12 @@ export async function executeSingular(
 /** The returned tree of a write that set off a foreign-key action, read
  * again after it (B320, `mutate.ts#compileReread`) on `on` — the write's
  * transaction. Uncached: it runs only for such writes, and its values are
- * the row's. */
+ * the row's.
+ *
+ * `deleted` is a delete's own projection of its row, read before the
+ * cascade (B425): a translated model's shadow rows go with a hard-deleted
+ * row, so the re-read finds none — the translated columns come from the
+ * projection instead, and their absence is no missing translation. */
 export async function rereadSingular(
   core: ClientCore,
   op: Op,
@@ -1031,13 +1036,20 @@ export async function rereadSingular(
   on: Sql | undefined,
   image: readonly (string | null)[],
   signal?: AbortSignal,
+  deleted?: Rec,
 ): Promise<Rec> {
   const ctx = ctxFor(core, query, on);
+  if (deleted !== undefined) delete ctx.missingTranslation;
   const read = compileReread(ctx, model, query, image);
   const rows = await runStatement<Rec[]>(core, op, read.statement, signal);
   // On the scope's own node, not `on`: a batch's connection is back in the
   // pool by the time a caller reads the handle.
   const row = decodeRows(read.plan, rows, false, bytesReader(core))[0];
+  if (deleted !== undefined) {
+    for (const prop of model.shadowProps) {
+      if (Object.hasOwn(row, prop)) row[prop] = deleted[prop];
+    }
+  }
   await runCustoms(read.plan, [row]);
   return row;
 }

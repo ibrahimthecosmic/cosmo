@@ -5829,6 +5829,46 @@ void client.user.findMany({
   cursor: { after: { name: 'a' } },
   take: 10,
 });
+// B424: a cursor token — the same values, as one string that survives JSON.
+const _token: string = client.user.cursorOf({ name: 'a', id: 3 });
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  cursor: { after: _token },
+  take: 10,
+});
+// A token read from a request is a plain string: no cast.
+declare const fromRequest: string;
+void client.user.findMany({
+  orderBy: { name: 'asc' },
+  cursor: { after: fromRequest },
+  take: 10,
+});
+// @ts-expect-error cursorOf takes the same values `after` does
+void client.user.cursorOf({ name: 1, id: 3 });
+// @ts-expect-error the primary key is always one of them
+void client.user.cursorOf({ name: 'a' });
+// Views walk by cursor too.
+const _viewToken: string = client.articleStats.cursorOf({ articleId: 1 });
+// B430: another ORM's habits are refused with cosmo's spelling in the error.
+// Prisma's finders are members whose type says what to write instead…
+type _notAVerb = Expect<
+  Eq<
+    keyof typeof client.user.findFirst,
+    'findFirst is findOne in cosmo: findOne takes any where'
+  >
+>;
+// @ts-expect-error not callable — the member's key is the message
+void client.user.findFirst({ where: { id: 1 } });
+// @ts-expect-error findUnique, likewise
+void client.user.findUnique({ where: { id: 1 } });
+// @ts-expect-error a transaction's client refuses them too
+void client.$transaction((tx) => tx.user.findFirstOrThrow({}));
+void client.user.findMany({
+  // @ts-expect-error unknown query key: mode; case-insensitive matching is iContains / …
+  where: { name: { contains: 'a', mode: 'insensitive' } },
+});
+// @ts-expect-error unknown query key: equals; cosmo spells it eq
+void client.user.findMany({ where: { id: { equals: 1 } } });
 // B273: every live surface keeps its last emission.
 const _liveOne = client.user.findOne({ where: { id: 1 }, subscribe: true });
 type _liveCurrent = Expect<
