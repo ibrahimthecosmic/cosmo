@@ -46,17 +46,17 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 ## In flight
 
 The twenty-seventh round (agents as the users, context economy, going public;
-B424–B433) is filed in `plans/backlog.md`, awaiting the user's decisions, and
-builds before 1.0.0: both repositories go public with 1.0 (decided 2026-10-09),
-CI moves to GitHub's runners (B428) and cosmo takes Apache-2.0 (B429). The
-twenty-sixth round (the 1.0 surface swept again, formats that must last through
-1.x, the upgrade to 1.0 executed, defaults and config fuzzed; B413–B423), the
-last before 1.0, merged on `main` 2026-10-09, after the twenty-fifth
-(B404–B412), the twenty-fourth (B395–B402) and B403 (`LazyBytes`,
-`specs/lazy-bytes.md`), the twenty-third (B379–B394), the twenty-second
-(B365–B378), the twenty-first (B353–B363), B364, the twentieth (B340–B352), the
-nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
-`CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18**.
+B424–B433) is filed and decided in `plans/backlog.md` and builds before 1.0.0:
+both repositories go public with 1.0 (decided 2026-10-09), CI moves to GitHub's
+runners (B428) and cosmo takes Apache-2.0 (B429). The twenty-sixth round (the
+1.0 surface swept again, formats that must last through 1.x, the upgrade to 1.0
+executed, defaults and config fuzzed; B413–B423), the last before 1.0, merged on
+`main` 2026-10-09, after the twenty-fifth (B404–B412), the twenty-fourth
+(B395–B402) and B403 (`LazyBytes`, `specs/lazy-bytes.md`), the twenty-third
+(B379–B394), the twenty-second (B365–B378), the twenty-first (B353–B363), B364,
+the twentieth (B340–B352), the nineteenth (B328–B339), the eighteenth
+(B318–B327) and B316/B317 — all under `CHANGELOG.md`'s `Unreleased`. The driver
+pin is fork **v3.8.18**.
 
 **Next: build round 27, then cut 1.0.0** by the ritual below, straight from
 `0.17.0-dev` with no v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule

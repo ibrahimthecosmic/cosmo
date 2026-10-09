@@ -55,6 +55,14 @@ Three lenses, inline, Postgres 18 (`cosmo-postgis`, 5433) as the referee:
   never appears. The fork keeps the Unlicense (upstream's); cosmo has no license
   at all (B429). `ci.yml` runs `pull_request` jobs on khidmat (B428).
 
+**Decided 2026-10-09:** build all ten in one pass on branch `round27`, then cut
+1.0.0 — the two bugs first (B424, B425), then the license and CI (B429, B428),
+then the agent-facing docs (B426, B427, B430, B431, B432), then the front doors
+(B433); re-run the four agent tasks and report tokens per task. B424 takes the
+**opaque token** (`cursorOf(row)` → string, `cursor: { after: token }`). B427
+**splits** the large guides into topic files before 1.0, while links are not yet
+shared. Ask before any push.
+
 ### B424 — a value cursor that went through JSON never leaves rows sharing a millisecond
 
 - **Where from:** agent task 4 (comment paging) reported repeats; reproduced.
