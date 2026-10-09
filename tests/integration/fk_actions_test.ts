@@ -265,6 +265,23 @@ test('foreign-key actions: returned rows read the state the write left (B320)', 
             [[], []],
             'each deleted post, its comments gone',
           );
+          // An update's action re-reads its row too, and keeps the
+          // translations it reads (a delete's come from the row it took).
+          await reset();
+          const updated: any[] = [];
+          for await (
+            const row of db.author.updateMany({
+              where: { id: 1 },
+              data: { Posts: { delete: {} } },
+              stream: true,
+              include: { Comments: true },
+            })
+          ) updated.push(row);
+          assertSame(
+            updated.map((row) => ids(row.Comments)),
+            [[101]],
+            'each updated author, as the action left it',
+          );
         },
       );
 
