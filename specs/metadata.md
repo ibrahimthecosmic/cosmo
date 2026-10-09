@@ -305,7 +305,15 @@ artifact is walked or a timer is armed:
 - the options are a plain object, and `connection` and `metadata` are there;
 - every key set is closed, at every depth, with a did-you-mean —
   `subscribe: { throtle: 50 }` is a knob that reads as configured and is not,
-  which is the failure this whole class is about;
+  which is the failure this whole class is about. That includes the objects
+  nested inside a checked member (B413): `subscribe.relay` (`url`, `token`,
+  `matching` — `tokn` connected with no token), and the members keyed by names
+  the artifact defines, closed by `buildSchema` once it is read: each `codecs`
+  and `scalars` entry (`parse`, `serialize`), and `custom`, whose keys are
+  models, whose entries hold `resolvers` and `expressions`, whose resolvers name
+  the model's Custom columns and expressions its CustomSql ones, each with its
+  own closed keys. `tests/unit/client_options_test.ts` walks the schema and
+  fails on an object-valued member that carries no key set;
 - each member carries the container its key means: `connection` one of its three
   forms (a URL, a `postgres()` instance, or `{ primary, replicas }` with both),
   `onQuery` a function, `cache`/`subscribe` objects, a millisecond window a

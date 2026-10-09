@@ -36,7 +36,7 @@ import {
   type Snapshot,
   visibleIn,
 } from './snapshot.ts';
-import { isConnectionError, parseLsn } from './replicas.ts';
+import { isConnectionError, parseLsn, refusedAtConnect } from './replicas.ts';
 import type { Warn } from './warnings.ts';
 import { unpublishedGenerated } from './verify.ts';
 import { captureContext } from '../runtime/async-context.ts';
@@ -287,7 +287,11 @@ export function transientSetup(error: Error): CosmoError | undefined {
       cause: error,
     });
   }
-  if (code === '53300' || isConnectionError(error)) {
+  // A refused login or a missing database (B414) is a connection error,
+  // but not one that passes by itself: the next subscribe asks again.
+  if (
+    code === '53300' || (isConnectionError(error) && !refusedAtConnect(error))
+  ) {
     return new CosmoError({
       reason: 'live-stream',
       message:

@@ -115,12 +115,35 @@ export const DEFAULT_MIGRATIONS_TABLE = 'cosmo_migrations';
 export const DEFAULT_LOCK_TIMEOUT = 5000;
 /** An unquoted SQL identifier: the ledger table name must be one. */
 export const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** Postgres's identifier limit (`NAMEDATALEN - 1`): a longer name is
+ * truncated to it, so two names alike in their first 63 bytes are one
+ * table (B419). */
+export const MAX_IDENTIFIER_BYTES = 63;
+/** The widest relay priority an HA advertisement carries (B417): nine
+ * digits, either sign — `preference.ts` parses no more, so a wider one made
+ * its relay invisible to the set. */
+export const MAX_PRIORITY = 999_999_999;
+
+/** The name an `env:<NAME>` reference reads, refused when there is none
+ * (B418): `env:` alone asked the runtime for the variable `''`, which threw
+ * a raw `TypeError: Key is an empty string` at exit 4. */
+export function envName(value: string, what: string): string {
+  const name = value.slice(4);
+  if (name.trim() === '') {
+    throw new UsageError(
+      `cosmo: ${what} is env: with no variable name — write env:<NAME>`,
+    );
+  }
+  return name;
+}
 
 /** Every key the file has, per block. A key outside them is refused with the
  * nearest one (backlog B72): every known key was type-checked and nothing
  * looked at the rest, so `model` for `models` sent `pull` to stdout and wrote
- * nothing at exit 0, and `metadat` was never read at all. */
-const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
+ * nothing at exit 0, and `metadat` was never read at all. Exported for
+ * `tests/unit/surface_test.ts`, which holds docs/compatibility.md to it
+ * (B420). */
+export const KEYS: ReadonlyMap<string, readonly string[]> = new Map([
   ['', [
     'url',
     'models',
@@ -213,6 +236,16 @@ function parseConfig(text: string, path: string): CosmoConfig {
     }
   };
   closed('', config);
+  /** A string that names something cannot be blank (B419): `"project": ""`
+   * was an identity of its own — not "unset" — and `"migrations": { "dir":
+   * "" }` read the project root as the migrations directory. */
+  const blank = (key: string, value: unknown): void => {
+    if (typeof value === 'string' && value.trim() === '') {
+      throw new UsageError(
+        `cosmo: ${path}: invalid value for "${key}": it is blank — leave the key out for its default`,
+      );
+    }
+  };
   for (
     const key of [
       'url',
@@ -226,6 +259,12 @@ function parseConfig(text: string, path: string): CosmoConfig {
     ] as const
   ) {
     if (config[key] !== undefined && typeof config[key] !== 'string') bad(key);
+    // A publication has a rule of its own, which names what a blank one
+    // lacks (below).
+    if (key !== 'publication') blank(key, config[key]);
+  }
+  if (typeof config.url === 'string' && config.url.startsWith('env:')) {
+    envName(config.url, `${path}: "url"`);
   }
   // The stream reads the name unquoted, so a name every other statement
   // quotes streamed nothing (src/client/transport.ts `isPublicationName`).
@@ -251,6 +290,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       if (m[key] !== undefined && typeof m[key] !== 'string') {
         bad(`models.${key}`);
       }
+      blank(`models.${key}`, m[key]);
     }
   }
   if (config.subscription !== undefined) {
@@ -266,6 +306,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
     if (sub.tenantKey !== undefined && typeof sub.tenantKey !== 'string') {
       bad('subscription.tenantKey');
     }
+    blank('subscription.tenantKey', sub.tenantKey);
     // The top-level key implies this one; two different columns would
     // scope the client by one and give the other the replica identity.
     if (
@@ -281,7 +322,6 @@ function parseConfig(text: string, path: string): CosmoConfig {
       );
     }
   }
-  if (config.tenantKey === '') bad('tenantKey');
   if (config.pull !== undefined) {
     const pull = config.pull;
     if (pull === null || typeof pull !== 'object' || Array.isArray(pull)) {
@@ -292,7 +332,9 @@ function parseConfig(text: string, path: string): CosmoConfig {
     if (
       p.exclude !== undefined &&
       (!Array.isArray(p.exclude) ||
-        !p.exclude.every((item) => typeof item === 'string' && item !== ''))
+        !p.exclude.every((item) =>
+          typeof item === 'string' && item.trim() !== ''
+        ))
     ) {
       bad('pull.exclude');
     }
@@ -308,6 +350,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
     const m = migrations as Record<string, unknown>;
     closed('migrations', m);
     if (m.dir !== undefined && typeof m.dir !== 'string') bad('migrations.dir');
+    blank('migrations.dir', m.dir);
     if (
       m.table !== undefined &&
       (typeof m.table !== 'string' || !IDENTIFIER.test(m.table))
@@ -315,17 +358,23 @@ function parseConfig(text: string, path: string): CosmoConfig {
       bad('migrations.table');
     }
     if (
-      m.lockTimeout !== undefined &&
-      (!Number.isSafeInteger(m.lockTimeout) || (m.lockTimeout as number) < 0)
+      typeof m.table === 'string' && m.table.length > MAX_IDENTIFIER_BYTES
     ) {
-      bad('migrations.lockTimeout');
+      throw new UsageError(
+        `cosmo: ${path}: invalid value for "migrations.table": it is ${m.table.length} bytes, past Postgres's ${MAX_IDENTIFIER_BYTES}-byte identifier limit — the server would truncate it, and two names alike in their first ${MAX_IDENTIFIER_BYTES} bytes would share one ledger`,
+      );
     }
-    if (
-      m.statementTimeout !== undefined &&
-      (!Number.isSafeInteger(m.statementTimeout) ||
-        (m.statementTimeout as number) < 0)
-    ) {
-      bad('migrations.statementTimeout');
+    // Each reaches `SET lock_timeout` / `statement_timeout`, whose cap is
+    // the same INT_MAX a timer keeps: past it the run connected, then failed
+    // at the first file (B418).
+    for (const key of ['lockTimeout', 'statementTimeout'] as const) {
+      if (
+        m[key] !== undefined &&
+        (!Number.isSafeInteger(m[key]) || (m[key] as number) < 0 ||
+          (m[key] as number) > MAX_TIMER_MS)
+      ) {
+        bad(`migrations.${key}`);
+      }
     }
   }
   if (config.relay !== undefined) {
@@ -339,6 +388,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
       if (r[key] !== undefined && typeof r[key] !== 'string') {
         bad(`relay.${key}`);
       }
+      blank(`relay.${key}`, r[key]);
     }
     if (r.token !== undefined) {
       if (typeof r.token !== 'string') bad('relay.token');
@@ -347,6 +397,7 @@ function parseConfig(text: string, path: string): CosmoConfig {
           `cosmo: ${path}: relay.token must be an env: reference — credentials never live in the config file`,
         );
       }
+      envName(r.token as string, `${path}: "relay.token"`);
     }
     if (r.ha !== undefined && typeof r.ha !== 'boolean') bad('relay.ha');
     // Byte counts, and durations: those reach a timer, which fires at once
@@ -371,10 +422,15 @@ function parseConfig(text: string, path: string): CosmoConfig {
         bad(`relay.${key}`);
       }
     }
-    // A priority is any integer — a negative one is "never lead if anyone
-    // else can" — and a failback window is non-negative, where 0 disables
-    // failback (specs/relay-ha.md "Preference and failback").
-    if (r.priority !== undefined && !Number.isInteger(r.priority)) {
+    // A priority is any integer of up to nine digits — a negative one is
+    // "never lead if anyone else can" — and a failback window is
+    // non-negative, where 0 disables failback (specs/relay-ha.md
+    // "Preference and failback").
+    if (
+      r.priority !== undefined &&
+      (!Number.isInteger(r.priority) ||
+        Math.abs(r.priority as number) > MAX_PRIORITY)
+    ) {
       bad('relay.priority');
     }
     if (
@@ -462,7 +518,7 @@ export function connectionUrl(
     source = '--url';
   } else if (config.url !== undefined) {
     if (config.url.startsWith('env:')) {
-      const name = config.url.slice(4);
+      const name = envName(config.url, 'config url');
       url = getEnv(name);
       if (url === undefined) {
         throw new UsageError(
@@ -496,7 +552,7 @@ export function connectionUrl(
 /** Resolve an `env:<NAME>` reference the caller has already recognized
  * (`what` names the setting in the error). */
 export function resolveEnvRef(value: string, what: string): string {
-  const name = value.slice(4);
+  const name = envName(value, what);
   const resolved = getEnv(name);
   if (resolved === undefined) {
     throw new UsageError(

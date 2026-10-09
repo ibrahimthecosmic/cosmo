@@ -93,7 +93,55 @@ test('cli: --version and -v print the package version', async () => {
   }
   // Beside a command it still only prints the version.
   const beside = await runCli(['pull', '--version']);
-  assert(beside.code === 0 && beside.out === version, beside.out);
+  assert(beside.code === 0 && beside.out === version, beside.out); // A word that is no command, or one the command does not take, is
+  // refused rather than ignored (B418).
+  const stray = await runCli(['--version', 'x']);
+  assert(stray.code === 2, `stray exit code: ${stray.err}`);
+  assertContains(stray.err, "cosmo: --version takes no argument, got 'x'");
+  const extra = await runCli(['pull', 'models', '--version']);
+  assert(extra.code === 2, `extra exit code: ${extra.err}`);
+  assertContains(extra.err, "cosmo pull: unexpected argument 'models'");
+});
+
+test('cli: a value flag given nothing is a usage error (B418)', async () => {
+  const dir = makeProjectDir();
+  const url = 'postgres://u@127.0.0.1:1/x';
+  const cases: [string[], string][] = [
+    // It reported the slot "does not exist" at exit 0.
+    [
+      ['subscription-setup', '--url', url, '--drop-slot', ''],
+      'cosmo subscription-setup: --drop-slot is blank — give it a value, or leave it out for its default',
+    ],
+    [['generate', '--import', ''], 'cosmo generate: --import is blank'],
+    [['pull', '--base', ' '], 'cosmo pull: --base is blank'],
+    [
+      ['migrate', 'status', '--dir', ''],
+      'cosmo migrate status: --dir is blank',
+    ],
+    // `Number('')` is 0: an empty priority read as the default one.
+    [['relay', '--ha-priority', ''], 'cosmo relay: --ha-priority is blank'],
+    [
+      ['relay', '--url', url, '--ha-priority', '1000000000'],
+      'cosmo relay: --ha-priority must be an integer from -999999999 to 999999999',
+    ],
+    [
+      ['relay', '--url', url, '--ha-priority=-1000000000'],
+      'cosmo relay: --ha-priority must be an integer from -999999999 to 999999999',
+    ],
+    [
+      ['relay', '--url', url, '--token', 'env:'],
+      'cosmo: relay.token is env: with no variable name',
+    ],
+  ];
+  for (const [args, needle] of cases) {
+    const result = await runCli(args, {
+      cwd: dir,
+      env: { DATABASE_URL: undefined },
+    });
+    assert(result.code === 2, `${args.join(' ')}: exit ${result.code}`);
+    assertContains(result.err, needle);
+  }
+  rmSync(dir, { recursive: true });
 });
 
 test('cli: pull with no URL anywhere errors', async () => {

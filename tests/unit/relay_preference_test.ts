@@ -137,6 +137,30 @@ test('relay preference: the advertisement round trip, and what it is not', () =>
   }
   // A number is not a string, whatever a driver hands over.
   assertEq(parseAdvertisement(5 as unknown as string), null, 'not a string');
+  // A later minor's trailing `key=value` fields are read past (B416): a
+  // peer that adds one is still a peer across a rolling upgrade.
+  for (
+    const newer of [
+      'cosmo-relay standby p=5 s=1a2b3c4d id=abcd1234 v=2',
+      'cosmo-relay standby p=5 s=1a2b3c4d id=abcd1234 v=2 zone=eu1',
+      'cosmo-relay standby p=5 s=1a2b3c4d id=abcd1234 x=',
+    ]
+  ) {
+    assertEq(
+      parseAdvertisement(newer),
+      { role: 'standby', priority: 5, slot: '1a2b3c4d', id: 'abcd1234' },
+      `a newer peer: ${newer}`,
+    );
+  }
+  for (
+    const malformed of [
+      'cosmo-relay standby p=5 s=1a2b3c4d id=abcd1234 V=2',
+      'cosmo-relay standby p=5 s=1a2b3c4d id=abcd1234  v=2',
+      'cosmo-relay standby p=5 s=1a2b3c4d id=abcd1234 =2',
+    ]
+  ) {
+    assertEq(parseAdvertisement(malformed), null, malformed);
+  }
 });
 
 test('relay preference: sessions fold into peers', () => {

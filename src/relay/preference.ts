@@ -24,10 +24,13 @@ export interface Advertisement {
 
 const PREFIX = 'cosmo-relay ';
 /** The pattern every `cosmo-relay …` session must match to count. The whole
- * advertisement stays inside `application_name`'s 63 bytes, the widest
- * priority included. */
+ * advertisement stays inside `application_name`'s 63 bytes: 55 at the
+ * widest priority, which `config.ts#MAX_PRIORITY` bounds to the nine digits
+ * parsed here (B417). Trailing ` key=value` fields are a later minor's
+ * (B416, docs/compatibility.md "Between processes"): a peer that adds one
+ * is still a peer, and this release reads past what it does not know. */
 const ADVERTISEMENT =
-  /^cosmo-relay (leader|standby) p=(-?\d{1,9}) s=([0-9a-f]{8}) id=([0-9a-f]{8})$/;
+  /^cosmo-relay (leader|standby) p=(-?\d{1,9}) s=([0-9a-f]{8}) id=([0-9a-f]{8})(?: [a-z][a-z0-9]*=[^ ]*)*$/;
 
 /** The `LIKE` pattern the poll filters `pg_stat_activity` with. */
 export const ADVERTISEMENT_LIKE = `${PREFIX}%`;

@@ -12,7 +12,7 @@ import type { BytesHandle } from '../types/core.ts';
 import type { ColumnMeta } from '../types/metadata.ts';
 import { BytesChangedError, CosmoError } from './errors.ts';
 import { UNKNOWN_OID } from './intake.ts';
-import { ident } from './names.ts';
+import { ident, nearestName } from './names.ts';
 import { paramCast } from './qualify.ts';
 import type { Decoder } from './decode.ts';
 
@@ -158,7 +158,19 @@ class LazyBytesHandle implements BytesHandle {
     return out;
   }
 
-  bytes(): Promise<Uint8Array> {
+  bytes(...args: unknown[]): Promise<Uint8Array> {
+    // It takes nothing: `bytes({ chunk })` read as an option and was
+    // ignored (B413).
+    if (args.some((arg) => arg !== undefined)) {
+      const { model, prop } = this.#column;
+      return Promise.reject(
+        new CosmoError({
+          reason: 'invalid-query',
+          message:
+            `cosmo: ${model}.${prop}.bytes() takes no arguments — stream({ chunk }) reads in chunks, slice(start, end) reads a range (specs/lazy-bytes.md)`,
+        }),
+      );
+    }
     return this.slice(0, this.size);
   }
 
@@ -222,13 +234,40 @@ function clamp(at: number, size: number): number {
   return whole < 0 ? Math.max(size + whole, 0) : Math.min(whole, size);
 }
 
-function chunkOption(column: LazyColumn, options: { chunk?: number }): number {
-  const chunk = options.chunk ?? DEFAULT_CHUNK;
+function chunkOption(column: LazyColumn, options: unknown): number {
+  const at = `cosmo: ${column.model}.${column.prop}.stream()`;
+  // A closed `{ chunk }` (B413): `stream(null)` read `options.chunk` off
+  // null, and `{ chunk, bogus }` was taken.
+  if (
+    typeof options !== 'object' || options === null || Array.isArray(options)
+  ) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `${at}: the options are an object ({ chunk }), got ${
+        options === null
+          ? 'null'
+          : Array.isArray(options)
+          ? 'an array'
+          : typeof options
+      }`,
+    });
+  }
+  for (const key of Object.keys(options)) {
+    if (key === 'chunk') continue;
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `${at}: unknown option '${key}'${
+        nearestName(key, ['chunk']) === undefined
+          ? ''
+          : " (did you mean 'chunk'?)"
+      } — it takes { chunk }`,
+    });
+  }
+  const chunk = (options as { chunk?: number }).chunk ?? DEFAULT_CHUNK;
   if (Number.isSafeInteger(chunk) && chunk > 0) return chunk;
   throw new CosmoError({
     reason: 'invalid-query',
-    message:
-      `cosmo: ${column.model}.${column.prop}.stream(): \`chunk\` is a positive integer of bytes, got ${chunk}`,
+    message: `${at}: \`chunk\` is a positive integer of bytes, got ${chunk}`,
   });
 }
 

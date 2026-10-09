@@ -10,12 +10,13 @@ the fix turned out to be, what it found on the way), mark its heading
 section has landed — to the top of `plans/history/backlog-landed.md`. An item
 decided against moves there too, with the reason in the entry and, where it
 settles a contract, in the relevant spec. Numbering continues from the highest
-B-number in the archive, or in this file (B412 at this writing).
+B-number in the archive, or in this file (B423 at this writing).
 
 Ordering within a section is by judged value, highest first. Assessment rounds
 file their findings as one section each, newest first.
 
-The twenty-fifth round (B404–B412) landed 2026-10-09, after the twenty-fourth
+The twenty-sixth round (B413–B423, the last before 1.0) landed 2026-10-09, after
+the twenty-fifth (B404–B412), which landed the same day, the twenty-fourth
 (B395–B402) and B403 (`LazyBytes`, requested), which landed the same day, the
 twenty-third (B379–B394) and the twenty-second (B365–B378), which landed
 2026-10-08, B364 (found building round 21), the twenty-first round (B353–B363),
@@ -25,3 +26,5 @@ B316/B317, the sixteenth (B290–B298), the fifteenth (B282–B289), the fourtee
 (B263–B278), the thirteenth (B244–B259, with B262), the twelfth (B233–B242, with
 B243), the eleventh (B225–B232) and the tenth (B208–B224); all are archived in
 `plans/history/backlog-landed.md`.
+
+Nothing is open. 1.0.0 is next (`plans/implementation-state.md`).

@@ -349,6 +349,16 @@ to a session the server had already ended — a process frozen past the timeout 
 laptop's sleep, a serverless thaw) — so it never ran, and the driver sends it
 again once on a fresh connection; outside a transaction you never see that one.
 
+A server that refuses the connection itself is one too: too many connections
+(`53300`, a role's `CONNECTION LIMIT`, `max_connections`, a pooler's cap), no
+such database (`3D000`), a refused login (class `28`, `28P01` for a wrong
+password), no `CONNECT` privilege (`42501`) — any `FATAL` the server answers a
+new connection with. `code` is the SQLSTATE, the message reads
+`cosmo: post.findMany: the server refused the connection — too many connections for role "app" (SQLSTATE 53300)`,
+and `retryable` is `false`: nothing ran, so the class alone says the connect
+failed. Back off and retry a `53300`; the others repeat until someone fixes the
+configuration. The CLI exits 3 on the same set.
+
 Whether a write that lost its connection committed is unknown, so outside a
 transaction a `ConnectionError` is not `retryable`. Inside one whose `COMMIT`
 was never sent it is: the server rolled the transaction back, for certain, and
@@ -361,10 +371,11 @@ callback after the server ended the transaction is told so: its query
 
 - Anything raised by `$execute`: it is the driver's tagged template, cosmo never
   sees its statements — including its `42703`s, whose identifiers are yours.
-- SQLSTATE classes not listed above — `28000` authentication, `42601` syntax in
-  the statement's text. A `42601` / `42622` with no position in the statement
-  came from a value's input function — a bad `ltree`, `lquery`, `hstore` or
-  `tsquery` from a request — and is a `DataError`, like every other bad value.
+- SQLSTATE classes not listed above — `42501` a permission the role lacks on a
+  table, `42601` syntax in the statement's text. A `42601` / `42622` with no
+  position in the statement came from a value's input function — a bad `ltree`,
+  `lquery`, `hstore` or `tsquery` from a request — and is a `DataError`, like
+  every other bad value.
 
 Those keep the driver's shape: `error.code` is the SQLSTATE or the driver's
 string code, `error.name` is `PostgresError` for server errors. One raised by a

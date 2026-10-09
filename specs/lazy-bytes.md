@@ -127,8 +127,11 @@ after raises a `CosmoError` (`invalid-state`) saying so. A read routed to a
 replica reads its chunks from that replica.
 
 `stream()` is pull-driven: a chunk is fetched when the consumer asks for one,
-and cancelling the stream stops it. A value of size 0 is an empty stream. It is
-a web `ReadableStream`, so it runs on Node, Deno, Bun and workerd alike.
+and cancelling the stream stops it. Its argument is a closed `{ chunk }`, and
+`bytes()` takes none (B413): an unknown key, a non-object and an argument to
+`bytes()` are refused as `invalid-query` rather than ignored. A value of size 0
+is an empty stream. It is a web `ReadableStream`, so it runs on Node, Deno, Bun
+and workerd alike.
 
 **Leaving the process.** `toJSON` throws a `CosmoError` (`invalid-query`) naming
 the field — a silent marker in a JSON response would hide missing data. Read the

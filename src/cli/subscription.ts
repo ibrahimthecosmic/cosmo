@@ -260,12 +260,12 @@ async function reconcilePublication(
       }`,
     );
     await publishGenerated(sql, guard, publication, log);
-    await writeMembers(sql, guard, publication, {
+    await writeMembers(sql, guard, publication, {}, {
       [project]: wanted.map(refKey),
     });
     return;
   }
-  const members = await readMembers(sql, publication, log);
+  const { members, record } = await readMembers(sql, publication, log);
   /** Who else wants a table: the first other project that recorded it. */
   const wantedElsewhere = (ref: TableRef): string | undefined =>
     Object.entries(members).find(([other, tables]) =>
@@ -331,10 +331,17 @@ async function reconcilePublication(
   for (const ref of wanted) recorded.add(refKey(ref));
   const mine = [...recorded].sort();
   if (JSON.stringify(mine) !== JSON.stringify(previous)) {
-    await writeMembers(sql, guard, publication, {
+    await writeMembers(sql, guard, publication, record, {
       ...members,
       [project]: mine,
     });
+    // A rewrite is a change: "up to date" printed over one (B415).
+    log(
+      `cosmo subscription-setup: publication "${publication}" → recorded the tables ${
+        project === '' ? 'this project' : `project "${project}"`
+      } wants`,
+    );
+    changes++;
   }
   if (!existing[0].viaRoot) {
     await guard.run(
@@ -371,38 +378,57 @@ type Members = Record<string, string[]>;
  * publication goes (a dump, a restore). */
 const MEMBERS_KEY = 'cosmo.members';
 
+/** The record as read: the members, and the whole object they sit in. A
+ * key beside `cosmo.members` is a fact a newer cosmo records there, and a
+ * rewrite keeps it — erasing it would undo the newer app's record on every
+ * deploy of the older one, which is the mixed-minor case the record exists
+ * for (B415, docs/compatibility.md "Between processes"). */
+interface MembersRecord {
+  members: Members;
+  record: Record<string, unknown>;
+}
+
 async function readMembers(
   sql: Sql,
   publication: string,
   log: (line: string) => void,
-): Promise<Members> {
+): Promise<MembersRecord> {
   const [{ comment }] = await sql<{ comment: string | null }[]>`
     SELECT obj_description(oid, 'pg_publication') AS comment
     FROM pg_publication WHERE pubname = ${publication}
   `;
-  if (comment === null) return {};
+  if (comment === null) return { members: {}, record: {} };
   try {
-    const parsed = JSON.parse(comment)?.[MEMBERS_KEY];
-    if (typeof parsed === 'object' && parsed !== null) return parsed as Members;
+    const record: unknown = JSON.parse(comment);
+    const members = (record as Record<string, unknown> | null)?.[MEMBERS_KEY];
+    if (typeof members === 'object' && members !== null) {
+      return {
+        members: members as Members,
+        record: record as Record<string, unknown>,
+      };
+    }
   } catch {
     // Not cosmo's: said below, and replaced by the record.
   }
   log(
     `cosmo subscription-setup: publication "${publication}" has a comment cosmo did not write — it is replaced by the record of which project wants which table`,
   );
-  return {};
+  return { members: {}, record: {} };
 }
 
 async function writeMembers(
   sql: Sql,
   guard: Interrupts,
   publication: string,
+  record: Record<string, unknown>,
   members: Members,
 ): Promise<void> {
   // A utility statement takes no parameters: the server quotes both.
   const [{ statement }] = await sql<{ statement: string }[]>`
     SELECT format('COMMENT ON PUBLICATION %I IS %L', ${publication}::text,
-      ${JSON.stringify({ [MEMBERS_KEY]: members })}::text) AS statement
+      ${
+    JSON.stringify({ ...record, [MEMBERS_KEY]: members })
+  }::text) AS statement
   `;
   await guard.run(sql.unsafe(statement));
 }

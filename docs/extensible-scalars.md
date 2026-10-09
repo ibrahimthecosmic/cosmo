@@ -318,12 +318,20 @@ interface OrdersBase {
   labels: string; // text
   total: Numeric<number>; // integer
   extra: Nullable<string>; // text
+  tags: Auto<string>; // text DEFAULT ''
 }
 
 interface Order extends OrdersBase {
   labels: Codec<'simpleArray', string[]>;
   total: Codec<'money', Money, Numeric<number>>;
   extra: Nullable<Codec<'simpleJson', { gift: boolean }>>;
+  tags: Auto<Codec<'simpleArray', string[]>>;
+}
+
+// @ts-expect-error the codec replaces `string` inside the pulled wrappers,
+// never the wrappers: `Auto` stays outside it
+interface Unwrapped extends OrdersBase {
+  tags: Codec<'simpleArray', string[]>;
 }
 
 type OrderModels = { order: ModelEntry<Order> };
@@ -359,6 +367,11 @@ rush[0]?.total satisfies Money | undefined;
 // its encoding
 await shop.order.findMany({ orderBy: { total: 'asc' } });
 ```
+
+A codec takes the place of the stored type inside the wrappers `pull` put on the
+column, never the wrappers themselves: a column with a default is
+`Auto<Codec<…>>`, a nullable one `Nullable<Codec<…>>`. `Codec<…>` alone over an
+`Auto<string>` fails `generate`'s check with `Property '__auto' is missing`.
 
 `parse` receives the stored value as the column's family reads it (a string, a
 number, a JSON document) and is never called with SQL `NULL`; `serialize`

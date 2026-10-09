@@ -436,6 +436,82 @@ test('errors: typed database errors', async (t) => {
         },
       );
 
+      await t.step(
+        "a server's refusal at connection start is a ConnectionError (B414)",
+        async () => {
+          const role = 'cosmo_e2e_errors_capped';
+          await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
+          await admin.unsafe(
+            `CREATE ROLE ${role} LOGIN PASSWORD 'capped' CONNECTION LIMIT 0`,
+          );
+          const at = (user: string, db?: string) => {
+            const target = new URL(url);
+            target.username = user.split(':')[0];
+            if (user.includes(':')) target.password = user.split(':')[1];
+            if (db !== undefined) target.pathname = `/${db}`;
+            return target.toString();
+          };
+          const original = new URL(url);
+          const cases: [string, string, string][] = [
+            [
+              'no such database',
+              at(original.username, 'cosmo_e2e_none'),
+              '3D000',
+            ],
+            ['a refused login', at(`${original.username}:wrong`), '28P01'],
+            ['too many connections', at(`${role}:capped`), '53300'],
+          ];
+          try {
+            for (const [label, target, code] of cases) {
+              const refused: Loose = createClient({
+                connection: target,
+                metadata,
+                defaultLang: 'en',
+                custom: CUSTOM as Loose,
+              });
+              try {
+                const error: Loose = await thrown(() =>
+                  refused.label.findMany()
+                );
+                assert(error instanceof ConnectionError, `${label}: ${error}`);
+                assertSame(error.code, code, `${label}: the SQLSTATE`);
+                assertSame(
+                  (error.cause as Loose).code,
+                  code,
+                  `${label}: the cause`,
+                );
+                assertSame(error.retryable, false, `${label}: nothing ran`);
+                assertSame(
+                  [error.model, error.verb],
+                  ['label', 'findMany'],
+                  `${label}: the call`,
+                );
+                assert(
+                  error.message.startsWith(
+                    'cosmo: label.findMany: the server refused the connection — ',
+                  ) && error.message.endsWith(`(SQLSTATE ${code})`),
+                  error.message,
+                );
+                const tx: Loose = await thrown(() =>
+                  refused.$transaction(async (t: Loose) =>
+                    await t.label.findMany()
+                  )
+                );
+                assert(
+                  tx instanceof ConnectionError && tx.code === code &&
+                    tx.retryable === false,
+                  `${label} in a transaction: ${tx}`,
+                );
+              } finally {
+                await refused.$disconnect();
+              }
+            }
+          } finally {
+            await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
+          }
+        },
+      );
+
       await t.step('inside $transaction: callback, batch, manual', async () => {
         const callback = await thrown(() =>
           client.$transaction(async (tx: Loose) => {

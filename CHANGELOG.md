@@ -16,9 +16,11 @@ twenty-third's (B379–B394): randomized aggregates and concurrency, injection
 fuzz, DDL under a warm app, sharing the database, a year compressed, an agent
 writing the app, and the suite mutated; then the twenty-fourth's (B395–B402):
 randomized nested reads, one huge value, and randomized schema evolution;
-`LazyBytes` (B403), the large `bytea` it called for; and the twenty-fifth's
+`LazyBytes` (B403), the large `bytea` it called for; the twenty-fifth's
 (B404–B412): `LazyBytes` attacked, values JavaScript and Postgres disagree on,
-and the migration pipeline fuzzed.
+and the migration pipeline fuzzed; and the twenty-sixth's (B413–B423), the last
+before 1.0: the 1.0 surface swept again, the formats that must last through 1.x,
+the upgrade to 1.0 executed, and defaults and config fuzzed.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -123,6 +125,31 @@ row rolled back with it. A file that runs `SET SESSION AUTHORIZATION` records
 (B409). The splitter takes non-ASCII dollar-quote tags and an `E''` string
 continued across a newline (B410), both refused before.
 
+`23001` (`ON DELETE RESTRICT`, what Prisma emits for every required relation) is
+a `ForeignKeyError` with `kind: 'referenced'` (B367) where it passed through as
+the driver's `PostgresError`. `$transaction`'s `retry` re-runs the callback on a
+`ConnectionError` whose `retryable` is `true` — a connection lost before
+`COMMIT` was sent — as well as on a `ConcurrencyError` (B343): a callback with a
+side effect outside the database (an email, a webhook) can now run twice where
+it ran once, so keep such effects after the transaction (B422).
+
+A server that refuses the connection — too many connections (`53300`), no such
+database (`3D000`), a refused login (class `28`), no `CONNECT` privilege — is a
+`ConnectionError` with the SQLSTATE as `code`, the driver's error as `cause` and
+`retryable: false` (B414); it passed through as the driver's `PostgresError`.
+Option objects nested inside a checked one are closed (B413): an unknown key in
+`subscribe.relay` (`tokn` connected with no token), in a `codecs` or `scalars`
+entry, in `custom` (a model or a column the artifact does not have) or in
+`BytesHandle.stream()` is refused, and `bytes()` takes no argument. `cosmo.json`
+refuses a blank string key (`"project": ""` was an identity of its own; leave
+the key out), a `migrations.table` past 63 bytes, a `migrations.lockTimeout` or
+`statementTimeout` past 2,147,483,647 ms, and a `relay.priority` past nine
+digits (B417, B419); `--ha-priority` is bounded the same way. A blank value for
+a flag, `env:` with no variable name, a bad `migrate new` name and a stray word
+beside `--version` are usage errors, exit 2 (B418), where some were exit 4. A
+subscription-setup that rewrites the publication's record says so instead of "up
+to date", and keeps the keys of it a newer cosmo wrote (B415).
+
 ### Added
 
 - **`migrations.statementTimeout` and `-- cosmo: statement-timeout <ms>`**
@@ -172,9 +199,18 @@ continued across a newline (B410), both refused before.
   reports it and the live engine warns at start, each naming
   `cosmo subscription-setup`; `docs/deployment.md` has "Moving to a new Postgres
   major".
-- **macOS and Windows are supported for the CLI and the client** (B352), and
-  `os-smoke.yml` proves them: the unit suite and a CLI smoke from a path with a
-  space and `ü`, on Windows with a CRLF checkout.
+- **`os-smoke.yml`: the unit suite and a CLI smoke on macOS and Windows**
+  (B352), from a path with a space and `ü`, on Windows with a CRLF checkout.
+  macOS and Windows are not yet covered by `docs/compatibility.md` (B421): 1.0
+  promises Linux, and a later minor may widen it.
+- **`docs/compatibility.md` "Between processes"** (B416): a relay and its apps
+  of one major interoperate in either order of upgrade, the relays of an `--ha`
+  set recognise each other, and the relay's `/metrics` is covered on
+  `$metrics()`'s terms. An HA advertisement may carry trailing `key=value`
+  fields a later minor adds. The page also states the floors of Bun (≥ 1.4) and
+  workerd (`compatibility_date` 2026-09-01, wrangler ≥ 4.130), which CI runs
+  beside the newest (B421), and lists the CLI's commands, flags, `cosmo.json`
+  keys and exit codes, held to the code by a unit test (B420).
 - **Per-column codecs: `Codec<Name, Carrier, Raw>` and the `codecs` option**
   (B358): a column whose value is an encoding of the application's — TypeORM's
   `simple-array` and `simple-json`, a `ValueTransformer`, Drizzle's `customType`
@@ -199,6 +235,20 @@ continued across a newline (B410), both refused before.
 
 ### Changed
 
+- **A server's refusal at connection start is a `ConnectionError`** (B414):
+  `53300`, `3D000`, class `28`, and any other `FATAL` a server answers a new
+  connection with, with `retryable: false`. The CLI exits 3 on the same set, so
+  the two agree; an app that backs off on `ConnectionError` now sees the
+  capacity failure (`53300`) that comes and goes.
+- **Nested option objects are closed** (B413): `subscribe.relay`, each `codecs`
+  and `scalars` entry, `custom`'s models, columns and entries, and
+  `BytesHandle.stream()`'s options refuse an unknown key with the nearest name;
+  a unit test walks the option schema so no object-valued member ships open.
+- **Blank and oversized config values are refused** (B417–B419): a blank string
+  key, a ledger table past 63 bytes, the migration timeouts past 2,147,483,647
+  ms, a relay priority past ±999,999,999, a blank flag value, `env:` with no
+  name, and a `migrate new` name that is not a slug or is past 200 characters —
+  each exit 2, naming the key or flag.
 - **Durations are bounded by what a timer keeps** (B385): every millisecond
   option that reaches a timer — `queryTimeout`, `retry.delay` and its function's
   answer, `subscribe.throttle` and `every`, the `$disconnect` timeout, the read
@@ -297,6 +347,16 @@ continued across a newline (B410), both refused before.
 
 ### Fixed
 
+- **`subscription-setup` erased what a newer cosmo records in the publication's
+  comment** (B415): a reconcile rewrote the record from scratch, so an older app
+  deploying undid a newer one's keys. It replaces only `cosmo.members` now, and
+  a rewrite counts as a change, where it printed "up to date".
+- **A relay priority past nine digits dropped its relay out of its HA set**
+  (B417): it advertised a label no peer parsed. The config and `--ha-priority`
+  bound it to ±999,999,999.
+- **A `Codec` on a column with a default** (B423): the guide now shows that a
+  codec keeps the pulled wrappers outside it, `Auto<Codec<…>>`, where the raw
+  error said `Property '__auto' is missing`.
 - **A large `bytea` through an include or a live query killed the process**
   (B395): its base64 was decoded through a JS array of every byte — 130 ms a MB,
   and past ~128 MB `FATAL ERROR: invalid array length`, exit 134. It decodes

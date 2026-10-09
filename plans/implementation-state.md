@@ -45,30 +45,26 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing. The twenty-fifth round (`LazyBytes` attacked, values JS and Postgres
-disagree on, the migration pipeline fuzzed; B404–B412) merged on `main`
-2026-10-09, after the twenty-fourth (B395–B402) and B403 (`LazyBytes`,
+Nothing. The twenty-sixth round (the 1.0 surface swept again, formats that must
+last through 1.x, the upgrade to 1.0 executed, defaults and config fuzzed;
+B413–B423), the last before 1.0, merged on `main` 2026-10-09, after the
+twenty-fifth (B404–B412), the twenty-fourth (B395–B402) and B403 (`LazyBytes`,
 `specs/lazy-bytes.md`), the twenty-third (B379–B394), the twenty-second
 (B365–B378), the twenty-first (B353–B363), B364, the twentieth (B340–B352), the
 nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
-`CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18** (round 25,
-B408: a statement issued during a COPY waits for it). `os-smoke.yml` (B352: the
-unit suite and a CLI smoke on macOS and Windows) first runs when `main` reaches
-GitHub — check its jobs then. The release waits: the user's call (2026-10-07) is
-to accumulate a few more assessment rounds before cutting v0.17.0. When it is
-cut it ships a format 4 artifact and cache version 3 (its upgrading note says to
-re-run `pull` then `generate`), and the examples' re-pin must regenerate them
-with it (and moves their lockfiles to fork v3.8.18). The 1.0 exit rule discussed
-with the user: release after two rounds in a row whose findings could all ship
-as a 1.x patch or minor — rounds 18 to 25 could not (round 25 fails migration
-files that used to "apply", B406, adds a timeout error where a streamed write
-hung, B407, and changes `BytesHandle.slice`, B412). `main` calls itself
-`0.17.0-dev` (B363). Next: the twenty-sixth assessment round, filed as one
-section, decided by the user, built in one pass.
+`CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18**. The backlog
+is empty.
 
-Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
-user's behalf (a support window narrows only in a major; derived names stick to
-the committed cache).
+**Next: cut 1.0.0** by the ritual below, straight from `0.17.0-dev` with no
+v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule is retired). Ask
+before pushing: the user's call on 2026-10-09 was no push yet, and `main` has
+not reached GitHub since. When it does, `os-smoke.yml` (B352) first runs; macOS
+and Windows are outside the 1.0 promise (B421) and may be covered in a later
+minor. The release ships a format 4 artifact and cache version 3 (its upgrading
+note says to re-run `pull` then `generate`); the examples' re-pin must
+regenerate them with it and move their lockfiles to fork v3.8.18. The bump goes
+to `1.1.0-dev` after 1.0.0. One gap left open by the round: the compatibility
+page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Cutting a release
 
@@ -87,8 +83,8 @@ the committed cache).
 4. Re-pin `examples/blog` to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.
 5. In that commit too, bump `package.json#version` and `src/version.ts` to the
-   next `-dev` prerelease (`0.18.0-dev` after v0.17.0; B363): an artifact from
-   an unreleased commit must not claim the release, which refuses it as newer.
+   next `-dev` prerelease (`1.1.0-dev` after 1.0.0; B363): an artifact from an
+   unreleased commit must not claim the release, which refuses it as newer.
 
 ## Environment bootstrap (fresh machine / session)
 

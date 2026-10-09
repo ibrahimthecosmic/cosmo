@@ -21,6 +21,8 @@ import { MAX_TIMER_MS, TIMER_BOUND } from '../runtime/timers.ts';
  * way without claiming to have checked it. */
 type Kind =
   | 'object'
+  | 'named'
+  | 'artifact'
   | 'string'
   | 'tag'
   | 'boolean'
@@ -32,6 +34,7 @@ type Kind =
   | 'node'
   | 'nodes'
   | 'connection'
+  | 'urls'
   | 'free';
 
 interface Member {
@@ -86,6 +89,21 @@ const CONNECTION = group({
   ],
 ]);
 
+/** `subscribe.relay` (specs/relay.md, specs/relay-ha.md,
+ * specs/relay-matching.md): what each URL must be stays
+ * `validateRelayOptions`'s, the key set and the kinds are closed here — a
+ * `tokn` typo connected with no token and was answered 401 forever (B413). */
+const RELAY = group({
+  url: 'urls',
+  token: 'string',
+  matching: 'boolean',
+}, [
+  [
+    'url',
+    " — the relay's ws:// or wss:// URL, or every relay of an --ha pair (specs/relay.md)",
+  ],
+]);
+
 /** `subscribe` (specs/subscriptions.md, specs/durable-slots.md,
  * specs/relay.md, specs/subscription-membership.md,
  * specs/subscription-selfwrite.md). The two names carry rules of their own —
@@ -95,7 +113,7 @@ const CONNECTION = group({
 const SUBSCRIBE = group({
   publication: 'string',
   slot: 'string',
-  relay: 'object',
+  relay: { kind: 'object', group: RELAY },
   throttle: 'ms',
   concurrency: 'positive',
   emitUnchanged: 'boolean',
@@ -134,12 +152,18 @@ const CACHE = group({
   reads: { kind: 'object', group: READS },
 });
 
+/** The top level. `metadata` is the artifact, closed by `buildSchema`'s
+ * own member check; `custom`, `scalars` and `codecs` are keyed by names the
+ * artifact defines (a model, a Postgres type, a codec name), so their keys
+ * and entries are closed there too, once the artifact is read (B413). Every
+ * other object-valued member carries its group: `tests/unit/client_options_test.ts`
+ * fails on an `'object'` member without one. */
 const OPTIONS = group({
   connection: { kind: 'connection', group: CONNECTION },
-  metadata: 'object',
-  custom: 'object',
-  scalars: 'object',
-  codecs: 'object',
+  metadata: 'artifact',
+  custom: 'named',
+  scalars: 'named',
+  codecs: 'named',
   defaultLang: 'tag',
   subscribe: { kind: 'object', group: SUBSCRIBE },
   cache: { kind: 'object', group: CACHE },
@@ -271,6 +295,8 @@ function nodeMiss(node: unknown): string | undefined {
 function kindMiss(kind: Kind, value: unknown): string | undefined {
   switch (kind) {
     case 'object':
+    case 'named':
+    case 'artifact':
       return isRecord(value) ? undefined : 'must be an object';
     case 'string':
       return typeof value === 'string' ? undefined : 'must be a string';
@@ -307,6 +333,12 @@ function kindMiss(kind: Kind, value: unknown): string | undefined {
       return Array.isArray(value) && value.every(isNode)
         ? undefined
         : 'must be an array of connection URLs or postgres() instances';
+    case 'urls':
+      return typeof value === 'string' ||
+          (Array.isArray(value) &&
+            value.every((url) => typeof url === 'string'))
+        ? undefined
+        : 'must be a ws:// or wss:// URL, or a list of them';
     case 'connection':
       return isNode(value) || isRecord(value)
         ? undefined
@@ -385,6 +417,31 @@ function checkGroup(prefix: string, record: Rec, spec: Group): void {
       });
     }
   }
+}
+
+/** Every member of the option schema, depth first, as its dotted path and
+ * kind, with whether it carries a group — what the sweep test walks to put
+ * an unknown key at every depth (B413). */
+export function optionMembers(): {
+  path: string;
+  kind: string;
+  grouped: boolean;
+}[] {
+  const out: { path: string; kind: string; grouped: boolean }[] = [];
+  const walk = (prefix: string, spec: Group): void => {
+    for (const [key, member] of spec.keys) {
+      out.push({
+        path: `${prefix}${key}`,
+        kind: member.kind,
+        grouped: member.group !== undefined,
+      });
+      if (member.group !== undefined) {
+        walk(`${prefix}${key}.`, member.group);
+      }
+    }
+  };
+  walk('', OPTIONS);
+  return out;
 }
 
 /** The one intake step, run at the top of `createClient`. */
