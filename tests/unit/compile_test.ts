@@ -293,8 +293,8 @@ test('read: a cursor skip reads the anchor through the i18n lateral (B112)', () 
   ).text;
   const offset = text.slice(text.indexOf(' offset '));
   assert(
-    offset.includes('from "public"."articles" as "t2" left join lateral') &&
-      offset.includes('"t2_i18n"."title" = '),
+    offset.includes('from "public"."articles" as "t3" left join lateral') &&
+      offset.includes('"t3_i18n"."title" = '),
     offset,
   );
 });
@@ -374,9 +374,11 @@ test('read: cursor pagination builds the inclusive keyset anchor', () => {
     'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
       '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
       '"t0"."profile" as "profile", "t0"."created_at"::text as "createdAt" from "public"."users" as "t0" ' +
-      `where "t0"."id" >= ${anchor}1 limit 1) ` +
-      'order by "t0"."id" asc limit $2',
-    [5, 2],
+      `where ("t0"."id" >= ${anchor}1 limit 1) ` +
+      // A missing anchor is an empty page, whatever the order (B397).
+      'and exists (select 1 from "public"."users" as "t2" where "t2"."id" = $2 limit 1)) ' +
+      'order by "t0"."id" asc limit $3',
+    [5, 5, 2],
     'forward cursor',
   );
   assertEq(compiled.reversed, false, 'forward is not reversed');
@@ -397,39 +399,54 @@ test('read: a cursor order ends in the primary key, and its keyset is sargable (
   // Each key's anchor is one subquery (alias `t<k>`), bound once per use.
   const at = (column: string, n: number, k = n) =>
     `(select "t${k}"."${column}" from "public"."users" as "t${k}" where "t${k}"."id" = $${n} limit 1)`;
+  // Every row keyset is gated on its anchor existing (B397).
+  const gated = (keyset: string, k: number, n: number) =>
+    `(${keyset} and exists (select 1 from "public"."users" as "t${k}" where "t${k}"."id" = $${n} limit 1))`;
   // One direction over NOT NULL keys: a row comparison, the tiebreaker
   // taking the last key's direction so one index scan serves it.
   assertEq(
     where({ createdAt: 'desc' }),
-    `("t0"."created_at", "t0"."id") <= (${at('created_at', 1)}, ${
-      at('id', 2)
-    }) order by "t0"."created_at" desc, "t0"."id" desc limit $3`,
+    `${
+      gated(
+        `("t0"."created_at", "t0"."id") <= (${at('created_at', 1)}, ${
+          at('id', 2)
+        })`,
+        3,
+        3,
+      )
+    } order by "t0"."created_at" desc, "t0"."id" desc limit $4`,
     'row comparison',
   );
   // Mixed directions: the expanded form, led by a sargable bound on the
   // first key.
   assertEq(
     where({ active: 'asc', email: 'desc' }),
-    `("t0"."active" >= ${at('active', 1, 1)} and (("t0"."active" > ${
-      at('active', 2, 1)
-    }) or ("t0"."active" = ${at('active', 3, 1)} and "t0"."email" < ${
-      at('email', 4, 2)
-    }) or ("t0"."active" = ${at('active', 5, 1)} and "t0"."email" = ${
-      at('email', 6, 2)
-    } and "t0"."id" < ${at('id', 7, 3)}) or ("t0"."active" = ${
-      at('active', 8, 1)
-    } and "t0"."email" = ${at('email', 9, 2)} and "t0"."id" = ${
-      at('id', 10, 3)
-    }))) order by "t0"."active" asc, "t0"."email" desc, "t0"."id" desc limit $11`,
+    `${
+      gated(
+        `("t0"."active" >= ${at('active', 1, 1)} and (("t0"."active" > ${
+          at('active', 2, 1)
+        }) or ("t0"."active" = ${at('active', 3, 1)} and "t0"."email" < ${
+          at('email', 4, 2)
+        }) or ("t0"."active" = ${at('active', 5, 1)} and "t0"."email" = ${
+          at('email', 6, 2)
+        } and "t0"."id" < ${at('id', 7, 3)}) or ("t0"."active" = ${
+          at('active', 8, 1)
+        } and "t0"."email" = ${at('email', 9, 2)} and "t0"."id" = ${
+          at('id', 10, 3)
+        })))`,
+        4,
+        11,
+      )
+    } order by "t0"."active" asc, "t0"."email" desc, "t0"."id" desc limit $12`,
     'mixed directions',
   );
   // A nullable lead keeps the null-aware disjunction, with no bound.
   const nullable = where({ age: 'asc' });
   assert(
-    nullable.startsWith('((("t0"."age" > ') &&
+    nullable.startsWith('(((("t0"."age" > ') &&
       nullable.includes('"t0"."age" is null and') &&
       nullable.includes('"t0"."age" is not distinct from') &&
-      nullable.endsWith('order by "t0"."age" asc, "t0"."id" asc limit $7'),
+      nullable.endsWith('order by "t0"."age" asc, "t0"."id" asc limit $8'),
     `nullable lead: ${nullable}`,
   );
   // An empty to-one order ends in nothing: the key goes on ascending.
@@ -441,11 +458,11 @@ test('read: a cursor order ends in the primary key, and its keyset is sargable (
       orderBy: { author: {} },
     }).statement,
   ).text;
-  assert(empty.endsWith('order by "t0"."id" asc limit $2'), empty);
+  assert(empty.endsWith('order by "t0"."id" asc limit $3'), empty);
   // The key already in the order is not appended again.
   assert(
     where({ id: 'desc', createdAt: 'asc' }).endsWith(
-      'order by "t0"."id" desc, "t0"."created_at" asc limit $7',
+      'order by "t0"."id" desc, "t0"."created_at" asc limit $8',
     ),
     'no second id',
   );
@@ -541,7 +558,7 @@ test('read: a cursor skip counts the anchor only when the query sees it (B112)',
   const offset = text.slice(text.indexOf(' offset '));
   assertEq(
     offset,
-    ' offset ($4 - (not exists(select 1 from "public"."posts" as "t2" where "t2"."id" = $5 and "t2"."deleted_at" is null and "t2"."title" like $6))::int)',
+    ' offset ($5 - (not exists(select 1 from "public"."posts" as "t3" where "t3"."id" = $6 and "t3"."deleted_at" is null and "t3"."title" like $7))::int)',
     'the anchor’s visibility: soft-delete and where',
   );
 });
@@ -559,9 +576,10 @@ test('read: negative take flips the walk and reports reversed', () => {
     'select "t0"."id" as "id", "t0"."email" as "email", "t0"."name" as "name", "t0"."age" as "age", ' +
       '"t0"."active" as "active", "t0"."role" as "role", "t0"."tags" as "tags", ' +
       '"t0"."profile" as "profile", "t0"."created_at"::text as "createdAt" from "public"."users" as "t0" ' +
-      `where "t0"."id" <= ${anchor}1 limit 1) ` +
-      'order by "t0"."id" desc limit $2',
-    [5, 2],
+      `where ("t0"."id" <= ${anchor}1 limit 1) ` +
+      'and exists (select 1 from "public"."users" as "t2" where "t2"."id" = $2 limit 1)) ' +
+      'order by "t0"."id" desc limit $3',
+    [5, 5, 2],
     'reversed cursor',
   );
   assertEq(compiled.reversed, true, 'reversed flag');
@@ -781,7 +799,7 @@ test('lock: a read appends the locking clause after its limits, naming the root 
     }).statement,
   ).text;
   assert(
-    cursor.endsWith('order by "t0"."id" asc limit $2 for update of "t0"'),
+    cursor.endsWith('order by "t0"."id" asc limit $3 for update of "t0"'),
     `cursor form: ${cursor}`,
   );
 });
@@ -1134,4 +1152,81 @@ test('read: _count takes true or { select } — B66', () => {
       label,
     );
   }
+});
+
+test('read: a distinct cursor walks the deduplicated rows (B398)', () => {
+  // `role` as a domain over the enum: its key compares cast to the enum
+  // (qualify.ts#comparable), so the outer layer reads a `__k` projection.
+  const metadata = {
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      user: {
+        ...METADATA.models.user,
+        columns: {
+          ...METADATA.models.user.columns,
+          role: { ...METADATA.models.user.columns.role, pgType: 'role_d' },
+        },
+      },
+    },
+    enums: {
+      ...METADATA.enums,
+      role_d: {
+        kind: 'domain',
+        pgName: 'role_d',
+        schema: 'public',
+        baseType: 'role',
+      },
+    },
+  } as unknown as typeof METADATA;
+  const schema = schemaFor(metadata);
+  const query = {
+    select: { id: true },
+    distinct: ['name'],
+    orderBy: { role: 'asc' },
+    cursor: { id: 5 },
+    take: -2,
+  };
+  const text = render(
+    compileFindMany(ctx({ schema }), schema.models.user, query).statement,
+  ).text;
+  // The groups are picked in the caller's order, over every row...
+  assert(
+    text.includes(
+      'select distinct on ("t0"."name") "t0"."id" as "id", "t0"."role" as "__o0", "t0"."id" as "__o1", ("t0"."role")::"public"."role" as "__k0" from "public"."users" as "t0" order by "t0"."name", "t0"."role" asc, "t0"."id" asc',
+    ),
+    `inner: ${text}`,
+  );
+  // ...and the keyset and the backward walk apply to them.
+  assert(
+    text.includes(') as d where (("d"."__k0", "d"."__o1") <= (') &&
+      text.endsWith(
+        'order by d."__o0" desc, d."__o1" desc limit $4',
+      ),
+    `outer: ${text}`,
+  );
+  // Live: the window, the non-empty check and the probe all read the
+  // deduplicated rows.
+  const live = render(
+    compileLiveCursor(ctx({ schema }), schema.models.user, query).statement,
+  ).text;
+  assert(
+    live.match(/select distinct on \("t\d+"\."name"\)/g)?.length === 3 &&
+      live.includes('exists(select * from (select distinct on') &&
+      live.includes(') as d where (not ("d"."__k0", "d"."__o1") <= ('),
+    `live: ${live}`,
+  );
+  // A probe with nothing to filter on, but the keyset over its own rows.
+  const bare = render(
+    compileLiveCursor(ctx(), model('user'), {
+      ...query,
+      orderBy: { id: 'asc' },
+      take: 2,
+    }).statement,
+  ).text;
+  assert(
+    bare.includes('from "public"."users" as "t') &&
+      bare.includes(' order by "t'),
+    `bare probe: ${bare}`,
+  );
 });

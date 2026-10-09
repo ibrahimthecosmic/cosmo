@@ -4,7 +4,7 @@
 // every projected value with a decoder for its transport, derived from the
 // metadata decode families.
 import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
-import { CosmoError } from './errors.ts';
+import { CosmoError, SchemaDriftError } from './errors.ts';
 import { lookup } from './lookup.ts';
 
 export type Transport = 'native' | 'json';
@@ -257,6 +257,11 @@ export function timestampText(raw: string): Date {
 /** A `date` value's text (`2026-01-01`, on both transports): UTC midnight,
  * what the driver's own parser made of it. */
 export function dayText(raw: string): Date {
+  return day(raw) ?? new Date(NaN);
+}
+
+/** A `date` value's text, or undefined for text no `date` prints. */
+function day(raw: string): Date | undefined {
   if (raw.length === 10) {
     const time = utc(
       two(raw, 0) * 100 + two(raw, 2),
@@ -265,7 +270,7 @@ export function dayText(raw: string): Date {
     );
     if (!Number.isNaN(time)) return new Date(time);
   }
-  return infinite(raw) ?? wide(raw, 'day') ?? new Date(NaN);
+  return infinite(raw) ?? wide(raw, 'day');
 }
 
 /** A `timestamp without time zone` value's text (`2024-01-01 00:00:00`, or
@@ -289,13 +294,22 @@ export function isNaiveTimestamp(pgType: string): boolean {
 /** The text parser for a date-family column of `type` (its domain
  * resolved, `[]` allowed): every one reads as text, so a timestamp keeps its
  * microseconds (B146), a naive one decodes as UTC (B107), and `infinity`
- * reads on every kind (B148). */
-export function dateParser(type: string): (raw: string) => Date {
+ * reads on every kind (B148). Undefined for a text the column's type never
+ * prints (B396): a timestamp where a `date` was, an offset on a naive one,
+ * none on a zoned one — the column was retyped under the running client,
+ * and the lenient parse read `date` → `timestamptz` as an Invalid Date and
+ * `timestamptz` → `timestamp` in the host's time zone. A year JavaScript
+ * cannot hold still parses, as the Invalid Date it is (B191). */
+export function dateParser(type: string): (raw: string) => Date | undefined {
   const base = type.replace(/(\[\])+$/, '');
-  if (isNaiveTimestamp(base)) return naiveTimestamp;
-  if (base.startsWith('timestamp')) return timestampText;
+  if (isNaiveTimestamp(base)) {
+    return (raw) => stamp(raw, false) ?? infinite(raw) ?? wide(raw, 'naive');
+  }
+  if (base.startsWith('timestamp')) {
+    return (raw) => stamp(raw, true) ?? infinite(raw) ?? wide(raw, 'zoned');
+  }
   if (base === '') return anyDate;
-  return dayText;
+  return day;
 }
 
 /** A date-family value whose Postgres type is unknown — a `CustomSql<Date>`
@@ -348,9 +362,37 @@ export function parseRange(flavor: string, text: string): unknown {
 
 // ---------------------- family decoders ----------------------
 
-function base64Bytes(value: string): Uint8Array {
-  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+/** A base64 text (Postgres's `encode(…, 'base64')`, wrapped every 76
+ * characters) as bytes, written straight into one buffer (B395). It was
+ * `Uint8Array.from(atob(value), …)`, whose iterable collects every byte
+ * into a JS array first: ~130 ms a MB, and past ~2^27 bytes an allocation
+ * failure that killed the process — a 100 MB `bytea` read through an
+ * include or a live query. Exported for its unit pins. */
+export function base64Loop(value: string): Uint8Array {
+  // atob skips the line breaks.
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let at = 0; at < binary.length; at++) {
+    bytes[at] = binary.charCodeAt(at);
+  }
+  return bytes;
 }
+
+/** The base64 decoder `host` offers: its `fromBase64` (ES2026; Node, Deno
+ * and Bun have it, and it skips ASCII whitespace too), else `base64Loop`.
+ * Exported for its unit pins. */
+export function base64Decoder(
+  host: { fromBase64?: unknown },
+): (value: string) => Uint8Array {
+  const native = host.fromBase64;
+  return typeof native === 'function'
+    ? (value) => native.call(host, value) as Uint8Array
+    : base64Loop;
+}
+
+const base64Bytes = base64Decoder(
+  Uint8Array as unknown as { fromBase64?: unknown },
+);
 
 export function nullSafe(decode: (value: unknown) => unknown): Decoder {
   return (value) => value === null ? null : decode(value);
@@ -363,13 +405,24 @@ export function nullSafe(decode: (value: unknown) => unknown): Decoder {
  * `BigInt([1,2])`, false drift advice from the number guard. A leaf that is
  * neither an array nor the element's carrier is still the element's to
  * refuse. */
+//
+// A value that is no list at all is a column retyped from a list to a
+// scalar under the client (B396): refused as drift at `site`, where the
+// `.map` raised a bare TypeError.
 export function listDecoder(
   inner: Decoder | undefined,
+  label: string,
+  site?: DriftSite,
 ): Decoder | undefined {
   if (inner === undefined) return undefined;
   const leaves = (value: unknown): unknown =>
     Array.isArray(value) ? value.map(leaves) : inner(value);
-  return nullSafe((value) => (value as unknown[]).map(leaves));
+  return nullSafe((value) => {
+    if (Array.isArray(value)) return value.map(leaves);
+    throw site === undefined
+      ? driftError(label, 'a list', value)
+      : readDrift(site, arrived(value));
+  });
 }
 
 /** The `number` family's guard. The artifact says int2/int4/float4/float8,
@@ -443,6 +496,230 @@ function describeValue(value: unknown): string {
     : `a ${typeof value}`;
 }
 
+// ---------------------- read drift (B396) ----------------------
+
+/** Where a read found a value its column's family does not carry: the
+ * model, property and database column, and the type the artifact recorded. */
+export interface DriftSite {
+  model: string;
+  prop: string;
+  column: string;
+  pgType: string;
+}
+
+/** A read whose column was retyped under this client (B396): the value
+ * would reach the caller in another JavaScript type than the one the
+ * artifact promised — a `boolean` column retyped to `text` read `"false"`,
+ * which is truthy. `found` is the database's type, or what arrived when only
+ * the value tells (the JSON transport). SQLSTATE 42804 (datatype mismatch),
+ * as the write path maps the server's own. */
+export function readDrift(site: DriftSite, found: string): SchemaDriftError {
+  return new SchemaDriftError({
+    code: '42804',
+    model: site.model,
+    prop: site.prop,
+    column: site.column,
+    message:
+      `cosmo: a column's type changed under this client — ${site.model}.${site.prop} (column "${site.column}") is ${site.pgType} in the metadata artifact, but the database sent ${found} — re-run \`cosmo pull\` + \`cosmo generate\`, and deploy the build that carries it`,
+  });
+}
+
+/** The JavaScript carrier a value of a built-in type reaches cosmo in on
+ * the native transport, by the driver's parse: `int8` and `numeric` arrive
+ * as strings of digits, `text` stands for every type read as its text. */
+type Carrier =
+  | 'boolean'
+  | 'number'
+  | 'int8'
+  | 'numeric'
+  | 'json'
+  | 'bytes'
+  | 'date'
+  | 'text';
+
+/** Built-in type OIDs → carrier and name (`format_type`'s spelling). A
+ * domain's column is described by its base type; any OID outside the two
+ * tables — an enum, an extension type — is not judged. */
+const SCALAR_OIDS: ReadonlyMap<number, readonly [Carrier, string]> = new Map([
+  [16, ['boolean', 'boolean']],
+  [17, ['bytes', 'bytea']],
+  [18, ['text', '"char"']],
+  [19, ['text', 'name']],
+  [20, ['int8', 'bigint']],
+  [21, ['number', 'smallint']],
+  [23, ['number', 'integer']],
+  [25, ['text', 'text']],
+  [26, ['number', 'oid']],
+  [114, ['json', 'json']],
+  [700, ['number', 'real']],
+  [701, ['number', 'double precision']],
+  [1042, ['text', 'character']],
+  [1043, ['text', 'character varying']],
+  [1082, ['date', 'date']],
+  [1083, ['text', 'time without time zone']],
+  [1114, ['date', 'timestamp without time zone']],
+  [1184, ['date', 'timestamp with time zone']],
+  [1186, ['text', 'interval']],
+  [1266, ['text', 'time with time zone']],
+  [1700, ['numeric', 'numeric']],
+  [2950, ['text', 'uuid']],
+  [3802, ['json', 'jsonb']],
+]);
+
+/** The built-in array types, by their element's carrier. */
+const ARRAY_OIDS: ReadonlyMap<number, readonly [Carrier, string]> = new Map([
+  [199, ['json', 'json[]']],
+  [1000, ['boolean', 'boolean[]']],
+  [1001, ['bytes', 'bytea[]']],
+  [1005, ['number', 'smallint[]']],
+  [1007, ['number', 'integer[]']],
+  [1009, ['text', 'text[]']],
+  [1014, ['text', 'character[]']],
+  [1015, ['text', 'character varying[]']],
+  [1016, ['int8', 'bigint[]']],
+  [1021, ['number', 'real[]']],
+  [1022, ['number', 'double precision[]']],
+  [1028, ['number', 'oid[]']],
+  [1115, ['date', 'timestamp without time zone[]']],
+  [1182, ['date', 'date[]']],
+  [1183, ['text', 'time without time zone[]']],
+  [1185, ['date', 'timestamp with time zone[]']],
+  [1187, ['text', 'interval[]']],
+  [1231, ['numeric', 'numeric[]']],
+  [1270, ['text', 'time with time zone[]']],
+  [2951, ['text', 'uuid[]']],
+  [3807, ['json', 'jsonb[]']],
+]);
+
+/** Families read as a JavaScript string. `int8` and `numeric` text is a
+ * string too: `varchar` → `text`, an enum → `text`, `numeric` → `text` keep
+ * the carrier, and so pass. */
+const STRINGS: ReadonlySet<Carrier> = new Set(['text', 'int8', 'numeric']);
+/** The `number` family's guard takes an exact integer string (`int4` →
+ * `int8`); `bigint` takes any integer carrier. */
+const NUMERIC: ReadonlySet<Carrier> = new Set(['number', 'int8', 'numeric']);
+
+/** The carriers a family's natively projected column may arrive in.
+ * Undefined for a family the projection reads through a cast or a function
+ * (`date`, `opaque`, `vector`, the geo families): its result type says
+ * nothing about the column's, and its decoder checks the value instead. */
+const NATIVE_CARRIERS: Readonly<Record<string, ReadonlySet<Carrier>>> = lookup(
+  {
+    boolean: new Set(['boolean']),
+    number: NUMERIC,
+    bigint: NUMERIC,
+    decimal: STRINGS,
+    json: new Set(['json']),
+    bytes: new Set(['bytes']),
+    string: STRINGS,
+    uuid: STRINGS,
+    interval: STRINGS,
+    time: STRINGS,
+  },
+);
+
+/** What a natively read column must arrive as (`compile.ts#buildProjection`
+ * puts it on the column's plan): its site, and the carriers its family
+ * takes, element-wise for a list. */
+export interface NativeExpectation {
+  site: DriftSite;
+  carriers: ReadonlySet<Carrier>;
+  list: boolean;
+}
+
+/** `family`'s native expectation at `site`, or undefined when its result
+ * type tells nothing. */
+export function nativeExpectation(
+  family: DecodeFamily,
+  site: DriftSite,
+): NativeExpectation | undefined {
+  const list = family.startsWith('scalarList:');
+  const base = list ? family.slice('scalarList:'.length) : family;
+  const carriers = base.startsWith('enum:') ? STRINGS : NATIVE_CARRIERS[base];
+  return carriers === undefined ? undefined : { site, carriers, list };
+}
+
+/** A result column as the driver describes it (its RowDescription). */
+interface ResultColumn {
+  name: string;
+  type: number;
+}
+
+/** The plan each prepared statement's result was last checked against: one
+ * check per statement, and again after a re-prepare (a new statement). */
+const checked = new WeakMap<object, RowPlan>();
+
+/** Refuse a native result whose column types moved under the artifact
+ * (B396, specs/metadata.md "Drift defense"): each column the plan expects
+ * a carrier of, against the type the server described it with. Once per
+ * prepared statement and plan; a result without a description (a hand-built
+ * row set, the read cache's raw rows) is not judged here. */
+export function checkCarriers(plan: RowPlan, result: unknown): void {
+  const statement = (result as {
+    statement?: { columns?: ResultColumn[] | null };
+  }).statement;
+  const columns = statement?.columns;
+  if (columns == null || checked.get(statement!) === plan) return;
+  const expected = shapeOf(plan).expected;
+  for (const { name, type } of columns) {
+    const expectation = expected.get(name);
+    if (expectation === undefined) continue;
+    const scalar = SCALAR_OIDS.get(type);
+    const array = ARRAY_OIDS.get(type);
+    const found = expectation.list ? array : scalar;
+    // An array where a scalar was, or the other way round.
+    const crossed = expectation.list ? scalar : array;
+    if (crossed !== undefined) throw readDrift(expectation.site, crossed[1]);
+    if (found !== undefined && !expectation.carriers.has(found[0])) {
+      throw readDrift(expectation.site, found[1]);
+    }
+  }
+  checked.set(statement!, plan);
+}
+
+/** `rows` decoded by `plan`, after the result's column types are checked
+ * against it (B396). */
+export function decodeRows(
+  plan: RowPlan,
+  rows: readonly Record<string, unknown>[],
+  copy = false,
+): Record<string, unknown>[] {
+  checkCarriers(plan, rows);
+  return rows.map((row) => decodeRow(plan, row, copy));
+}
+
+/** What a JSON-transported value was, for a read-drift message. */
+function arrived(value: unknown): string {
+  return typeof value === 'string'
+    ? `the string ${JSON.stringify(value.slice(0, 40))}`
+    : Array.isArray(value)
+    ? 'an array'
+    : value === undefined
+    ? 'no value'
+    : `a ${typeof value}`;
+}
+
+/** On the JSON transport the value is all there is (B396): a family whose
+ * JSON form is a string refuses anything else, a boolean refuses anything
+ * but a boolean. `json` cannot tell — a document may be a string. */
+function jsonGuard(
+  family: DecodeFamily,
+  site: DriftSite,
+): Decoder | undefined {
+  const carried: ((value: unknown) => boolean) | undefined =
+    family === 'boolean'
+      ? (value) => typeof value === 'boolean'
+      : family === 'string' || family === 'uuid' || family === 'interval' ||
+          family === 'time' || family.startsWith('enum:')
+      ? (value) => typeof value === 'string'
+      : undefined;
+  if (carried === undefined) return undefined;
+  return nullSafe((value) => {
+    if (carried(value)) return value;
+    throw readDrift(site, arrived(value));
+  });
+}
+
 /** The plain `decode` families, as `DecodeFamily` spells them
  * (src/types/metadata.ts). The three parameterized ones are prefixes:
  * `enum:` resolves against the artifact's `enums` (schema.ts owns that),
@@ -492,6 +769,7 @@ export function decoderFor(
   transport: Transport,
   label: string,
   float = false,
+  site?: DriftSite,
 ): Decoder | undefined {
   if (family.startsWith('scalarList:')) {
     return listDecoder(
@@ -500,8 +778,15 @@ export function decoderFor(
         transport,
         label,
         float,
+        site,
       ),
+      label,
+      site,
     );
+  }
+  if (transport === 'json' && site !== undefined) {
+    const guard = jsonGuard(family, site);
+    if (guard !== undefined) return guard;
   }
   if (family.startsWith('range:')) {
     const flavor = family.slice('range:'.length);
@@ -511,7 +796,16 @@ export function decoderFor(
     case 'number':
       return numberDecoder(label, float);
     case 'bigint':
-      return nullSafe((value) => BigInt(value as string));
+      return nullSafe((value) => {
+        try {
+          return BigInt(value as string);
+        } catch {
+          // `bigint` → `numeric` holding a fraction, or → `text` (B396).
+          throw site === undefined
+            ? driftError(label, 'a bigint', value)
+            : readDrift(site, arrived(value));
+        }
+      });
     case 'date':
       // Every date-family value reads as text on both transports
       // (compile.ts#valueExpr; valueDecoder picks the parser by the
@@ -554,6 +848,9 @@ export type PropPlan =
     /** Called when the value is `null`: a required translated column's
      * missing translation row (B339). */
     onNull?: () => void;
+    /** A natively read column's expected carrier (B396): checked against
+     * the result's column type once per prepared statement. */
+    expect?: NativeExpectation;
   }
   | { kind: 'row'; alias: string; row: RowPlan; many: boolean }
   | {
@@ -719,6 +1016,8 @@ function decodeJsonValue(
 interface PlanShape {
   entries: [string, PropPlan][];
   postPass: boolean;
+  /** Result alias → the carrier its column must arrive in (B396). */
+  expected: Map<string, NativeExpectation>;
 }
 
 const shapes = new WeakMap<RowPlan, PlanShape>();
@@ -732,7 +1031,13 @@ function shapeOf(plan: RowPlan): PlanShape {
       entries.some(([, propPlan]) =>
         propPlan.kind === 'row' && shapeOf(propPlan.row).postPass
       );
-    shape = { entries, postPass };
+    const expected = new Map<string, NativeExpectation>();
+    for (const [, propPlan] of entries) {
+      if (propPlan.kind === 'value' && propPlan.expect !== undefined) {
+        expected.set(propPlan.alias, propPlan.expect);
+      }
+    }
+    shape = { entries, postPass, expected };
     shapes.set(plan, shape);
   }
   return shape;

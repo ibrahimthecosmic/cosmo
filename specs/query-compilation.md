@@ -465,8 +465,16 @@ there's no consumer otherwise).
   refuses `take` / `skip` by name (they are a cursor's).
 - **Aggregates over empty groups / nullability**: decode honors
   `aggregates.md`'s precise result nullability; no SQL-shape impact.
-- **`jsonb_agg` row-size limits**: a nested result exceeding Postgres's 1GB
-  jsonb cap fails the query loudly; not worked around.
+- **`jsonb` size limits**: a nested result past Postgres's `jsonb` cap — 256 MB
+  (268,435,455 bytes) for one string, and for an array's or object's elements
+  together — fails the query loudly, not worked around. The cap was written here
+  as 1 GB (the `text`/`bytea` field limit) until B399 measured it. A read's
+  `54000` with the server's `jsonb` cap message maps to a `CosmoError` of reason
+  `result-too-large` naming the way out (`errors.ts#resultTooLarge`): only
+  cosmo's JSON projection builds `jsonb` in a read. Every live query rides its
+  whole result as one `jsonb_agg`, so the cap bounds it as a whole; a live query
+  failing with it is not retried on a timer (`live.ts#LiveQuery.futile`), only
+  on a new stale mark, `patch()`, a page move or `reload()`.
 - **Identical relation included twice** (via different selects): two laterals —
   deduplication is a future optimization, correctness first.
 

@@ -492,6 +492,10 @@ Two kinds of failure reach the `error` event, and neither is terminal:
   failure, up to 30 seconds. `error` fires once for the streak (again only if
   the error changes), and the `data` that follows a successful retry ends it.
   `patch()` starts over; `$metrics().live.refreshErrors` counts every attempt.
+  One failure is not retried on a timer, because waiting cannot fix it: a result
+  past the 256 MB cap below (`CosmoError`, reason `result-too-large`). The query
+  runs again on the next write to its tables (which may have shrunk it),
+  `patch()`, a page move or `reload()`.
 - **The replication stream was lost.** Every registered subscription gets
   exactly one `error` per outage, worded
   `cosmo: replication stream lost (…) — reconnecting; live results lag until the stream is back`
@@ -556,6 +560,14 @@ is never ended.
 
 ## Limitations worth knowing
 
+- **A live result rides one `jsonb` value**, which Postgres caps at 256 MB
+  (268,435,455 bytes) — the whole result of a live query, paged or not, as JSON.
+  Thirty rows of 10 MB each read fine through an awaited `findMany` (top-level
+  columns ride the native transport) and fail as a live query, with a
+  `CosmoError` of reason `result-too-large`. `select` the large columns out of
+  the live query, take a smaller page, or read the large values on their own.
+  The same cap holds for an include, awaited or live: a value over 256 MB, or a
+  to-many include whose rows together pass it.
 - **Materialized views** are outside logical replication. A subscription on one
   refreshes when `$refresh()` is called through this client and is blind to
   refreshes from elsewhere.

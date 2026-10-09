@@ -14,7 +14,8 @@ TypeORM; then the twenty-second's (B365–B378): randomized live queries, runtim
 error messages read, a memory-starved host, and every Postgres type; then the
 twenty-third's (B379–B394): randomized aggregates and concurrency, injection
 fuzz, DDL under a warm app, sharing the database, a year compressed, an agent
-writing the app, and the suite mutated.
+writing the app, and the suite mutated; then the twenty-fourth's (B395–B402):
+randomized nested reads, one huge value, and randomized schema evolution.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -87,7 +88,22 @@ refuses (`ltree`, `hstore`, `tsquery`: `42601` / `42622` with no position) is a
 the client is a `SchemaDriftError` naming it (B389) — code that matched the raw
 `PostgresError` codes there sees the cosmo class.
 
+A read of a column whose type changed under the running build now raises
+`SchemaDriftError` where its value used to arrive in the new type (B396): a
+`boolean` retyped to `text` read `"false"`, which is truthy. A retype the
+property's type still holds (`integer` → `bigint`, `varchar` → `text`, an enum →
+`text`) reads on. A `54000` from an include or a live query past `jsonb`'s 256
+MB cap is a `CosmoError` of reason `result-too-large` (B399), and a live query
+failing with it no longer retries on a timer. A cursor over a `distinct` read
+pages through the rows of the plain `distinct` read (B398): each group once, a
+backward page the same rows.
+
 ### Added
+
+- **Reason `result-too-large`** (B399): a result past what its transport carries
+  — an include, or a live query's whole result, rides one `jsonb` value, which
+  Postgres caps at 256 MB. The message names the way out: the awaited read,
+  fewer columns, a smaller page.
 
 - **`relay.txBytes` (`--tx-bytes`, default 4 MiB)** (B330): the encoded change
   one transaction may buffer in the relay. Past it the relay keeps none of its
@@ -242,6 +258,26 @@ the client is a `SchemaDriftError` naming it (B389) — code that matched the ra
 
 ### Fixed
 
+- **A large `bytea` through an include or a live query killed the process**
+  (B395): its base64 was decoded through a JS array of every byte — 130 ms a MB,
+  and past ~128 MB `FATAL ERROR: invalid array length`, exit 134. It decodes
+  straight into one buffer (`Uint8Array.fromBase64` where the runtime has it).
+- **A cursor whose row was gone resumed mid-order** (B397) when the order had a
+  nullable key, a `nulls` placement, a `_count`, a to-one hop or a relation
+  aggregate: the page is empty, as specified — and so is one anchored on another
+  tenant's row.
+- **`$verify()` and `verifySchema` reported a widened type as drift** (B400):
+  `varchar(20)` → `varchar(50)` or `text`, `numeric(10,2)` → `numeric(12,2)`,
+  `timestamp(3)` → `timestamp(6)`. An old build reads and writes across one as
+  before; a narrowing is still a mismatch.
+- **A rejected value came back whole in the error message** (B401): a 300 MB
+  string sent to an integer column made a 300 MB `message`. The server's text is
+  quoted to 128 characters and its length; `cause` keeps it whole.
+- **`createMany` failed past ~512 MB in one column** (B402) with a bare
+  `RangeError`: its statements now split by size too, in one transaction. A
+  value read past JavaScript's string limit is a `CosmoError` (reason `limit`)
+  naming the columns that can hold it, where it was a bare
+  `ERR_STRING_TOO_LONG`.
 - **An abort cancelled another request's statement** (B379). An `AbortSignal` on
   a read, a write or a `$transaction` sent a CancelRequest and returned the
   connection to the pool at once; the signal landed on whatever the next

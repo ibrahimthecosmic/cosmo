@@ -211,7 +211,13 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
 - **Cursor row gone** (hard-deleted, no such key): no rows. A value cursor
   ("Value cursors" above) has no row to lose. `startCursor`/`endCursor` are
   `null` on an empty page. The keyset reads the anchor's order values from the
-  row itself, and there is none.
+  row itself, and there is none — and it is conjoined with
+  `exists(<the anchor row>)` (B397): over `NOT NULL` keys a missing anchor made
+  every comparison NULL, but the null-aware terms of a nullable key, a `nulls`
+  placement, a `_count`, a to-one hop or a relation aggregate
+  (`is not distinct
+  from`, the nulls branches) were true against one, and the
+  page resumed mid-order. Another tenant's row is missing the same way.
 - **Cursor row invisible** (soft-deleted, or filtered out by `where`; user
   decision 2026-09-27, B112): the page starts at the row's position, since the
   row still has order values. An empty page here would read as "no more rows"
@@ -243,8 +249,18 @@ client.user.upsert({ where: {}, update: {}, create: /* … */ }); // now rejecte
 - **`hasNext`/`hasPrev`** imply the runtime peeks (`take` n+1 or an existence
   probe).
 - **Composite PKs**: `UniqueWhere` requires every PK column, so compound cursors
-  need no extra machinery. `distinct` + cursor is allowed in both branches, as
-  in Prisma.
+  need no extra machinery.
+- **`distinct` + cursor** is allowed in both branches, as in Prisma, and a page
+  is **a window of the plain `distinct` read** (B398): the `distinct on` picks
+  each group's row in the caller's order over the whole filtered set, and the
+  keyset (on the projected order keys, against the anchor's values) and the
+  walk's direction apply to the deduplicated rows. So a forward walk's union is
+  the `distinct` read, a backward page shows the same rows, and the live
+  surface's peeks look at the deduplicated rows too. The keyset used to sit
+  inside the `distinct on`, so each page re-picked a representative among the
+  rows past the anchor: a walk repeated groups and did not end, and a backward
+  page showed each group's last row. An anchor that is not its group's row is
+  still a position in the order: the page starts there.
 
 ## Runtime
 

@@ -5958,6 +5958,7 @@ type _reasons = Expect<
     | 'unexpected-value'
     | 'limit'
     | 'live-stream'
+    | 'result-too-large'
     | 'internal'
   >
 >;

@@ -162,7 +162,14 @@ test('tenant: every reach of a tagged model is scoped', () => {
     ),
     `cursor: ${cursor.text}`,
   );
-  assertEq(cursor.params, [7, 3, 7, 2], 'cursor parameters');
+  // The anchor's existence is scoped too (B397).
+  assert(
+    cursor.text.includes(
+      `exists (select 1 from "public"."tasks" as "t2" where "t2"."id" = $4 and "t2"."workspace_id" = $5::integer limit 1)`,
+    ),
+    `cursor exists: ${cursor.text}`,
+  );
+  assertEq(cursor.params, [7, 3, 7, 3, 7, 2], 'cursor parameters');
   // $raw's rows are scoped like its composed `where`; soft delete is not
   // applied to a raw source.
   assertSql(

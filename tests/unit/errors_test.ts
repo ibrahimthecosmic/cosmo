@@ -23,6 +23,7 @@ import {
   rawSourceError,
   ReadOnlyError,
   SchemaDriftError,
+  serverText,
   TransactionAbortedError,
   UniqueViolationError,
   ValidationError,
@@ -1187,4 +1188,122 @@ test('errors: an exhausted sequence says the id space is gone (B394)', () => {
     true,
     'without an op',
   );
+});
+
+test("errors: a read past jsonb's cap is result-too-large (B399)", () => {
+  const messages = [
+    'string too long to represent as jsonb string',
+    'total size of jsonb array elements exceeds the maximum of 268435455 bytes',
+    'total size of jsonb object elements exceeds the maximum of 268435455 bytes',
+  ];
+  for (const message of messages) {
+    const raised = pg({ code: '54000', message });
+    const nested = mapError(SCHEMA, raised, {
+      model: 'user',
+      verb: 'findMany',
+    });
+    assert(
+      nested instanceof CosmoError && nested.reason === 'result-too-large' &&
+        nested.cause === raised &&
+        nested.message.startsWith('cosmo: user.findMany: ') &&
+        nested.message.includes('an include rides its rows as jsonb'),
+      `${message}: ${nested}`,
+    );
+    const live = mapError(SCHEMA, raised, {
+      model: 'user',
+      verb: 'findMany',
+      live: true,
+    }) as CosmoError;
+    assert(
+      live.message.includes('a live query rides its whole result'),
+      `live: ${live.message}`,
+    );
+    // A write's 54000 is its payload's.
+    assert(
+      mapError(SCHEMA, raised, {
+        model: 'user',
+        verb: 'create',
+        write: true,
+      }) ===
+        raised,
+      'a write passes through',
+    );
+    assert(mapError(SCHEMA, raised) === raised, 'no op: passes through');
+  }
+  // Another 54000 (a statement too complex, an array too large) is not it.
+  const other = pg({
+    code: '54000',
+    message: 'array size exceeds the maximum',
+  });
+  assert(
+    mapError(SCHEMA, other, { model: 'user', verb: 'findMany' }) === other,
+    'another program limit passes through',
+  );
+});
+
+test('errors: a mapped message quotes at most a bounded server text (B401)', () => {
+  const huge = `invalid input syntax for type integer: "${
+    'b'.repeat(1_000_000)
+  }"`;
+  const raised = pg({ code: '22P02', message: huge });
+  const mapped = mapError(SCHEMA, raised, { model: 'user', verb: 'create' });
+  assert(mapped instanceof DataError, 'a DataError');
+  assert(mapped.message.length < 400, `bounded: ${mapped.message.length}`);
+  assert(
+    mapped.message.includes('invalid input syntax for type integer: "bbb') &&
+      mapped.message.includes(`(${huge.length} characters)`),
+    mapped.message,
+  );
+  assert((mapped.cause as Error).message === huge, 'the cause keeps it whole');
+  assertEq(serverText('short'), 'short', 'a short text is whole');
+  for (const code of ['57014', '55P03', '2200H']) {
+    const text = mapError(SCHEMA, pg({ code, message: huge })) as Error;
+    assert(text.message.length < 500, `${code}: ${text.message.length}`);
+  }
+  // A violation the server names no constraint for.
+  const unnamed = mapError(
+    SCHEMA,
+    pg({ code: '23514', message: huge }),
+  ) as Error;
+  assert(unnamed.message.length < 500, `unnamed: ${unnamed.message.length}`);
+});
+
+test('errors: a value past the string limit names its columns (B402)', () => {
+  const raised = Object.assign(
+    new Error('Cannot create a string longer than 0x1fffffe8 characters'),
+    { code: 'ERR_STRING_TOO_LONG' },
+  );
+  const op = { model: 'doc', verb: 'findOne' };
+  const describe = (types: [string, number][]) => ({
+    statement: { columns: types.map(([name, type]) => ({ name, type })) },
+  });
+  const one = mapError(
+    SCHEMA,
+    raised,
+    op,
+    describe([['id', 23], ['t', 25]]),
+  ) as CosmoError;
+  assert(
+    one instanceof CosmoError && one.reason === 'limit' &&
+      one.cause === raised &&
+      one.message.startsWith('cosmo: doc.findOne: the value of "t" is past') &&
+      one.message.includes('LazyBytes'),
+    one.message,
+  );
+  const two = mapError(
+    SCHEMA,
+    raised,
+    op,
+    describe([['t', 25], ['b', 17]]),
+  ) as CosmoError;
+  assert(two.message.includes('a value of one of "t", "b"'), two.message);
+  const none = mapError(SCHEMA, raised, op, {}) as CosmoError;
+  assert(none.message.includes(': a value is past'), none.message);
+  const bare = mapError(SCHEMA, raised, op) as CosmoError;
+  assert(bare.message.includes(': a value is past'), bare.message);
+  assert(
+    mapError(SCHEMA, raised, { ...op, write: true }) === raised,
+    'a write passes through',
+  );
+  assert(mapError(SCHEMA, raised) === raised, 'no op: passes through');
 });

@@ -10,6 +10,7 @@ import {
   enumDiff,
   enumsOf,
   expectationsOf,
+  widens,
 } from '../../src/client/verify.ts';
 import { SchemaMismatchError } from '../../src/client/errors.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
@@ -483,5 +484,77 @@ test('verify: enum labels and nullability (B215)', () => {
     ),
     [],
     'a column the artifact already calls nullable',
+  );
+});
+
+test('verify: a type modifier that only widens is no mismatch (B400)', () => {
+  // [artifact, database, widens]
+  const cases: [string, string, boolean][] = [
+    ['character varying(20)', 'character varying(50)', true],
+    ['character varying(20)', 'character varying', true],
+    ['character varying(20)', 'text', true],
+    ['character varying', 'text', true],
+    ['text', 'character varying', true],
+    ['character varying(50)', 'character varying(20)', false],
+    ['text', 'character varying(20)', false],
+    ['character varying', 'character varying(20)', false],
+    ['bit varying(3)', 'bit varying(8)', true],
+    ['bit varying(8)', 'bit varying(3)', false],
+    ['bit varying(3)', 'character varying(3)', false],
+    ['numeric(10,2)', 'numeric(12,2)', true],
+    ['numeric(10,2)', 'numeric', true],
+    ['numeric(10,2)', 'numeric(12,4)', true],
+    ['numeric(10)', 'numeric(11,1)', true],
+    ['numeric(10,2)', 'numeric(10,4)', false], // fewer integer digits
+    ['numeric(12,2)', 'numeric(10,2)', false],
+    ['numeric(10,4)', 'numeric(10,2)', false],
+    ['numeric', 'numeric(10,2)', false],
+    ['timestamp(3) without time zone', 'timestamp(6) without time zone', true],
+    ['timestamp(3) without time zone', 'timestamp without time zone', true],
+    ['timestamp without time zone', 'timestamp(3) without time zone', false],
+    ['timestamp(3) without time zone', 'timestamp(6) with time zone', false],
+    ['time(0) with time zone', 'time(2) with time zone', true],
+    ['interval second(0)', 'interval second(3)', true],
+    ['interval(3)', 'interval(1)', false],
+    ['interval second(0)', 'interval minute to second(0)', false],
+    // Fixed width pads: any change is one. So is any other typmod.
+    ['character(3)', 'character(5)', false],
+    ['bit(3)', 'bit(5)', false],
+    ['vector(3)', 'vector(4)', false],
+    ['integer', 'bigint', false],
+    // Arrays element-wise, at the same depth.
+    ['character varying(20)[]', 'text[]', true],
+    ['character varying(20)[]', 'text', false],
+  ];
+  for (const [artifact, database, expected] of cases) {
+    assertEq(widens(artifact, database), expected, `${artifact} → ${database}`);
+  }
+  // Through diff: a widening is no difference, a narrowing still one.
+  const rows = (type: string) =>
+    catalog().map((row) =>
+      row.table === 'users' && row.column === 'email' ? { ...row, type } : row
+    );
+  const metadata = {
+    ...METADATA,
+    models: {
+      ...METADATA.models,
+      user: {
+        ...METADATA.models.user,
+        columns: {
+          ...METADATA.models.user.columns,
+          email: {
+            ...METADATA.models.user.columns.email,
+            pgType: 'character varying(20)',
+          },
+        },
+      },
+    },
+  } as unknown as CosmoMetadata;
+  const expectations = expectationsOf(schemaFor(metadata));
+  assertEq(diff(expectations, rows('text')), [], 'widened to text');
+  assertEq(
+    diff(expectations, rows('character varying(10)')).map((d) => d.kind),
+    ['type'],
+    'narrowed',
   );
 });

@@ -185,6 +185,9 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
   /** The last refresh error of a failing streak, as class and message
    * (B149); undefined once a refresh succeeds. */
   private streak: string | undefined;
+  /** The last refresh failed past the JSON transport's cap (B399): waiting
+   * cannot help, so the engine does not retry it on its own. */
+  futile = false;
   /** An `error` went out with nobody listening, and was printed. */
   private unheard = false;
   /** The last `data` payload (B273), boxed so a `null` row is one. */
@@ -626,6 +629,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * re-counted unless every participant's marks were count-neutral
    * (specs/subscriptions.md "Count reuse"). */
   async refresh(settled: () => boolean): Promise<boolean> {
+    this.futile = false;
     const { engine, core } = this.live;
     const plan = this.keyedPlan();
     if (plan !== undefined) {
@@ -1005,6 +1009,8 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
    * `data` ends the streak. */
   private refreshError(error: Error): void {
     this.forget();
+    this.futile = error instanceof CosmoError &&
+      error.reason === 'result-too-large';
     const signature = `${error.name}\0${error.message}`;
     if (signature === this.streak) return;
     this.streak = signature;

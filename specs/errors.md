@@ -94,7 +94,7 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── ReadOnlyError          25006   the server refused a write (B150)
       ├── TransactionAbortedError 25P02  an earlier statement aborted the transaction (B224)
       ├── ConnectionError        errno | driver code | 08xxx | 57P01–3   the connection failed (B298)
-      ├── SchemaDriftError       42703 | 42P01 | 22P02 (enum) | 42883 / 42804 (a changed type)  prop?, column?, relation?
+      ├── SchemaDriftError       42703 | 42P01 | 22P02 (enum) | 42883 / 42804 (a changed type; a read's own, B396)  prop?, column?, relation?
       ├── ViewNotPopulatedError  55000   a materialized view never refreshed (B118)
       └── DataError              22xxx (data exception class) | 42601 / 42622 with no position
 ```
@@ -219,7 +219,11 @@ Field rules:
   label the artifact's enum lists (B215): renamed or dropped since `generate`,
   so an old build's every query naming it fails; the message names the enum and
   the label. A label the artifact does not list either is the caller's own bad
-  value and stays a `DataError`. The server names an alias
+  value and stays a `DataError`. A **read** of a retyped column fails nowhere on
+  the server — the value simply arrives in the new type — so cosmo raises the
+  `SchemaDriftError` itself (B396, `metadata.md` "Drift defense on reads"), with
+  code `42804`, the model, property and column, and the artifact's type beside
+  what arrived; no driver error is under it. The server names an alias
   (`column t0.body does not
   exist`), which tells a user nothing, so the
   mapping resolves it through the artifact instead: `column` / `relation` carry
@@ -308,10 +312,10 @@ the wrong arity; `MigrationError` (`cosmo/migrate`) takes the same shape.
 An error cosmo raises as the base `CosmoError` carries **`reason`**, a closed
 set: `invalid-query`, `tenant-scope`, `invalid-option`, `invalid-metadata`,
 `invalid-state`, `server-setup`, `unexpected-value`, `limit`, `live-stream`,
-`internal` (`CosmoErrorReason`; `docs/errors.md` says what each covers). A
-subclass is its own answer and leaves it undefined. The message text is not part
-of the contract (`docs/compatibility.md`) — `reason`, the class and its fields
-are. Adding a reason is a minor change; renaming one is breaking.
+`result-too-large`, `internal` (`CosmoErrorReason`; `docs/errors.md` says what
+each covers). A subclass is its own answer and leaves it undefined. The message
+text is not part of the contract (`docs/compatibility.md`) — `reason`, the class
+and its fields are. Adding a reason is a minor change; renaming one is breaking.
 
 ### Where mapping happens
 

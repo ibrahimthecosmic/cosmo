@@ -95,7 +95,7 @@ requested) is built after this round merges, on its own branch, starting with
   - **The yield:** `$verify`'s false alarms (B400) and a read path with no drift
     defense for retypes (B396).
 
-### B395 — a large `bytea` read through an include or a live query kills the process
+### B395 — a large `bytea` read through an include or a live query kills the process (landed 2026-10-09)
 
 - **Where from:** the huge-value lens (`big/big.mjs 100 b`, `big/liveb.mjs`).
 - **What a user hits:** a 100 MB `bytea` that a plain `findOne` reads in 1.1 s
@@ -117,8 +117,14 @@ requested) is built after this round merges, on its own branch, starting with
 - **Decided (2026-10-09, delegated by the user):** Build as proposed:
   `Uint8Array.fromBase64` where present, a preallocated-buffer loop otherwise
   (runtime-agnostic, no `Buffer`). A plain bug fix.
+- **Landed:** `decode.ts#base64Decoder` takes the host's `Uint8Array.fromBase64`
+  (Node 26, Deno, Bun) and falls back to `base64Loop` (`atob` into one
+  preallocated buffer) — no per-byte JS array either way. Pins: a decode unit
+  over 3 MB of every octet in Postgres's line-wrapped base64, through the plan,
+  the fallback and a host's own; `huge_test.ts` reads a 100 MB `bytea` through
+  an include and a live query, byte-exact.
 
-### B396 — a column retyped under a running build reads silently as its new type
+### B396 — a column retyped under a running build reads silently as its new type (landed 2026-10-09)
 
 - **Where from:** the evolution lens with `$verify`'s answer ignored
   (`evo/evo_force.mjs`), then `ret/` over ten retypes on a default client.
@@ -157,8 +163,23 @@ requested) is built after this round merges, on its own branch, starting with
   boolean, a `boolean` family meeting a string, a `date` decoder whose parse is
   invalid) with the same error. Live queries surface it as their `error`.
   `specs/metadata.md` and `errors.md` say reads are now defended.
+- **Landed:** natively, `decode.ts#checkCarriers` compares each projected
+  column's RowDescription OID (built-in types; enum and extension OIDs are not
+  judged) against its family's carriers once per prepared statement and plan — a
+  re-prepare after DDL is a new statement object in the driver, so it is checked
+  again (`decodeRows` runs it at every native decode site; the plan's `expect`
+  is set by `buildProjection`). On the JSON transport `jsonGuard` refuses a
+  non-string for the string-carrier families and a non-boolean for `boolean`,
+  `listDecoder` refuses a non-array, the `bigint` decoder a fraction or word;
+  dates on both transports go through a strict `dateParser` (text the column's
+  type never prints is drift; an out-of-range year still parses to an Invalid
+  Date, B191). All raise `SchemaDriftError` (`42804`, model, prop, column) via
+  `readDrift`; `CustomSql` columns are never judged. Pins: `read_drift_test.ts`
+  (six retypes natively and nested, four benign retypes, a bigint holding a
+  fraction, a live query's `error`), decode units for every branch. Specs:
+  `metadata.md` "Drift defense on reads", `errors.md`.
 
-### B397 — a cursor whose row is gone resumes mid-order instead of an empty page
+### B397 — a cursor whose row is gone resumes mid-order instead of an empty page (landed 2026-10-09)
 
 - **Where from:** the nested-reads lens (12 seeds, anchor id 9999), reduced in
   `nest/gone.mjs`.
@@ -186,8 +207,15 @@ requested) is built after this round merges, on its own branch, starting with
 - **Decided (2026-10-09, delegated by the user):** Build as proposed:
   `exists(<anchor row>)` conjoined to every row cursor's keyset. A plain bug fix
   (the spec already promises the empty page).
+- **Landed:** `compile.ts#buildKeyset` conjoins `exists(<anchor row>)`
+  (`anchorQuery`, shared with `cursorAnchorExpr`, so the tenant's scope applies
+  to it) after the keyset — after, so the index condition still leads; the live
+  probe takes `(not keyset and exists)`. Value cursors are unchanged. Pins:
+  `cursor_walk_test.ts` (seven key kinds × both directions, a deleted
+  `endCursor`), `tenant_test.ts` (another tenant's anchor over a nullable key),
+  the cursor SQL units updated.
 
-### B398 — `distinct` with a cursor dedupes after the keyset: a walk repeats groups
+### B398 — `distinct` with a cursor dedupes after the keyset: a walk repeats groups (landed 2026-10-09)
 
 - **Where from:** the nested-reads lens (38 seeds), reduced in `nest/walk.mjs`.
 - **What a user hits:**
@@ -215,8 +243,17 @@ requested) is built after this round merges, on its own branch, starting with
   and the walk direction apply in the outer layer, so a backward page shows the
   same representatives as the forward walk. `specs/pagination.md` gains the
   sentence; a walk's union equals the `distinct` read, pinned.
+- **Landed:** a cursor over `distinct` builds a `DistinctWalk`: the level's
+  `distinct on` runs in the caller's (unflipped) order, and the keyset — over
+  the outer layer's `__o`/`__k` aliases (`distinctRefs`; `__k` is an item's
+  compare form, a domain over an enum) — and the walk's direction apply in the
+  outer layer (`buildLevelCore`, `buildLiveWindow`); the live `qne` and the
+  `outside` probe read the deduplicated rows too. Pins: `cursor_walk_test.ts` (a
+  forward walk's union is the plain read, backward pages, a descending nullable
+  order, the live window and peeks), a compile unit for the SQL shape.
+  `specs/pagination.md` gains the paragraph.
 
-### B399 — the JSON transport's 256 MB cap fails includes and whole live queries with a raw error
+### B399 — the JSON transport's 256 MB cap fails includes and whole live queries with a raw error (landed 2026-10-09)
 
 - **Where from:** the huge-value lens (`big/big.mjs 300 t`, `big/edge.mjs agg`,
   `big/live.mjs`, `big/live2.mjs`).
@@ -246,8 +283,17 @@ requested) is built after this round merges, on its own branch, starting with
   only on a new stale mark (a write that may have shrunk the result), `patch()`,
   page navigation or `reload()`. `specs/query-compilation.md` corrects "1GB" to
   256 MB; `docs/live-queries.md` states the cap.
+- **Landed:** reason `result-too-large` (`CosmoErrorReason`, pinned in
+  `type-tests.ts`); `errors.ts#resultTooLarge` maps a read's `54000` carrying
+  the server's jsonb-cap message (a write's passes through). A live query whose
+  refresh fails with it sets `futile`, and `live.ts`'s `end` then skips the
+  unconditional re-ask: it runs again only on a new stale mark, `patch()`, a
+  page move or `reload()`. Pins: an errors unit (three messages, live, write,
+  another `54000`), `huge_test.ts` (an include over 270 MB, a live query that
+  errs once, does not retry for 1.5 s, and recovers on a shrinking write).
+  `query-compilation.md` corrected to 256 MB; `live-queries.md` states it.
 
-### B400 — `$verify` / `verifySchema` reports benign type-modifier changes as drift
+### B400 — `$verify` / `verifySchema` reports benign type-modifier changes as drift (landed 2026-10-09)
 
 - **Where from:** the evolution lens's targeted `verify/` probe.
 - **What a user hits:** after `varchar(20)` → `varchar(50)` or `text`,
@@ -273,8 +319,15 @@ requested) is built after this round merges, on its own branch, starting with
   `char(n)` or `bit(n)` (fixed width changes padding); a typmod change on any
   other type stays a mismatch (conservative). Widening passes. The base type is
   still compared exactly. `specs/metadata.md` "What it compares" gains the rule.
+- **Landed:** `verify.ts#widens` parses the bounded families as `format_type`
+  spells them (`varchar`/`text`, `bit varying`, `numeric`, `timestamp`/`time`
+  with and without zone, `interval` with its fields) and passes a change that
+  only widens, at the same array depth. Pins: a verify unit over 33 pairs and
+  through `diff`; a `verify_test.ts` step (widen to `varchar(200)` and `text`
+  pass, `varchar(60)` is the one difference). `metadata.md` "What it compares"
+  gains the rule.
 
-### B401 — a rejected value comes back whole in the error message
+### B401 — a rejected value comes back whole in the error message (landed 2026-10-09)
 
 - **Where from:** the huge-value lens (`badSlot`, `badWhere`).
 - **What a user hits:** a 300 MB string sent to an `integer` slot, in `data` or
@@ -291,8 +344,13 @@ requested) is built after this round merges, on its own branch, starting with
 - **Decided (2026-10-09, delegated by the user):** Build as proposed: the mapped
   message quotes at most the `showValue` length of the server's text; the
   untruncated server error stays on `cause`.
+- **Landed:** `errors.ts#serverText` caps the quoted server text at 128
+  characters plus its length, in the `DataError`, unnamed-violation, `2200H`,
+  `57014` and `55P03` messages; `cause` keeps it whole. Pins: an errors unit (a
+  1 MB echo, each class), `huge_test.ts` (`create` and `where` with 1 MB into an
+  integer column).
 
-### B402 — values past V8's string limit fail with raw errors that name nothing
+### B402 — values past V8's string limit fail with raw errors that name nothing (landed 2026-10-09)
 
 - **Where from:** the huge-value lens (`big/many2.mjs`, `big/edge.mjs huge`,
   `big/many.mjs bytea`).
@@ -307,9 +365,6 @@ requested) is built after this round merges, on its own branch, starting with
   map `ERR_STRING_TOO_LONG` at decode to a `CosmoError` naming the column and
   the way out (`$sql` `length()`/`substring()`, or a `select` without it).
   Document the ceilings in `docs/postgres-types.md`.
-
-## Requested (2026-10-09)
-
 - **Decided (2026-10-09, delegated by the user):** Build both halves:
   `createMany` splits its statement by encoded column size as well as row count
   (budget well under V8's string limit, e.g. 64 MiB per column literal), all
@@ -317,6 +372,17 @@ requested) is built after this round merges, on its own branch, starting with
   decode becomes a `CosmoError` naming the model, column and size, pointing at
   `LazyBytes` (B403) and `$sql` `substring()`. `docs/postgres-types.md` states
   the ceilings.
+- **Landed:** `mutate.ts#createManyChunks` also cuts a slice when any batch
+  column's `textWeight` estimate passes `BATCH_TEXT_BUDGET` (64 MiB); the slices
+  already ran in one transaction. A read's `ERR_STRING_TOO_LONG` maps to a
+  `CosmoError` (reason `limit`) naming the model, verb and the wide columns of
+  the statement's description (`errors.ts#stringTooLong`, `mapError`'s new
+  `statement` argument). Pins: mutate units (by column, per column, one value
+  alone, the estimate), an errors unit, `huge_test.ts` (3 × 30 MB → two
+  statements, stored whole; a failing second slice commits nothing).
+  `postgres-types.md` "Large values" states the ceilings.
+
+## Requested (2026-10-09)
 
 ### B403 — `LazyBytes`: a `bytea` column read as a handle, streamed in chunks on demand
 

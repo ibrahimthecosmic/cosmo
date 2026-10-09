@@ -388,11 +388,11 @@ await client.$verify();
 
 The artifact is the database's shape as it was at `cosmo pull` time, and nothing
 had ever checked that claim against the database the client connects to. Drift
-surfaced at whichever statement first touched a moved column, as the
-`SchemaDriftError` `errors.md` maps — which is the right answer to the wrong
-question when the cause is deployment ordering ("my app booted on yesterday's
-artifact"). Both surfaces below ask the question up front, and answer it for the
-whole artifact at once (backlog B78):
+surfaced at whichever statement first touched a moved column (a read of a
+retyped one too, since B396 — below), as the `SchemaDriftError` `errors.md` maps
+— which is the right answer to the wrong question when the cause is deployment
+ordering ("my app booted on yesterday's artifact"). Both surfaces below ask the
+question up front, and answer it for the whole artifact at once (backlog B78):
 
 - **`client.$verify()`** runs the check on demand and resolves when the database
   matches. It is always there, whatever the client was configured with — whether
@@ -430,7 +430,18 @@ records. Nothing else:
   reach, so `pull` and the client can spell one type two ways: a qualifier on
   either side is compared away. The cost is that a type moved between schemas
   under one name reads as unchanged, which is rarer than the false alarm it
-  prevents.
+  prevents. **A type modifier is compared by direction** (B400,
+  `verify.ts#widens`): a change that only widens what the column holds — a
+  longer or unbounded `varchar` (`text` counts as unbounded), more `numeric`
+  digits on both sides of the point or none at all, more
+  `timestamp`/`time`/`interval` precision (bare is 6), the same at any array
+  depth — is no mismatch, since an old build reads and writes exactly as before
+  across it. Under `verifySchema` such a routine widening held every pod of the
+  previous build shut through a rolling deploy. A narrowing is a mismatch (the
+  old build's writes start failing), and so is any change to `char(n)` or
+  `bit(n)` (the width changes padding) or to any other type's modifier
+  (`vector(3)` → `vector(4)`, a `geometry` subtype). The family itself still
+  compares exactly: `integer` → `bigint` is one (B215).
 - **A nondeterministic collation** the artifact does not record is a `collation`
   difference (B106): live queries and the read cache would key the column as
   plain text, where `=` compares under the collation (`subscription-index.md`
@@ -450,6 +461,34 @@ records. Nothing else:
   into a union that does not list it) are one `enum` difference, reported
   against the first column that uses the enum. Label order is not compared. An
   enum the database lacks is left to the columns' own type differences.
+
+**Drift defense on reads** (B396). Without `verifySchema` a write to a retyped
+column fails at the server (`42804`), and so does every statement naming a
+column or table that is gone — but a read of a retyped column did not: the value
+arrived in the new type under the old one's TypeScript type (a `boolean` holding
+`false` retyped to `text` read `"false"`, which is truthy; `date` →
+`timestamptz` read an Invalid Date). Reads are defended unconditionally, by the
+**carrier, not the spelling**: a read raises `SchemaDriftError` when the
+column's current type reaches cosmo as another JavaScript type than the
+artifact's family promises, and a change the family still decodes right passes
+(`integer` → `bigint`/`numeric` under `number`, `varchar` → `text`, an enum →
+`text`, `bigint` → `numeric` while the values are whole).
+
+- **Native transport** (top-level columns): the result's column type OIDs are
+  compared with each projected column's family once per prepared statement, and
+  again after a re-prepare (`decode.ts#checkCarriers`). Built-in types only; an
+  enum or extension type's OID is not judged, and a family the projection reads
+  through a cast (`date`, `opaque`, `vector`, geo) is judged by its decoder.
+- **JSON transport** (includes, live queries, `groupBy` keys): the value is all
+  there is — a family whose JSON form is a string refuses anything else, a
+  `boolean` anything but a boolean, a list anything but an array, a `bigint` a
+  fraction. A `json` column cannot tell (a document may be a string).
+- **Dates, on both**: a date-family value's text must be one its column's type
+  prints — no time on a `date`, an offset on a `timestamptz`, none on a
+  `timestamp`.
+
+A live query reports it as its `error`. `CustomSql` columns are never judged:
+their type is the app's expression's.
 
 **`pg_catalog`, not `information_schema`.** Both were probed against the test
 server. `information_schema.columns` does not report materialized-view columns

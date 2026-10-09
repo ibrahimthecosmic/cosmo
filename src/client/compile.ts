@@ -74,12 +74,15 @@ import {
   dateParser,
   type Decoder,
   decoderFor,
+  type DriftSite,
   isFloat,
   type KeySource,
   listDecoder,
+  nativeExpectation,
   nullSafe,
   numberDecoder,
   type PropPlan,
+  readDrift,
   type RowPlan,
   type Transport,
 } from './decode.ts';
@@ -503,9 +506,17 @@ export function valueDecoder(
   ctx: Ctx,
   column: ColumnMeta,
   transport: Transport,
-  label: string,
+  model: string,
+  prop: string,
 ): Decoder | undefined {
-  const stored = storedDecoder(ctx, column, transport, label);
+  const label = `${model}.${prop}`;
+  // A value that arrives in another carrier than the artifact's family is
+  // a column retyped under the client (B396) — unless the column is an
+  // expression of the app's own (CustomSql), whose type is the app's.
+  const site: DriftSite | undefined = column.custom === undefined
+    ? { model, prop, column: column.column, pgType: column.pgType }
+    : undefined;
+  const stored = storedDecoder(ctx, column, transport, label, site);
   return column.codec === undefined
     ? stored
     : codecDecoder(ctx, column, stored, label);
@@ -550,6 +561,7 @@ function storedDecoder(
   column: ColumnMeta,
   transport: Transport,
   label: string,
+  site: DriftSite | undefined,
 ): Decoder | undefined {
   const family = column.decode;
   // Geo columns arrive as parsed GeoJSON on both transports.
@@ -562,14 +574,21 @@ function storedDecoder(
   }
   if (family === 'date' || family === 'scalarList:date') {
     const parse = dateParser(typesOf(ctx.schema)(column));
-    const decode = nullSafe((value) => parse(value as string));
-    return family === 'date' ? decode : listDecoder(decode);
+    const decode = nullSafe((value) => {
+      const date = parse(value as string);
+      if (date !== undefined) return date;
+      // A text the column's type never prints: it was retyped (B396). A
+      // CustomSql<Date> is read by its shape and always parses.
+      throw readDrift(site!, `the text ${JSON.stringify(value)}`);
+    });
+    return family === 'date' ? decode : listDecoder(decode, label, site);
   }
   return decoderFor(
     family,
     transport,
     `${label} (${column.pgType} in the metadata artifact)`,
     isFloat(column.pgType),
+    site,
   );
 }
 
@@ -631,7 +650,7 @@ export function aggregateValue(
     expr: opaque ??
       (exact || column.decode === 'date' ? sql`${expr}::text` : expr),
     compare: opaque ?? expr,
-    decode: valueDecoder(ctx, column, transport, `${scope.model.key}.${name}`),
+    decode: valueDecoder(ctx, column, transport, scope.model.key, name),
     column,
   };
 }
@@ -714,16 +733,22 @@ function buildProjection(
         ? sql`${expr} as ${ident(sql, alias)}`
         : sql`${constant(alias)}::text, ${expr}`,
     );
-    const decode = valueDecoder(
-      ctx,
-      column,
-      transport,
-      `${scope.model.key}.${prop}`,
-    );
+    const decode = valueDecoder(ctx, column, transport, scope.model.key, prop);
     const plan: Extract<PropPlan, { kind: 'value' }> =
       decode === undefined && objectCarried(column.decode)
         ? { kind: 'value', alias, decode, shared: true }
         : { kind: 'value', alias, decode };
+    // Natively, the result's column type tells a retype apart once per
+    // statement (B396). A CustomSql expression's type is the app's.
+    if (transport === 'native' && column.custom === undefined) {
+      const expect = nativeExpectation(column.decode, {
+        model: scope.model.key,
+        prop,
+        column: column.column,
+        pgType: column.pgType,
+      });
+      if (expect !== undefined) plan.expect = expect;
+    }
     const onNull = requiredTranslation(ctx, scope.model, prop);
     if (onNull !== undefined) plan.onNull = onNull;
     projection.plan.props[alias] = plan;
@@ -2310,9 +2335,11 @@ export function buildLevelCore(
     // row ties on the distinct keys, so the user order breaks the tie). The
     // outer layer restores the requested order and applies limits after
     // deduplication, via the projected order keys.
-    const orderProjection = order.map((item, index) =>
-      sql`${item.expr} as ${sql(`__o${index}`)}`
-    );
+    const walk = root?.walk;
+    const orderProjection = [
+      ...order.map((item, index) => sql`${item.expr} as ${sql(`__o${index}`)}`),
+      ...(walk === undefined ? [] : compareProjection(ctx, order)),
+    ];
     const innerSelect = joinFragments(
       ctx,
       transport === 'native'
@@ -2336,12 +2363,19 @@ export function buildLevelCore(
     if (wherePart !== undefined) inner = sql`${inner} where ${wherePart}`;
     inner = sql`${inner} order by ${innerOrder}`;
     let outer = sql`select * from (${inner}) as d`;
+    if (walk !== undefined) outer = sql`${outer} where ${walk.keyset}`;
     if (orderAliases.length > 0) {
       outer = sql`${outer} order by ${
         joinFragments(
           ctx,
-          orderAliases.map((entry) =>
-            sql`d.${ident(sql, entry.alias)} ${sql.unsafe(entry.suffix)}`
+          orderAliases.map((entry, index) =>
+            sql`d.${ident(sql, entry.alias)} ${
+              sql.unsafe(
+                walk === undefined
+                  ? entry.suffix
+                  : orderSuffix(walk.order[index]),
+              )
+            }`
           ),
           ', ',
         )
@@ -2406,6 +2440,44 @@ export function buildLevelCore(
 export interface RootPage {
   tail?: Fragment;
   window: boolean;
+  /** A cursor over a `distinct` read (B398). */
+  walk?: DistinctWalk;
+}
+
+/** A cursor walk over a `distinct` read (B398): the `distinct on` picks each
+ * group's row in the caller's own order over the whole filtered set, and the
+ * keyset and the walk's direction apply to the deduplicated rows — so a page
+ * is a window of the plain `distinct` read. Applied inside, as before, each
+ * page re-picked a representative among the rows past the anchor: a walk
+ * repeated groups and never ended, and a backward page showed each group's
+ * last row. */
+export interface DistinctWalk {
+  /** The keyset, over the outer layer's order aliases (`distinctRefs`). */
+  keyset: Fragment;
+  /** The walk's order items (flipped when it runs backwards). */
+  order: OrderItem[];
+}
+
+/** The deduplicated layer's order keys, as a keyset compares them: `__k<i>`
+ * where an item compares otherwise than it orders, else `__o<i>`. */
+function distinctRefs(ctx: Ctx, order: OrderItem[], from = 'd'): Fragment[] {
+  const { sql } = ctx;
+  return order.map((item, index) =>
+    sql`${ident(sql, from)}.${
+      ident(sql, `${item.compare === undefined ? '__o' : '__k'}${index}`)
+    }`
+  );
+}
+
+/** The `__k<i>` projections `distinctRefs` reads: each order item that
+ * compares otherwise than it orders, in its compared form. */
+function compareProjection(ctx: Ctx, order: OrderItem[]): Fragment[] {
+  const { sql } = ctx;
+  return order.flatMap((item, index) =>
+    item.compare === undefined
+      ? []
+      : [sql`${item.compare} as ${ident(sql, `__k${index}`)}`]
+  );
 }
 
 /** A bounded root level with laterals, window first (B282, B233's live
@@ -2641,9 +2713,32 @@ function cursorAnchorExpr(
   orderBy: Rec,
   index: number,
 ): Fragment {
+  return anchorQuery(ctx, model, cursor, (anchor) => {
+    const item = buildOrder(ctx, anchor, orderBy, ['orderBy'])[index];
+    return item.compare ?? item.expr;
+  });
+}
+
+/** Whether the cursor's anchor row exists (B397): a keyset whose order is
+ * all NOT NULL columns of the row is NULL against a missing anchor, but the
+ * NULL-aware terms (`is not distinct from`, a nulls placement) are true
+ * against one — a nullable key, a `_count`, a to-one hop, a relation
+ * aggregate — and the page resumed mid-order where the spec promises none. */
+function anchorExists(ctx: Ctx, model: RuntimeModel, cursor: Rec): Fragment {
+  return ctx.sql`exists ${anchorQuery(ctx, model, cursor, () => ctx.sql`1`)}`;
+}
+
+/** `(select <selected> from <the anchor row> limit 1)`: the cursor's row,
+ * read in a scope of its own, under the tenant's scope. */
+function anchorQuery(
+  ctx: Ctx,
+  model: RuntimeModel,
+  cursor: Rec,
+  select: (anchor: Scope) => Fragment,
+): Fragment {
   const { sql } = ctx;
   const anchor = newScope(ctx, model);
-  const item = buildOrder(ctx, anchor, orderBy, ['orderBy'])[index];
+  const selected = select(anchor);
   const preds = Object.entries(cursor).map(([prop, value]) =>
     compileFieldCondition(ctx, anchor, prop, value, ['cursor', prop], {
       refused: 'a cursor names its anchor row by value',
@@ -2657,15 +2752,17 @@ function cursorAnchorExpr(
   const source = i18n === undefined
     ? scopeFrom(ctx, anchor)
     : sql`${scopeFrom(ctx, anchor)} ${i18n}`;
-  return sql`(select ${item.compare ?? item.expr} from ${source} where ${
+  return sql`(select ${selected} from ${source} where ${
     joinFragments(ctx, preds, ' and ')
   } limit 1)`;
 }
 
 /** Keyset predicate anchored at the cursor row (inclusive; `skip` walks
  * past it). The order ends in the primary key (`totalOrder`), so exactly
- * one row is equal to the anchor on every key. A missing anchor row makes
- * every comparison NULL ⇒ no rows, Prisma's semantics.
+ * one row is equal to the anchor on every key. A missing anchor row means
+ * no rows, Prisma's semantics: the keyset is conjoined with the anchor's
+ * existence (B397). `negated` is the rows the keyset excludes — before the
+ * anchor — and is empty without one too.
  *
  * Over keys that hold no NULLs and share one direction it is a row
  * comparison, `(a, id) >= (<anchor a>, <anchor id>)`, which a btree index
@@ -2681,12 +2778,46 @@ function buildKeyset(
   scope: Scope,
   cursor: CursorInput,
   effectiveOrder: Rec,
+  negated = false,
+  refs?: Fragment[],
+): Fragment {
+  const { sql } = ctx;
+  const keyset = keysetTerms(ctx, model, scope, cursor, effectiveOrder, refs);
+  // A value cursor is its own anchor: there is no row to be missing.
+  if (cursor.values !== undefined) {
+    return negated ? sql`not ${keyset}` : keyset;
+  }
+  // After the keyset, so its index condition leads; uncorrelated, the
+  // server runs it once, as a gate on the whole scan.
+  const exists = anchorExists(ctx, model, cursor.cursor);
+  return negated
+    ? sql`(not ${keyset} and ${exists})`
+    : sql`(${keyset} and ${exists})`;
+}
+
+/** The keyset's comparisons; `refs`, when given, are the keys as an outer
+ * layer projects them (a `distinct` walk, B398), in place of the scope's
+ * own expressions. */
+function keysetTerms(
+  ctx: Ctx,
+  model: RuntimeModel,
+  scope: Scope,
+  cursor: CursorInput,
+  effectiveOrder: Rec,
+  refs: Fragment[] | undefined,
 ): Fragment {
   const { sql } = ctx;
   // Compared, not ordered: each key as its comparison reads it.
   const items = buildOrder(ctx, scope, effectiveOrder, ['orderBy']).map((
     item,
-  ) => item.compare === undefined ? item : { ...item, expr: item.compare });
+    index,
+  ) =>
+    refs !== undefined
+      ? { ...item, expr: refs[index] }
+      : item.compare === undefined
+      ? item
+      : { ...item, expr: item.compare }
+  );
   // A value cursor (B275) is its own anchor, and excludes it: `after` is
   // strictly beyond the values. A row cursor reads them off its row and
   // includes it (`skip: 1` steps past).
@@ -3032,15 +3163,20 @@ function compileCursorFind(
   for (const [prop, value] of Object.entries(orderBy)) {
     effectiveOrder[prop] = reversed ? flipOrderValue(value) : value;
   }
-  const keyset = buildKeyset(ctx, model, scope, input, effectiveOrder);
+  const distinct = query.distinct as string[] | undefined;
+  const walk = distinctWalk(ctx, model, scope, input, effectiveOrder, distinct);
+  const keyset = walk === undefined
+    ? buildKeyset(ctx, model, scope, input, effectiveOrder)
+    : undefined;
 
   const level: LevelQuery = {
     select: query.select as Rec | undefined,
     omit: query.omit as Rec | undefined,
     include: query.include as Rec | undefined,
     where: query.where as Rec | undefined,
-    orderBy: effectiveOrder,
-    distinct: query.distinct as string[] | undefined,
+    // A distinct walk picks its rows in the caller's order (B398).
+    orderBy: walk === undefined ? effectiveOrder : orderBy,
+    distinct,
     withDeleted: query.withDeleted,
     onlyDeleted: query.onlyDeleted,
   };
@@ -3059,13 +3195,41 @@ function compileCursorFind(
     undefined,
     [],
     keyset,
-    { tail, window: query.lock === undefined },
+    { tail, window: query.lock === undefined, walk },
   );
   const lock = lockClause(ctx, scope, query);
   const statement = lock === undefined
     ? core.query
     : sql`${core.query} ${lock}`;
   return { statement, plan: core.plan, reversed };
+}
+
+/** The walk of a cursor over a `distinct` read (B398), or undefined for a
+ * read without one. */
+function distinctWalk(
+  ctx: Ctx,
+  model: RuntimeModel,
+  scope: Scope,
+  input: CursorInput,
+  effectiveOrder: Rec,
+  distinct: string[] | undefined,
+  negated = false,
+  from = 'd',
+): DistinctWalk | undefined {
+  if (distinct === undefined || distinct.length === 0) return undefined;
+  const order = buildOrder(ctx, scope, effectiveOrder, ['orderBy']);
+  return {
+    keyset: buildKeyset(
+      ctx,
+      model,
+      scope,
+      input,
+      effectiveOrder,
+      negated,
+      distinctRefs(ctx, order, from),
+    ),
+    order,
+  };
 }
 
 const absOf = (take: unknown) => Math.abs(take as number);
@@ -3230,6 +3394,7 @@ function buildLiveWindow(
   query: LevelQuery,
   limit: LiveLimit | undefined,
   extraPredicate?: Fragment,
+  walk?: DistinctWalk,
 ): LiveWindow {
   const { sql } = ctx;
   const { projection, order, preds, distinctExprs, base, i18n } = levelParts(
@@ -3249,15 +3414,19 @@ function buildLiveWindow(
   const keys = [
     sql`${root}.*`,
     ...order.map((item, index) => sql`${item.expr} as ${aliases[index]}`),
+    ...(walk === undefined ? [] : compareProjection(ctx, order)),
   ];
-  const sorted = (items: Fragment[]) =>
+  // A distinct walk picks its rows in the caller's order and pages them in
+  // the walk's (B398).
+  const sorted = (items: Fragment[], by = order) =>
     joinFragments(
       ctx,
       items.map((expr, index) =>
-        sql`${expr} ${sql.unsafe(orderSuffix(order[index]))}`
+        sql`${expr} ${sql.unsafe(orderSuffix(by[index]))}`
       ),
       ', ',
     );
+  const walked = walk?.order ?? order;
   const bounded = (select: Fragment) => {
     if (limit === undefined) return select;
     return limit.offset === undefined
@@ -3266,6 +3435,7 @@ function buildLiveWindow(
   };
   let window: Fragment;
   let count: Fragment;
+  let any = sql`exists(select 1 from ${rows})`;
   if (distinctExprs.length > 0) {
     // DISTINCT ON keeps one row per group by the order, and the window is
     // then taken in the order alone (buildLevelCore's two layers).
@@ -3279,10 +3449,14 @@ function buildLiveWindow(
         ', ',
       )
     }`;
-    const outer = order.length === 0
+    const deduplicated = walk === undefined
       ? sql`select * from (${inner}) as d`
-      : sql`select * from (${inner}) as d order by ${
-        sorted(aliases.map((alias) => sql`d.${alias}`))
+      : sql`select * from (${inner}) as d where ${walk.keyset}`;
+    if (walk !== undefined) any = sql`exists(${deduplicated})`;
+    const outer = order.length === 0
+      ? deduplicated
+      : sql`${deduplicated} order by ${
+        sorted(aliases.map((alias) => sql`d.${alias}`), walked)
       }`;
     window = bounded(outer);
     count =
@@ -3319,12 +3493,12 @@ function buildLiveWindow(
   const agg = order.length === 0
     ? sql`jsonb_agg(p.j)`
     : sql`jsonb_agg(p.j order by ${
-      sorted(aliases.map((alias) => sql`p.${alias}`))
+      sorted(aliases.map((alias) => sql`p.${alias}`), walked)
     })`;
   return {
     data: sql`coalesce((select ${agg} from (${page}) as p), '[]'::jsonb)`,
     count,
-    any: sql`exists(select 1 from ${rows})`,
+    any,
     plan: projection.plan,
   };
 }
@@ -3566,15 +3740,19 @@ export function compileLiveCursor(
   for (const [prop, value] of Object.entries(orderBy)) {
     effectiveOrder[prop] = reversed ? flipOrderValue(value) : value;
   }
-  const keyset = buildKeyset(ctx, model, scope, input, effectiveOrder);
+  const distinct = query.distinct as string[] | undefined;
+  const walk = distinctWalk(ctx, model, scope, input, effectiveOrder, distinct);
+  const keyset = walk === undefined
+    ? buildKeyset(ctx, model, scope, input, effectiveOrder)
+    : undefined;
 
   const level: LevelQuery = {
     select: query.select as Rec | undefined,
     omit: query.omit as Rec | undefined,
     include: query.include as Rec | undefined,
     where: query.where as Rec | undefined,
-    orderBy: effectiveOrder,
-    distinct: query.distinct as string[] | undefined,
+    orderBy: walk === undefined ? effectiveOrder : orderBy,
+    distinct,
     withDeleted: query.withDeleted,
     onlyDeleted: query.onlyDeleted,
   };
@@ -3588,13 +3766,13 @@ export function compileLiveCursor(
   if (skip !== 0) {
     limit.offset = cursorOffset(ctx, model, query, cursor, skip);
   }
-  const window = buildLiveWindow(ctx, scope, level, limit, keyset);
+  const window = buildLiveWindow(ctx, scope, level, limit, keyset, walk);
   window.plan.internals.push(...injected);
 
   // "Rows strictly before the anchor": everything the (inclusive) forward
-  // keyset excludes. With a missing anchor row every keyset comparison is
-  // NULL on both scans — no window rows, no `outside` rows: the null-cursor
-  // state (specs/pagination.md edge cases).
+  // keyset excludes. With a missing anchor row both are empty — no window
+  // rows, no `outside` rows: the null-cursor state (specs/pagination.md
+  // edge cases).
   const probeScope = newScope(ctx, model);
   const probePreds: Fragment[] = [];
   const probeSoftDelete = visibilityPredicate(ctx, probeScope, query);
@@ -3606,16 +3784,67 @@ export function compileLiveCursor(
     ['where'],
   );
   if (probeWhere !== undefined) probePreds.push(probeWhere);
-  probePreds.push(
-    sql`not ${buildKeyset(ctx, model, probeScope, input, effectiveOrder)}`,
+  // Over a distinct read, the rows before the anchor are the deduplicated
+  // ones (B398): a group whose first row lies past the anchor has no row
+  // before it, whatever its other rows.
+  const probeWalk = distinctWalk(
+    ctx,
+    model,
+    probeScope,
+    input,
+    effectiveOrder,
+    distinct,
+    true,
   );
+  const probeOrder = probeWalk === undefined
+    ? []
+    : buildOrder(ctx, probeScope, orderBy, ['orderBy']);
+  // Before the i18n lateral is assembled: a translated key reads it.
+  const on = probeWalk === undefined ? undefined : joinFragments(
+    ctx,
+    distinct!.map((prop) => colRef(ctx, probeScope, prop)),
+    ', ',
+  );
+  if (probeWalk === undefined) {
+    probePreds.push(
+      buildKeyset(ctx, model, probeScope, input, effectiveOrder, true),
+    );
+  }
   const probeI18n = i18nLateral(ctx, probeScope);
   const probeFrom = probeI18n === undefined
     ? scopeFrom(ctx, probeScope)
     : sql`${scopeFrom(ctx, probeScope)} ${probeI18n}`;
-  const probe = sql`exists(select 1 from ${probeFrom} where ${
-    joinFragments(ctx, probePreds, ' and ')
-  })`;
+  const probeWhereSql = allOf(ctx, probePreds);
+  let probe: Fragment;
+  if (probeWalk === undefined) {
+    probe = sql`exists(select 1 from ${probeFrom} where ${probeWhereSql!})`;
+  } else {
+    const keys = joinFragments(
+      ctx,
+      [
+        ...probeOrder.map((item, index) =>
+          sql`${item.expr} as ${ident(sql, `__o${index}`)}`
+        ),
+        ...compareProjection(ctx, probeOrder),
+      ],
+      ', ',
+    );
+    const ordered = joinFragments(
+      ctx,
+      [
+        on!,
+        ...probeOrder.map((item) =>
+          sql`${item.expr} ${sql.unsafe(orderSuffix(item))}`
+        ),
+      ],
+      ', ',
+    );
+    const where = probeWhereSql === undefined
+      ? sql``
+      : sql` where ${probeWhereSql}`;
+    probe =
+      sql`exists(select 1 from (select distinct on (${on!}) ${keys} from ${probeFrom}${where} order by ${ordered}) as d where ${probeWalk.keyset})`;
+  }
 
   const statement = liveWindowStatement(ctx, window, [
     sql`${window.any} as qne`,
