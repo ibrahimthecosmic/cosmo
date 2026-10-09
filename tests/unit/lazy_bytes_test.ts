@@ -208,8 +208,12 @@ class Sink extends EventEmitter {
   lines: string[] = [];
   ended = false;
   destroyed: Error | undefined;
-  constructor(readonly room: number, readonly failAt?: number) {
+  readonly room: number;
+  readonly failAt: number | undefined;
+  constructor(room: number, failAt?: number) {
     super();
+    this.room = room;
+    this.failAt = failAt;
   }
   write(line: string): boolean {
     this.lines.push(line);

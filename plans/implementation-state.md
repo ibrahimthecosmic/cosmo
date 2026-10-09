@@ -45,28 +45,25 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing. The twenty-third round (randomized aggregates and concurrency,
-injection fuzz, DDL under a warm app, sharing the database, a year compressed,
-an agent writing the app, the suite mutated; B379–B394) merged on `main`
-2026-10-08, after the twenty-second (B365–B378), the twenty-first (B353–B363),
-B364, the twentieth (B340–B352), the nineteenth (B328–B339), the eighteenth
-(B318–B327) and B316/B317 — all under `CHANGELOG.md`'s `Unreleased`. It moved
-the driver pin to fork **v3.8.17** (v3.8.16 for B379/B380/B387, then v3.8.17 for
-B382; both tagged and pushed). `os-smoke.yml` (B352: the unit suite and a CLI
-smoke on macOS and Windows) first runs when `main` reaches GitHub — check its
-jobs then. The release waits: the user's call (2026-10-07) is to accumulate a
-few more assessment rounds before cutting v0.17.0. When it is cut it ships a
-format 4 artifact and cache version 3 (its upgrading note says to re-run `pull`
-then `generate`), and the examples' re-pin must regenerate them with it (and
-moves their lockfiles to fork v3.8.17). The 1.0 exit rule discussed with the
-user: release after two rounds in a row whose findings could all ship as a 1.x
-patch or minor — rounds 18 to 23 could not (round 23 refuses input accepted
-before and reclassifies pass-through errors, B384/B385/B388/B389/B392/B393).
-`main` calls itself `0.17.0-dev` (B363). The twenty-fourth round (randomized
-nested reads, one huge value, randomized schema evolution; B395–B402) is filed
-and decided in `plans/backlog.md` (build order in its section intro), and B403
-(`LazyBytes`, a streamed `bytea` handle) is decided, to build after it on its
-own branch.
+Nothing. The twenty-fourth round (randomized nested reads, one huge value,
+randomized schema evolution; B395–B402) and B403 (`LazyBytes`, a `bytea` read as
+a streamed handle, `specs/lazy-bytes.md`) merged on `main` 2026-10-09, after the
+twenty-third (B379–B394), the twenty-second (B365–B378), the twenty-first
+(B353–B363), B364, the twentieth (B340–B352), the nineteenth (B328–B339), the
+eighteenth (B318–B327) and B316/B317 — all under `CHANGELOG.md`'s `Unreleased`.
+The driver pin is fork **v3.8.17** (round 23; nothing since needed the fork).
+`os-smoke.yml` (B352: the unit suite and a CLI smoke on macOS and Windows) first
+runs when `main` reaches GitHub — check its jobs then. The release waits: the
+user's call (2026-10-07) is to accumulate a few more assessment rounds before
+cutting v0.17.0. When it is cut it ships a format 4 artifact and cache version 3
+(its upgrading note says to re-run `pull` then `generate`), and the examples'
+re-pin must regenerate them with it (and moves their lockfiles to fork v3.8.17).
+The 1.0 exit rule discussed with the user: release after two rounds in a row
+whose findings could all ship as a 1.x patch or minor — rounds 18 to 24 could
+not (round 24 adds a read error where values came back wrong, B396, and
+reclassifies a pass-through error, B399). `main` calls itself `0.17.0-dev`
+(B363). The backlog is empty: the next session runs the twenty-fifth assessment
+round.
 
 Before 1.0, confirm the policy lines `docs/compatibility.md` states on the
 user's behalf (a support window narrows only in a major; derived names stick to
