@@ -90,7 +90,7 @@ the key it always did; `pull` says which name it held and what the schema alone
 would have called it:
 
 ```
-relation ShipmentsBase.Warehouse (belongsTo → WarehousesBase on (warehouseId)) keeps its name, as the last pull named it — derived from this schema alone it would be WarehouseRef
+relation ShipmentsBase.Warehouse (belongsTo → WarehousesBase on (warehouseId)) keeps its name, as the last pull named it — derived from this schema alone it would be WarehouseRef. Names stick to the committed introspection cache (docs/schema-workflow/cosmo-pull.md)
 ```
 
 Keep `models.base.meta.json` under version control: without it, `pull` names by

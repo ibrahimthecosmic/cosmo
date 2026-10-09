@@ -45,37 +45,34 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-The twenty-seventh round (agents as the users, context economy, going public;
-B424–B433) is decided and **mid-build on branch `round27`** (decided order in
-its `plans/backlog.md` section). Built and committed: B424 (cursor tokens),
-B425, B428 (GitHub runners), B429 (Apache-2.0 + 0BSD snippets), B427 (guides
-split into ≤12 KB parts, `docs/agents.md`, the project snippet, budget test),
-B426 + B432 (docs ship; messages cite guide parts, never specs or B-numbers;
-`message_refs_test`), most of B430. Left: B430's pins (types and runtime) and
-the `as const` note in `typing/`, B431 (per-command `--help`), B433 (front
-doors), the CHANGELOG lines for B426/B427/B430–B433, re-measuring the four agent
-tasks, the full gate, then archive and merge. Both repositories go public with
-1.0 (decided 2026-10-09). The twenty-sixth round (the 1.0 surface swept again,
-formats that must last through 1.x, the upgrade to 1.0 executed, defaults and
-config fuzzed; B413–B423), the last before 1.0, merged on `main` 2026-10-09,
-after the twenty-fifth (B404–B412), the twenty-fourth (B395–B402) and B403
-(`LazyBytes`, `specs/lazy-bytes.md`), the twenty-third (B379–B394), the
-twenty-second (B365–B378), the twenty-first (B353–B363), B364, the twentieth
-(B340–B352), the nineteenth (B328–B339), the eighteenth (B318–B327) and
-B316/B317 — all under `CHANGELOG.md`'s `Unreleased`. The driver pin is fork
-**v3.8.18**.
+Nothing is on a branch. The twenty-seventh round (agents as the users, context
+economy, going public; B424–B433) merged on `main` 2026-10-09: cursor tokens,
+the guides split into parts that ship in the package with `docs/agents.md` as
+the map, messages citing those parts, one help page per command, GitHub's
+runners, Apache-2.0 (0BSD snippets), `SECURITY.md` / `CONTRIBUTING.md`. The four
+agent tasks re-measured at 82k / 78k / 82k / 86k tokens (was 86k / 95k / 89k /
+113k; −31% above a no-op agent's 50.6k). What they still looked for is B434,
+open. Both repositories go public with 1.0 (decided 2026-10-09); the fork's
+README header is committed there (b886b73), unpushed. The twenty-sixth round
+(the 1.0 surface swept again, formats that must last through 1.x, the upgrade to
+1.0 executed, defaults and config fuzzed; B413–B423), the last before 1.0,
+merged on `main` 2026-10-09, after the twenty-fifth (B404–B412), the
+twenty-fourth (B395–B402) and B403 (`LazyBytes`, `specs/lazy-bytes.md`), the
+twenty-third (B379–B394), the twenty-second (B365–B378), the twenty-first
+(B353–B363), B364, the twentieth (B340–B352), the nineteenth (B328–B339), the
+eighteenth (B318–B327) and B316/B317 — all under `CHANGELOG.md`'s `Unreleased`.
+The driver pin is fork **v3.8.18**.
 
-**Next: build round 27, then cut 1.0.0** by the ritual below, straight from
-`0.17.0-dev` with no v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule
-is retired). Ask before pushing: the user's call on 2026-10-09 was no push yet,
-and `main` has not reached GitHub since. When it does, `os-smoke.yml` (B352)
-first runs; macOS and Windows are outside the 1.0 promise (B421) and may be
-covered in a later minor. The release ships a format 4 artifact and cache
-version 3 (its upgrading note says to re-run `pull` then `generate`); the
-examples' re-pin must regenerate them with it and move their lockfiles to fork
-v3.8.18. The bump goes to `1.1.0-dev` after 1.0.0. One gap left open by the
-round: the compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs
-`v2.x`).
+**Next: cut 1.0.0** by the ritual below, straight from `0.17.0-dev` with no
+v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule is retired). Ask
+before pushing: the user's call on 2026-10-09 was no push yet, and `main` has
+not reached GitHub since. When it does, `os-smoke.yml` (B352) first runs; macOS
+and Windows are outside the 1.0 promise (B421) and may be covered in a later
+minor. The release ships a format 4 artifact and cache version 3 (its upgrading
+note says to re-run `pull` then `generate`); the examples' re-pin must
+regenerate them with it and move their lockfiles to fork v3.8.18. The bump goes
+to `1.1.0-dev` after 1.0.0. One gap left open by the round: the compatibility
+page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Cutting a release
 

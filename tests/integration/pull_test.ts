@@ -252,7 +252,7 @@ export type Models = { profiles: ModelEntry<Profiles> };
       assert(again.code === 0, `re-pull failed: ${again.err}`);
       assertContains(
         again.err,
-        'cosmo pull: relation UsersBase.Profiles (hasOne → ProfilesBase on (id)) keeps its name, as the last pull named it — derived from this schema alone it would be Profile. Names stick to the committed introspection cache (B318)',
+        'cosmo pull: relation UsersBase.Profiles (hasOne → ProfilesBase on (id)) keeps its name, as the last pull named it — derived from this schema alone it would be Profile. Names stick to the committed introspection cache (docs/schema-workflow/cosmo-pull.md)',
       );
       assertContains(
         readFileSync(base, 'utf8'),
@@ -1042,7 +1042,7 @@ test('pull: names under an additive schema change (B318, B323)', async (t) => {
         );
         assertContains(
           again.err,
-          'cosmo pull: relation ShipmentsBase.WarehouseRef (belongsTo → WarehousesBase on (warehouseCode)) is new — derived from this schema alone it would be Warehouse, which ShipmentsBase.Warehouse keeps, as the last pull named it (B318)',
+          'cosmo pull: relation ShipmentsBase.WarehouseRef (belongsTo → WarehousesBase on (warehouseCode)) is new — derived from this schema alone it would be Warehouse, which ShipmentsBase.Warehouse keeps, as the last pull named it (docs/schema-workflow/cosmo-pull.md)',
         );
       });
 
