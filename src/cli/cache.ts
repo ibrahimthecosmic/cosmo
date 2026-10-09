@@ -23,6 +23,8 @@ export interface CacheColumn {
   dims?: number;
   /** Under a nondeterministic collation (backlog B106). */
   nondeterministic?: boolean;
+  /** A `bytea` column's `attstorage` (B403, specs/lazy-bytes.md). */
+  storage?: string;
   /** `pull` tagged it `Tenant<…>` (specs/tenant-scopes.md): `generate`
    * refuses an entry that re-declares it without the tag. */
   tenant?: boolean;

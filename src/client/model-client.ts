@@ -8,7 +8,7 @@
 // (specs/observability.md).
 import type { Fragment, Sql } from 'postgres';
 import { refuseOuterScope } from './callback-scope.ts';
-import type { RuntimeModel } from './schema.ts';
+import { columnOf, type RuntimeModel } from './schema.ts';
 import type { RowStream } from '../types/results.ts';
 import {
   compileCount,
@@ -20,9 +20,16 @@ import {
 } from './compile.ts';
 import { compileAggregate, compileGroupBy } from './agg.ts';
 import { decodeRows, type RowPlan, runCustoms } from './decode.ts';
+import {
+  type ByteSource,
+  type BytesReader,
+  copyBytes,
+  isByteSource,
+} from './lazy-bytes.ts';
 import { queryPromise } from './query-promise.ts';
 import {
   anySignal,
+  bytesReader,
   type ClientCore,
   ctxFor,
   type Ended,
@@ -52,10 +59,14 @@ import type { TableReg } from './matcher.ts';
 import {
   closedOption,
   type Ctx,
+  joinFragments,
   nearestName,
   showValue,
+  tableRef,
   userFragment,
 } from './context.ts';
+import { columnValue } from './where.ts';
+import { ident } from './names.ts';
 import {
   compileCreate,
   compileCreateMany,
@@ -94,6 +105,21 @@ export type { ClientCore };
 /** Rows per cursor fetch when `stream: true` (specs/streaming-reads.md). */
 const DEFAULT_CHUNK = 100;
 
+/** Names the temporary table of each streamed `LazyBytes` write. */
+let lazyWrites = 0;
+
+/** A write's byte sources for `LazyBytes` columns, by property
+ * (specs/lazy-bytes.md "Writes"). */
+function byteSources(
+  model: RuntimeModel,
+  data: Rec,
+): [string, ByteSource][] {
+  return Object.entries(data).filter((entry): entry is [
+    string,
+    ByteSource,
+  ] => model.meta.columns[entry[0]]?.lazy === true && isByteSource(entry[1]));
+}
+
 /** The most `createMany` rows a statement compiles through the statement
  * cache with (B245). */
 export const UNCACHED_ROWS = 1_000;
@@ -114,10 +140,11 @@ async function fetchRows(
   statement: Fragment,
   plan: RowPlan,
   signal: AbortSignal | undefined,
+  reader: BytesReader,
   remap?: (raised: unknown) => Error | undefined,
 ): Promise<Rec[]> {
   const raw = await runStatement<Rec[]>(core, op, statement, signal, remap);
-  const rows = decodeRows(plan, raw);
+  const rows = decodeRows(plan, raw, false, reader);
   await runCustoms(plan, rows);
   return rows;
 }
@@ -128,8 +155,12 @@ async function fetchRows(
  * cached row set has other readers: object carriers are cloned so no
  * caller can reach into another's result, exactly as a shared refresh does
  * (specs/subscription-index.md). */
-async function shapeRows(raw: Rec[], plan: RowPlan): Promise<Rec[]> {
-  const rows = decodeRows(plan, raw, true);
+async function shapeRows(
+  raw: Rec[],
+  plan: RowPlan,
+  reader: BytesReader,
+): Promise<Rec[]> {
+  const rows = decodeRows(plan, raw, true, reader);
   await runCustoms(plan, rows);
   return rows;
 }
@@ -806,6 +837,13 @@ export function buildModelClient(
    * router picks a replica, and a connection-level failure there parks that
    * node and retries the read once on the primary. `run` receives the node's
    * connection (undefined for the primary) and the `Op` naming it. */
+  /** The reader a read's handles bind to (specs/lazy-bytes.md): the node
+   * the read ran on — a replica's, or the scope's own — but never a batch
+   * transaction's connection (`batch`), which is back in the pool by the
+   * time the caller holds the rows. */
+  const readerFor = (batch: Sql | undefined, target: Sql | undefined) =>
+    bytesReader(core, batch === undefined ? target : undefined);
+
   const routed = async <R>(
     verb: string,
     scope: Sql | undefined,
@@ -922,6 +960,135 @@ export function buildModelClient(
       () => sqlOf(mutation(verb, query, undefined, compile, core.selfWrite)),
       signalOf(query),
     );
+  };
+
+  /** A `create` / `update` streaming bytes into `LazyBytes` columns
+   * (specs/lazy-bytes.md "Writes"), in one transaction — the caller's, or
+   * one of its own: the row is written without them (only its key read
+   * back), each source is COPYed into a temporary table and set with one
+   * UPDATE, and the row is read back with the call's projection. Never run
+   * twice: a source is consumed once, so a stale plan or a lost race is the
+   * caller's to retry. */
+  const streamedWrite = (
+    verb: 'create' | 'update',
+    query: Rec,
+    streams: [string, ByteSource][],
+  ) => {
+    liveUniqueGuard(model, verb, query);
+    const rest: Rec = { ...(query.data as Rec) };
+    // A created row holds an empty value until its bytes are set — the
+    // column may be NOT NULL; an updated one keeps its own meanwhile.
+    for (const [prop] of streams) {
+      if (verb === 'create') rest[prop] = new Uint8Array(0);
+      else delete rest[prop];
+    }
+    const keys: Rec = {};
+    for (const key of model.meta.primaryKey) keys[key] = true;
+    const { include: _include, omit: _omit, ...plain } = query;
+    const base: Rec = { ...plain, data: rest, select: keys };
+    const compile = (ctx: Ctx) =>
+      verb === 'create'
+        ? compileCreate(ctx, model, base)
+        : compileUpdate(ctx, model, base);
+    return queryPromise(
+      async (sql?: Sql, adopted?: SelfWriteContext, signal?: AbortSignal) => {
+        const selfWrite = sql === undefined ? core.selfWrite : adopted;
+        const body = async (on: Sql) => {
+          const written = await executeSingular(
+            core,
+            op(verb, base),
+            mutation(verb, base, on, compile, selfWrite),
+            base.ifVersion as number | undefined,
+            signal,
+          );
+          if (written.row === null) {
+            notFound(core.schema, model, verb, typeof core.tenant === 'object');
+          }
+          const where: Rec = {};
+          for (const key of model.meta.primaryKey) {
+            where[key] = written.row[key];
+          }
+          const ctx = ctxFor(core, base, on);
+          for (const [prop, source] of streams) {
+            await setBytes(ctx, on, verb, prop, source, where, signal);
+          }
+          const read: Rec = {
+            select: query.select,
+            include: query.include,
+            omit: query.omit,
+            where,
+            withDeleted: true,
+            $scope: query.$scope,
+          };
+          const back = compileFindOne(ctxFor(core, read, on), model, read);
+          const rows = await fetchRows(
+            core,
+            op(verb),
+            back.statement,
+            back.plan,
+            signal,
+            // A batch's connection is back in the pool when the caller
+            // reads; a callback's scope is its own core.
+            bytesReader(core),
+          );
+          return { row: rows[0], images: written.images };
+        };
+        const result = sql !== undefined || core.transaction === true
+          ? await body(sql ?? core.sql)
+          : await (core.sql.begin((tx) =>
+            body(tx as unknown as Sql)
+          ) as Promise<Awaited<ReturnType<typeof body>>>).catch((error) => {
+            throw mapError(core.schema, error);
+          });
+        selfWrite?.push(result.images);
+        return result.row;
+      },
+      () => sqlOf(mutation(verb, base, undefined, compile, core.selfWrite)),
+      signalOf(query),
+    );
+  };
+
+  /** One streamed column's bytes: COPYed into a temporary table, one row
+   * per chunk, then set in one UPDATE of the row `where` names. The table
+   * is dropped after, and on commit should a failure leave it. */
+  const setBytes = async (
+    ctx: Ctx,
+    on: Sql,
+    verb: string,
+    prop: string,
+    source: ByteSource,
+    where: Rec,
+    signal: AbortSignal | undefined,
+  ) => {
+    const temp = `cosmo_lazy_${++lazyWrites}`;
+    const table = ident(on, temp);
+    await runStatement(
+      core,
+      op(verb),
+      on`create temp table ${table} (n int not null, b bytea not null) on commit drop`,
+      signal,
+    );
+    try {
+      await copyBytes(on, temp, source, `${model.key}.${verb}: data.${prop}`);
+    } catch (error) {
+      throw mapError(core.schema, error, op(verb));
+    }
+    const match = model.meta.primaryKey.map((key) =>
+      on`${ident(on, columnOf(model, key).column)} = ${
+        columnValue(ctx, model, key, where[key], ['where', key])
+      }`
+    );
+    await runStatement(
+      core,
+      op(verb),
+      on`update ${tableRef(ctx, model.meta.schema, model.meta.table)} set ${
+        ident(on, columnOf(model, prop).column)
+      } = (select coalesce(string_agg(b, ''::bytea order by n), ''::bytea) from ${table}) where ${
+        joinFragments(ctx, match, ' and ')
+      }`,
+      signal,
+    );
+    await runStatement(core, op(verb), on`drop table ${table}`, signal);
   };
 
   const bulk = (
@@ -1065,6 +1232,7 @@ export function buildModelClient(
         chunk,
         signalOf(query),
         remap?.(read),
+        sql,
       );
     };
     /** A routed walk (specs/read-replicas.md "Failover"): a replica that
@@ -1165,7 +1333,9 @@ export function buildModelClient(
             sql,
             (ctx) => compileFindOne(ctx, model, query),
             (raw, read) =>
-              shapeRows(raw, read.plan).then((rows) => rows[0] ?? null),
+              shapeRows(raw, read.plan, bytesReader(core)).then((rows) =>
+                rows[0] ?? null
+              ),
             signal,
           ) ??
             routed('findOne', sql, async (target, on) => {
@@ -1176,6 +1346,7 @@ export function buildModelClient(
                 read.statement,
                 read.plan,
                 signal,
+                readerFor(sql, target),
               );
               return rows[0] ?? null;
             }),
@@ -1232,7 +1403,7 @@ export function buildModelClient(
             sql,
             (ctx) => compileFindMany(ctx, model, query),
             async (raw, read) => {
-              const rows = await shapeRows(raw, read.plan);
+              const rows = await shapeRows(raw, read.plan, bytesReader(core));
               if (read.reversed) rows.reverse();
               return rows;
             },
@@ -1246,6 +1417,7 @@ export function buildModelClient(
                 read.statement,
                 read.plan,
                 signal,
+                readerFor(sql, target),
               );
               if (read.reversed) rows.reverse();
               return rows;
@@ -1299,6 +1471,7 @@ export function buildModelClient(
               read.statement,
               read.plan,
               signal,
+              readerFor(sql, target),
               remap(read),
             );
           }),
@@ -1419,6 +1592,8 @@ export function buildModelClient(
 
     create: (raw: Rec) => {
       const query = scoped(intake(model, 'create', raw));
+      const streams = byteSources(model, query.data as Rec);
+      if (streams.length > 0) return streamedWrite('create', query, streams);
       return singular(
         'create',
         (ctx) => compileCreate(ctx, model, query),
@@ -1427,6 +1602,8 @@ export function buildModelClient(
     },
     update: (raw: Rec) => {
       const query = scoped(intake(model, 'update', raw));
+      const streams = byteSources(model, query.data as Rec);
+      if (streams.length > 0) return streamedWrite('update', query, streams);
       return singular(
         'update',
         (ctx) => compileUpdate(ctx, model, query),

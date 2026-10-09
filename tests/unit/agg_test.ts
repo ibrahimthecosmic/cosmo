@@ -365,3 +365,18 @@ test('aggregates: four intake gaps a JS caller reached (B393)', () => {
     having: { _count: { _all: 3 }, _max: { id: { isNull: false } } },
   });
 });
+
+test('groupBy live: a grouped column with no decoder passes through', () => {
+  // A json column rides the JSON transport as itself: no guard, no decode
+  // (strings and booleans are guarded since B396; json is the carrier).
+  const compiled = compileGroupByLive(ctx(), model('user'), {
+    by: ['profile', 'name'],
+    _count: true,
+  });
+  const profile = { theme: 'dark' };
+  assertEq(
+    compiled.assemble({ profile, name: 'ann', __a0: 2 }),
+    { _count: 2, profile, name: 'ann' },
+    'json as it arrived, the string guarded',
+  );
+});

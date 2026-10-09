@@ -90,6 +90,12 @@ export type DecimalTag = { __decimal: true };
 export type UuidTag = { __uuid: true };
 /** @internal */
 export type BytesTag = { __bytes: true };
+// Lazy bytes (specs/lazy-bytes.md): a `bytea` column a read carries as a
+// `BytesHandle` — its size, and its bytes streamed on demand — in place of
+// the value. Its own family: filters take `isNull` alone, and no order,
+// distinct, group or aggregate reads it.
+/** @internal */
+export type LazyBytesTag = { __lazyBytes: true };
 /** @internal */
 export type IntervalTag = { __interval: true };
 /** @internal */
@@ -330,6 +336,7 @@ export type Tag =
   | DecimalTag
   | UuidTag
   | BytesTag
+  | LazyBytesTag
   | IntervalTag
   | TimeTag
   | EnumTag
@@ -454,6 +461,36 @@ export type CustomSql<Type, Args = never> = Tagged<Type, CustomSqlTag<Args>>;
 export type Decimal = string & DecimalTag;
 export type UUID = string & UuidTag;
 export type Bytes = Uint8Array & BytesTag;
+
+/** A `LazyBytes` column's value as a read carries it (specs/lazy-bytes.md):
+ * the size, from the read, and the bytes, read in chunks on demand — one
+ * statement each, pinned to the row version the read saw. */
+export interface BytesHandle {
+  /** The value's length in bytes. */
+  readonly size: number;
+  /** The bytes, pulled a chunk at a time (`chunk`, default 1 MiB). */
+  stream(options?: { chunk?: number }): ReadableStream<Uint8Array>;
+  /** Bytes `[start, end)`, clamped to the value. */
+  slice(start: number, end?: number): Promise<Uint8Array>;
+  /** The whole value. */
+  bytes(): Promise<Uint8Array>;
+  /** Throws: a handle is not data — read its bytes, or leave the column out
+   * of the `select`. */
+  toJSON(): never;
+}
+
+/** A `bytea` column read as a `BytesHandle` (specs/lazy-bytes.md). The
+ * stored type stays `Bytes` — an entry re-declares a pulled `bytea` column
+ * with it, as `Hidden` or `Codec` do — and the read carrier is the handle,
+ * the way a codec column reads as its carrier. */
+export type LazyBytes = Bytes & LazyBytesTag;
+
+/** What a write takes for a `LazyBytes` column: the bytes, or a source of
+ * them that `create` and `update` stream in. */
+export type LazyBytesWrite =
+  | Uint8Array
+  | ReadableStream<Uint8Array>
+  | AsyncIterable<Uint8Array>;
 export type Interval = string & IntervalTag;
 export type Time = string & TimeTag;
 // Native enum column (specs/enums.md) over a TS string enum or literal union;
@@ -628,6 +665,7 @@ export type Scalar =
   | JsonScalar
   | Date
   | Bytes
+  | LazyBytesTag
   | GeometryTag
   | GeographyTag
   | RangeTag
@@ -789,6 +827,14 @@ export type GeneratedKey<Model> = {
     : never;
 }[keyof Model];
 
+// Lazy bytes (specs/lazy-bytes.md): `NonNullable` rescue, as for every tag
+// a nullable column carries.
+/** @internal */
+export type LazyBytesKey<Model> = {
+  [Key in keyof Model]: NonNullable<Model[Key]> extends LazyBytesTag ? Key
+    : never;
+}[keyof Model];
+
 // Hidden columns (specs/hidden-columns.md): subtracted from the default row
 // shape, nothing else. `NonNullable` rescue as usual — a nullable hidden
 // column is still hidden.
@@ -891,6 +937,8 @@ export type Unwrap<Wrapped, Till = never> = [Wrapped] extends [Till] ? Wrapped
   // A codec column reads as its carrier (B358), whatever it is stored as —
   // before the document-null branch, since a Json column can be a codec's.
     ? _Wrapped extends CodecTag<string, infer C> ? C
+      // A LazyBytes column reads as its handle (specs/lazy-bytes.md).
+    : _Wrapped extends LazyBytesTag ? BytesHandle
       // A Json shape's document `null` (B360): read as `null`.
     : _Wrapped extends JsonNullTag ? null
     : _Wrapped extends BelongsToTag<infer Ref> ? Ref
@@ -973,6 +1021,7 @@ export type JsonDocument<Shape> = Shape extends unknown
  * `JsonDocument`.
  * @internal */
 export type WriteValue<T> = T extends CodecTag ? Unwrap<T>
+  : T extends LazyBytesTag ? LazyBytesWrite
   : T extends JsonNullTag ? typeof JsonNull
   : T extends JsonTag ? JsonDocument<Unwrap<T>>
   : Unwrap<T>;

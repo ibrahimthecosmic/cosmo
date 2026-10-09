@@ -69,6 +69,10 @@ export type ColumnMeta = {
   /** Declared `Hidden<T>` (specs/hidden-columns.md): out of every default
    * projection; an explicit `select` still reaches it. */
   hidden?: boolean;
+  /** Declared `LazyBytes` (specs/lazy-bytes.md, B403): a `bytea` column a
+   * read carries as a `BytesHandle` — a descriptor (size, `xmin`, the
+   * primary key) in place of the value. `decode` stays `bytes`. */
+  lazy?: true;
   /** Declared `Codec<Name, …>` (specs/extensible-scalars.md "Codec", B358):
    * the `codecs` entry of `createClient` that reads and writes the column.
    * `decode` stays the stored form's family. */

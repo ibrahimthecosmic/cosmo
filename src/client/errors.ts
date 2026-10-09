@@ -181,6 +181,24 @@ export class NotFoundError extends CosmoError {
   }
 }
 
+/** A `BytesHandle`'s row moved since the read that made it
+ * (specs/lazy-bytes.md, B403): updated — any column, `xmin` cannot tell
+ * them apart — or deleted. Each chunk is pinned to the row version the read
+ * saw, so a stream never mixes two values; read the row again. */
+export class BytesChangedError extends CosmoError {
+  override name = 'BytesChangedError';
+  readonly model: string;
+  readonly prop: string;
+  constructor(options: { model: string; prop: string; message?: string }) {
+    super({
+      message: options.message ??
+        `cosmo: ${options.model}.${options.prop}: the row changed since it was read — it was updated or deleted, so its bytes are not the ones this handle describes; read the row again`,
+    });
+    this.model = options.model;
+    this.prop = options.prop;
+  }
+}
+
 /** `ifVersion` named a version the row no longer has
  * (specs/timestamps-versions.md): the row exists, another writer moved it
  * on. A CosmoError, not a DatabaseError — no statement failed — and not

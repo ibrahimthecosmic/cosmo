@@ -6,6 +6,7 @@
 import type { ColumnMeta, DecodeFamily } from '../types/metadata.ts';
 import { CosmoError, SchemaDriftError } from './errors.ts';
 import { lookup } from './lookup.ts';
+import { type BytesReader, readingWith } from './lazy-bytes.ts';
 
 export type Transport = 'native' | 'json';
 
@@ -683,9 +684,13 @@ export function decodeRows(
   plan: RowPlan,
   rows: readonly Record<string, unknown>[],
   copy = false,
+  reader?: BytesReader,
 ): Record<string, unknown>[] {
   checkCarriers(plan, rows);
-  return rows.map((row) => decodeRow(plan, row, copy));
+  return readingWith(
+    reader,
+    () => rows.map((row) => decodeRow(plan, row, copy)),
+  );
 }
 
 /** What a JSON-transported value was, for a read-drift message. */

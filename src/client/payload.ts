@@ -5,6 +5,7 @@
 // `param` with its path in the query (specs/statement-cache.md); a column
 // reference (specs/column-refs.md "Writes") compiles to the column it names
 // instead, read off the written row.
+import { isByteSource } from './lazy-bytes.ts';
 import type { Fragment } from 'postgres';
 import type { ColumnMeta } from '../types/metadata.ts';
 import {
@@ -364,6 +365,16 @@ function checkShape(
     encoding?.plain === true && typeof value === 'object' &&
     !(value instanceof Date) && !(value instanceof Uint8Array)
   ) {
+    // A LazyBytes column streams in from a top-level create or update only
+    // (specs/lazy-bytes.md "Writes"): here, the refusal says so.
+    if (column.lazy === true && isByteSource(value)) {
+      throw new CosmoError({
+        reason: 'invalid-query',
+        message: `cosmo: \`${
+          showPath(at)
+        }\`: a stream of bytes is taken by a top-level create or update only — pass a Uint8Array here (specs/lazy-bytes.md)`,
+      });
+    }
     throw new CosmoError({
       reason: 'invalid-query',
       message: `cosmo: \`${

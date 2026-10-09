@@ -17,7 +17,14 @@ import { outsideCallback } from './callback-scope.ts';
 import { captureContext } from '../runtime/async-context.ts';
 import { CosmoError } from './errors.ts';
 import { columnOf, type RuntimeModel } from './schema.ts';
-import { type ClientCore, ctxFor, type Op, runStatement } from './execute.ts';
+import {
+  bytesReader,
+  type ClientCore,
+  ctxFor,
+  type Op,
+  runStatement,
+} from './execute.ts';
+import { readingWith } from './lazy-bytes.ts';
 import type { ReplicaNode } from './replicas.ts';
 import type { Fragment, Sql } from 'postgres';
 import { type Ctx, showValue } from './context.ts';
@@ -1245,7 +1252,10 @@ class FindOneLive extends BaseLive {
       footprint: compiled.footprint,
       pure: !hasCustoms(compiled.plan),
       finish: async (raw, copy) => {
-        const row = decodeRow(compiled.plan, raw[0], copy);
+        const row = readingWith(
+          bytesReader(this.live.core),
+          () => decodeRow(compiled.plan, raw[0], copy),
+        );
         this.captureKeys(row.data as Rec[]);
         await runCustoms(compiled.plan, [row]);
         return (row.data as Rec[])[0] ?? null;
@@ -1472,7 +1482,10 @@ class ListLive extends PaginatedLive {
       footprint: compiled.footprint,
       pure: !hasCustoms(compiled.plan),
       finish: async (raw, copy) => {
-        const row = decodeRow(compiled.plan, raw[0], copy);
+        const row = readingWith(
+          bytesReader(this.live.core),
+          () => decodeRow(compiled.plan, raw[0], copy),
+        );
         this.captureKeys(row.data as Rec[]);
         await runCustoms(compiled.plan, [row]);
         // A slim refresh carries no total: the marks behind it proved the
@@ -1552,7 +1565,10 @@ class UncountedListLive extends ListLive {
       footprint: compiled.footprint,
       pure: !hasCustoms(compiled.plan),
       finish: async (raw, copy) => {
-        const row = decodeRow(compiled.plan, raw[0], copy);
+        const row = readingWith(
+          bytesReader(this.live.core),
+          () => decodeRow(compiled.plan, raw[0], copy),
+        );
         const all = row.data as Rec[];
         const rows = pageRows(all);
         this.more = rows.length < all.length;
@@ -1701,7 +1717,10 @@ class CursorLive extends BaseLive {
       footprint: compiled.footprint,
       pure: !hasCustoms(compiled.plan),
       finish: async (raw, copy) => {
-        const row = decodeRow(compiled.plan, raw[0], copy);
+        const row = readingWith(
+          bytesReader(this.live.core),
+          () => decodeRow(compiled.plan, raw[0], copy),
+        );
         let rows = row.data as Rec[];
         const peek = rows.length > compiled.fetch;
         if (peek) rows = rows.slice(0, compiled.fetch);

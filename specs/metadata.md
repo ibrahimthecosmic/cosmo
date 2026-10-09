@@ -214,9 +214,11 @@ passed this gate.
   `nullable`, `auto` (DB-supplied: serial/identity/default — excluded from
   create requirements), `generated` (stored generated column — never in
   payloads), `hidden` (declared `Hidden<T>` — out of every default projection,
-  `hidden-columns.md`), plus per-family extras: `srid` for geo columns, `dims`
-  for `vector(n)` columns (`extensible-scalars.md`), `members` reference for
-  enums, `weights`/`sources` for tsvector.
+  `hidden-columns.md`), `lazy` (declared `LazyBytes` on a `bytea` column — read
+  as a descriptor and decoded into a `BytesHandle`, `lazy-bytes.md`), plus
+  per-family extras: `srid` for geo columns, `dims` for `vector(n)` columns
+  (`extensible-scalars.md`), `members` reference for enums, `weights`/`sources`
+  for tsvector.
 - **Keys**: `primaryKey` (ordered column list), `uniques` (labeled groups — the
   `Unique<T, Group>` labels; single-column uniques are singleton groups),
   `liveUniques` (the labels the database holds unique among live rows only — a

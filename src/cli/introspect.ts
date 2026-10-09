@@ -27,6 +27,10 @@ export interface IntrospectedColumn {
   /** The schema of the type's own `=` operator, when that is not
    * `pg_catalog` (an extension type's: citext, ltree). */
   eqSchema?: string;
+  /** A `bytea` column's `attstorage` (`p`, `e`, `m`, `x`): `generate` warns
+   * for a `LazyBytes` one not stored `e`xternal, where every chunk read
+   * decompresses the value's prefix (specs/lazy-bytes.md). */
+  storage?: string;
 }
 
 export interface IntrospectedUnique {
@@ -266,7 +270,10 @@ export async function introspectTables(sql: Sql): Promise<IntrospectedTable[]> {
                        CASE WHEN coll.collisdeterministic = false THEN true END,
                      -- int[][] as written in the DDL (B376): format_type
                      -- spells every dimensionality as one [].
-                     'dims', CASE WHEN a.attndims > 1 THEN a.attndims END
+                     'dims', CASE WHEN a.attndims > 1 THEN a.attndims END,
+                     -- A bytea column's storage, for LazyBytes (B403).
+                     'storage', CASE WHEN a.atttypid = 'bytea'::regtype
+                       THEN a.attstorage::text END
                    )::jsonb
                  )::json
                  ORDER BY a.attnum

@@ -396,6 +396,15 @@ function validateShape(modelKey: string, meta: ModelMeta): void {
       COLUMN_MEMBERS,
       props,
     );
+    // A handle reads its row back by primary key (specs/lazy-bytes.md).
+    if (
+      column.lazy === true &&
+      (column.decode !== 'bytes' || meta.primaryKey.length === 0)
+    ) {
+      fail(
+        `${modelKey}.${prop} is lazy, which needs a bytes column of a model with a primary key`,
+      );
+    }
   }
   for (const [prop, relation] of Object.entries(meta.relations)) {
     const path = `${modelKey}.${prop}`;

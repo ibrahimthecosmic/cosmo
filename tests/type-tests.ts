@@ -59,6 +59,7 @@ import type {
   BelongsTo,
   BoundArgs,
   Bytes,
+  BytesHandle,
   Client,
   ClientModel,
   CosmoMetadata,
@@ -87,6 +88,7 @@ import type {
   Geography,
   Geometry,
   GeoShape,
+  GroupByKey,
   GroupByQuery,
   HasMany,
   HasOneThrough,
@@ -101,6 +103,8 @@ import type {
   JsonOperators,
   JsonPure,
   JsonShape,
+  LazyBytes,
+  LazyBytesKey,
   ModelCustomConfig,
   ModelEntry,
   Nullable,
@@ -8838,4 +8842,99 @@ _r22Live.on('delta', ({ added, changed }) => {
 _r22Live.on('data', ({ data }) => {
   // @ts-expect-error the data row is the projection
   data[0].id;
+});
+
+// ---------------- Lazy bytes (specs/lazy-bytes.md) -------------------------
+
+// A `bytea` column a read carries as a `BytesHandle`: the size, and the
+// bytes on demand. Nullable reads `BytesHandle | null`.
+interface Upload {
+  id: PKey<Auto<Numeric<number>>>;
+  name: string;
+  picture: LazyBytes;
+  thumbnail: Nullable<LazyBytes>;
+  secret: Hidden<LazyBytes>;
+}
+type UploadModels = { upload: ModelEntry<Upload> };
+declare const lazyClient: Client<UploadModels>;
+type _lb1 = Expect<
+  Eq<LazyBytesKey<Upload>, 'picture' | 'thumbnail' | 'secret'>
+>;
+type _lb2 = Expect<
+  Eq<
+    Result<Upload>,
+    {
+      id: number;
+      name: string;
+      picture: BytesHandle;
+      thumbnail: BytesHandle | null;
+    }
+  >
+>;
+type _lb3 = Expect<
+  Eq<Result<Upload, { secret: true }>, { secret: BytesHandle }>
+>;
+const _lbRow = await lazyClient.upload.findOne({ where: { id: 1 } });
+if (_lbRow !== null) {
+  const _size: number = _lbRow.picture.size;
+  const _stream: ReadableStream<Uint8Array> = _lbRow.picture.stream({
+    chunk: 65_536,
+  });
+  const _slice: Uint8Array = await _lbRow.picture.slice(0, 10);
+  const _all: Uint8Array = await _lbRow.picture.bytes();
+  // @ts-expect-error nullable: narrow first
+  void _lbRow.thumbnail.size;
+}
+// Filters: whether there is a value, nothing about it.
+void lazyClient.upload.findMany({ where: { thumbnail: { isNull: true } } });
+void lazyClient.upload.findMany({
+  // @ts-expect-error no comparison reads the value
+  where: { picture: { eq: new Uint8Array() } },
+});
+void lazyClient.upload.findMany({
+  // @ts-expect-error no plain-value shorthand either
+  where: { picture: new Uint8Array() },
+});
+// No order, distinct or group reads it.
+void lazyClient.upload.findMany({
+  // @ts-expect-error no sort
+  orderBy: { picture: 'asc' },
+});
+void lazyClient.upload.findMany({
+  // @ts-expect-error no distinct
+  distinct: ['picture'],
+});
+type _lb4 = Expect<Eq<'picture' extends GroupByKey<Upload> ? 1 : 0, 0>>;
+// Writes take the bytes, a ReadableStream or an AsyncIterable of them.
+declare const _lbStream: ReadableStream<Uint8Array>;
+async function* _lbChunks(): AsyncIterable<Uint8Array> {
+  yield new Uint8Array(1);
+}
+void lazyClient.upload.create({
+  data: {
+    name: 'a',
+    picture: new Uint8Array(3),
+    thumbnail: null,
+    secret: _lbStream,
+  },
+});
+void lazyClient.upload.update({
+  where: { id: 1 },
+  data: { picture: _lbChunks() },
+});
+void lazyClient.upload.create({
+  data: {
+    name: 'a',
+    // @ts-expect-error a string is not bytes
+    picture: 'abc',
+    secret: new Uint8Array(),
+  },
+});
+void lazyClient.upload.create({
+  data: {
+    name: 'a',
+    // @ts-expect-error not nullable
+    picture: null,
+    secret: new Uint8Array(),
+  },
 });

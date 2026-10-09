@@ -116,6 +116,12 @@ export interface Scope {
    * row reads a correlated pick of the shadow table (`shadowRead`), the
    * shadow upsert's source row the translated values its `sel` resolved. */
   shadow?: (prop: string) => Fragment;
+  /** The level reads a `LazyBytes` descriptor (specs/lazy-bytes.md), which
+   * names the row's `xmin`: a shape that reads the level's rows through a
+   * subquery (`<root>.*` carries no system column) carries it too. */
+  xmin?: true;
+  /** The scope reads a `$raw` source's rows, which carry no `xmin`. */
+  source?: true;
 }
 
 // ---------------------- values and shape (specs/statement-cache.md) --------
