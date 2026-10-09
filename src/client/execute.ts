@@ -40,7 +40,11 @@ import { scopeReaches } from './tenancy.ts';
 import { describe, type EnvOf, labelOf, type StatementCache } from './cache.ts';
 import type { ReadCache } from './read-cache.ts';
 import { type Counters, poolMetrics } from './metrics.ts';
-import { isConnectionError, type ReplicaRouter } from './replicas.ts';
+import {
+  isConnectionError,
+  refusedAtConnect,
+  type ReplicaRouter,
+} from './replicas.ts';
 import type { Verification } from './verify.ts';
 import { clearTimeout, monotonicNow, setTimeout } from '../runtime/timers.ts';
 
@@ -328,9 +332,23 @@ function connectionLost(
   // Every shape isConnectionError admits carries a string code: Node stamps
   // the errno beside the `syscall`.
   const code = String(raised.code);
+  // A server that refused the connection (B414) ran nothing: there is no
+  // transaction for a retry to re-run, and the class alone says so.
+  if (refusedAtConnect(raised)) {
+    return new ConnectionError({
+      code,
+      model: op.model,
+      verb: op.verb,
+      message:
+        `cosmo: ${op.model}.${op.verb}: the server refused the connection — ${raised.message} (SQLSTATE ${code})`,
+      cause: raised,
+      retryable: false,
+    });
+  }
   return new ConnectionError({
     code,
     model: op.model,
+    verb: op.verb,
     message: `cosmo: ${op.model}.${op.verb}: the connection failed — ${
       raised.message || code
     } (${code})${inTransaction ? ' — the transaction rolled back' : ''}`,

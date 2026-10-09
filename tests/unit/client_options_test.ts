@@ -9,6 +9,7 @@ import postgres from 'postgres';
 import { test } from '../runtime.ts';
 import { assert, assertEq, assertThrowsMessage, METADATA } from './util.ts';
 import { createClient } from '../../src/client/mod.ts';
+import { optionMembers } from '../../src/client/options.ts';
 import type { CosmoMetadata } from '../../src/types/metadata.ts';
 
 const URL = 'postgres://unit:unit@127.0.0.1:1/unit';
@@ -296,6 +297,207 @@ test('client options: every member carries the container its key means', () => {
       'cosmo: createClient: `subscribe.selfWrite` must be true or false, got "no"',
     ],
   ]);
+});
+
+test('client options: subscribe.relay is a closed key set (B413)', () => {
+  const relay = (value: unknown) => ({
+    connection: URL,
+    metadata: METADATA,
+    subscribe: { relay: value },
+  });
+  table('relay', [
+    [
+      '{ url, tokn } — connected with no token, answered 401 forever',
+      relay({ url: 'ws://relay:7433', tokn: 's' }),
+      "cosmo: createClient: unknown option 'subscribe.relay.tokn' (did you mean 'subscribe.relay.token'?)",
+    ],
+    [
+      'token: 5',
+      relay({ url: 'ws://relay:7433', token: 5 }),
+      'cosmo: createClient: `subscribe.relay.token` must be a string, got 5',
+    ],
+    [
+      "matching: 'false' — truthy, so matching was asked for",
+      relay({ url: 'ws://relay:7433', matching: 'false' }),
+      'cosmo: createClient: `subscribe.relay.matching` must be true or false, got "false"',
+    ],
+    [
+      'url: null — a raw TypeError reading .length',
+      relay({ url: null }),
+      'cosmo: createClient: `subscribe.relay.url` must be a ws:// or wss:// URL, or a list of them, got null',
+    ],
+    [
+      'url: [5]',
+      relay({ url: [5] }),
+      'cosmo: createClient: `subscribe.relay.url` must be a ws:// or wss:// URL, or a list of them',
+    ],
+    [
+      'no url',
+      relay({ token: 's' }),
+      "cosmo: createClient: `subscribe.relay.url` is required — the relay's ws:// or wss:// URL",
+    ],
+  ]);
+});
+
+test('client options: custom and scalars name what the artifact has (B413)', () => {
+  const meta = doctored((artifact) => {
+    const columns = artifact.models.user.columns;
+    columns.score = {
+      column: 'score',
+      pgType: 'integer',
+      decode: 'number',
+      nullable: true,
+      auto: false,
+      generated: false,
+      custom: 'app',
+    };
+    columns.slug = {
+      column: 'slug',
+      pgType: 'text',
+      decode: 'string',
+      nullable: true,
+      auto: false,
+      generated: false,
+      custom: 'sql',
+    };
+  });
+  const resolve = () => [];
+  const sqlOf = () => 'x';
+  const good = {
+    user: {
+      resolvers: { score: { resolve } },
+      expressions: { slug: { sql: sqlOf } },
+    },
+  };
+  const client = (custom: unknown, scalars?: unknown) => ({
+    connection: URL,
+    metadata: meta,
+    custom,
+    ...(scalars === undefined ? {} : { scalars }),
+  });
+  table('custom', [
+    [
+      'a model key that is no model',
+      client({ ...good, usr: {} }),
+      "cosmo: custom['usr'] is not a model in the metadata (did you mean 'user'?) — keys are model keys",
+    ],
+    [
+      'a model key far from any model',
+      client({ ...good, zzzzzzzz: {} }),
+      "cosmo: custom['zzzzzzzz'] is not a model in the metadata — keys are model keys",
+    ],
+    [
+      'an entry that is not an object',
+      client({ ...good, post: 5 }),
+      "cosmo: custom['post'] is an object of { resolvers, expressions }",
+    ],
+    [
+      'a key beside resolvers / expressions',
+      client({ user: { ...good.user, resolver: {} } }),
+      "cosmo: custom['user'] has an unknown key 'resolver' (did you mean 'resolvers'?)",
+    ],
+    [
+      'resolvers that is not an object',
+      client({ user: { ...good.user, resolvers: [] } }),
+      "cosmo: custom['user'].resolvers is an object keyed by Custom column",
+    ],
+    [
+      'a resolver for a column that is not Custom',
+      client({
+        user: {
+          ...good.user,
+          resolvers: { score: { resolve }, bogus: { resolve } },
+        },
+      }),
+      "cosmo: custom['user'].resolvers['bogus'] is not a Custom column of user",
+    ],
+    [
+      'a resolver for a typo of the Custom column',
+      client({
+        user: { ...good.user, resolvers: { scor: { resolve } } },
+      }),
+      "cosmo: custom['user'].resolvers['scor'] is not a Custom column of user (did you mean 'score'?)",
+    ],
+    [
+      'an expression on a model with no CustomSql column',
+      client({ ...good, post: { expressions: { title: { sql: sqlOf } } } }),
+      "cosmo: custom['post'].expressions['title'] is not a CustomSql column of post (post has none)",
+    ],
+    [
+      'a resolver that is not an object',
+      client({ user: { ...good.user, resolvers: { score: resolve } } }),
+      "cosmo: custom['user'].resolvers['score'] must be an object",
+    ],
+    [
+      'a stray key in a resolver',
+      client({
+        user: { ...good.user, resolvers: { score: { resolve, dep: {} } } },
+      }),
+      "cosmo: custom['user'].resolvers['score'] has an unknown key 'dep' (did you mean 'deps'?) — it takes `deps`, `resolve`",
+    ],
+    [
+      'a stray key in an expression',
+      client({
+        user: { ...good.user, expressions: { slug: { sql: sqlOf, read: [] } } },
+      }),
+      "cosmo: custom['user'].expressions['slug'] has an unknown key 'read' (did you mean 'reads'?)",
+    ],
+    [
+      'a scalars entry with a stray key',
+      client(good, {
+        ltree: { parse: String, serialize: String, parser: String },
+      }),
+      "cosmo: scalars['ltree'] has an unknown key 'parser' (did you mean 'parse'?)",
+    ],
+    [
+      'a scalars entry missing serialize',
+      client(good, { ltree: { parse: String } }),
+      "cosmo: scalars['ltree'] needs parse and serialize functions",
+    ],
+  ]);
+  // The complete configuration passes, an empty entry for a model with no
+  // custom column among it.
+  build(client({ ...good, post: {} }));
+});
+
+test('client options: no object-valued member ships without its key set (B413)', () => {
+  const members = optionMembers();
+  // An `'object'` member is a nested key set: it must carry its group, or
+  // an unknown key inside it is taken. The artifact and the name-keyed
+  // members are closed by buildSchema (the test above, and the artifact
+  // tests below).
+  for (const { path, kind, grouped } of members) {
+    assert(
+      kind !== 'object' || grouped,
+      `\`${path}\` is an object with no group — close its key set`,
+    );
+  }
+  // An unknown key at every depth is refused, by its full path.
+  const groups = members.filter((member) => member.grouped);
+  assert(groups.length >= 5, 'the walk reached the nested groups');
+  for (
+    const { path } of ['', ...groups.map((g) => g.path)].map((p) => ({
+      path: p,
+    }))
+  ) {
+    const options: Record<string, unknown> = {
+      connection: URL,
+      metadata: METADATA,
+    };
+    let at = options;
+    for (const key of path === '' ? [] : path.split('.')) {
+      const next: Record<string, unknown> = {};
+      at[key] = next;
+      at = next;
+    }
+    at.zzBogus = 1;
+    const where = path === '' ? 'zzBogus' : `${path}.zzBogus`;
+    assertThrowsMessage(
+      () => build(options),
+      `cosmo: createClient: unknown option '${where}'`,
+      `an unknown key at ${path || 'the top level'}`,
+    );
+  }
 });
 
 test('client options: a number that arms a timer or a cap is in range', () => {

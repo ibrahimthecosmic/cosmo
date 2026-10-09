@@ -162,8 +162,15 @@ test('two projects on one database (B263, B264)', async (t) => {
             ['a_things', 'b_things', 'users'],
             'A puts it back',
           );
-          // A project's first run records what it wants.
-          await setup(metaA, { project: 'c' });
+          // A project's first run records what it wants — a change, and
+          // said so: it printed "up to date" over the rewrite (B415).
+          const first = await setup(metaA, { project: 'c' });
+          assert(
+            first.includes(
+              'cosmo subscription-setup: publication "cosmo" → recorded the tables project "c" wants',
+            ) && !first.some((line) => line.includes('up to date')),
+            first.join('\n'),
+          );
           const [{ comment: after }] = await admin`
             SELECT obj_description(oid, 'pg_publication') AS comment
             FROM pg_publication WHERE pubname = 'cosmo'`;
@@ -183,14 +190,48 @@ test('two projects on one database (B263, B264)', async (t) => {
             !uncommented.some((line) => line.includes('did not write')),
             uncommented.join('\n'),
           );
-          // A comment cosmo did not write is replaced, and said so.
-          await admin`COMMENT ON PUBLICATION cosmo IS 'mine'`;
-          const replaced = await setup(metaA, { project: 'a' });
+          // A comment cosmo did not write is replaced, and said so — text,
+          // JSON null, and a JSON object with no members in it.
+          for (const foreign of ['mine', 'null', '{"x":1}']) {
+            await admin.unsafe(
+              `COMMENT ON PUBLICATION cosmo IS '${foreign}'`,
+            );
+            const replaced = await setup(metaA, { project: 'a' });
+            assert(
+              replaced.some((line) =>
+                line.includes('has a comment cosmo did not write')
+              ),
+              `${foreign}: ${replaced.join('\n')}`,
+            );
+          }
+          // A key a newer cosmo records beside the members survives a
+          // reconcile that rewrites them (B415): the unnamed project's
+          // record was erased by the replacements above, so this run
+          // changes the member list.
+          const [{ comment: current }] = await admin`
+            SELECT obj_description(oid, 'pg_publication') AS comment
+            FROM pg_publication WHERE pubname = 'cosmo'`;
+          const future = {
+            ...JSON.parse(current),
+            'cosmo.future': { x: 1 },
+          };
+          await admin.unsafe(
+            `COMMENT ON PUBLICATION cosmo IS '${JSON.stringify(future)}'`,
+          );
+          const kept = await setup(metaB, { project: 'b2' });
           assert(
-            replaced.some((line) =>
-              line.includes('has a comment cosmo did not write')
-            ),
-            replaced.join('\n'),
+            kept.some((line) => line.includes('recorded the tables')),
+            kept.join('\n'),
+          );
+          const [{ comment: rewritten }] = await admin`
+            SELECT obj_description(oid, 'pg_publication') AS comment
+            FROM pg_publication WHERE pubname = 'cosmo'`;
+          const parsed = JSON.parse(rewritten);
+          assertSame(parsed['cosmo.future'], { x: 1 }, 'the foreign key');
+          assert(
+            parsed['cosmo.members'].b2 !== undefined &&
+              parsed['cosmo.members'].a !== undefined,
+            rewritten,
           );
         },
       );

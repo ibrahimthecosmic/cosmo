@@ -17,7 +17,7 @@ import {
 import { join } from 'node:path';
 import postgres from 'postgres';
 import type { Sql } from 'postgres';
-import { CliError, DEFAULT_LOCK_TIMEOUT } from '../config.ts';
+import { CliError, DEFAULT_LOCK_TIMEOUT, UsageError } from '../config.ts';
 import {
   dropStatement,
   type InvalidIndex,
@@ -95,6 +95,9 @@ const FILE_NAME = /^\d{14}_[a-z0-9_]+\.sql$/;
 const byName = <T extends { name: string }>(a: T, b: T): number =>
   a.name < b.name ? -1 : 1;
 const SLUG = /^[a-z0-9_]+$/;
+/** The longest `migrate new` name (B418): a file name of 14 stamp digits,
+ * `_`, the name and `.sql` stays well under 255 bytes. */
+const MAX_MIGRATION_NAME = 200;
 /** A dry run's name for a file's transaction mode, by `noTransaction`. A
  * lookup, not a ternary: the coverage merge drops one arm of that ternary
  * although each run of the suite takes both. */
@@ -1443,11 +1446,18 @@ export interface NewOptions {
 
 /** `cosmo migrate new <name>` — scaffold `<UTC now>_<slug>.sql`. */
 export function migrateNew(options: NewOptions): number {
+  // A name the command line got wrong is a usage error, exit 2 (B418).
   if (!SLUG.test(options.name)) {
-    throw new MigrationError({
-      message:
-        `cosmo migrate new: '${options.name}' is not a valid name (a-z, 0-9, _)`,
-    });
+    throw new UsageError(
+      `cosmo migrate new: '${options.name}' is not a valid name (a-z, 0-9, _)`,
+    );
+  }
+  // The file name is the stamp, the name and `.sql`, and a file system
+  // holds 255 bytes of it: past that, a raw ENAMETOOLONG.
+  if (options.name.length > MAX_MIGRATION_NAME) {
+    throw new UsageError(
+      `cosmo migrate new: the name is ${options.name.length} characters — at most ${MAX_MIGRATION_NAME}, so the file name fits the file system's 255 bytes`,
+    );
   }
   const now = options.now ?? new Date();
   const stamp = now.toISOString().replace(/\D/g, '').slice(0, 14);

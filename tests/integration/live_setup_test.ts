@@ -440,5 +440,14 @@ test('live setup: the start failures that pass on their own (B382, B394)', () =>
     transientSetup(coded('42704', 'publication "x" does not exist')) ===
       undefined,
     'a failure that repeats is not retried in the background',
+  ); // A refused login is a connection error (B414), and one that repeats.
+  assert(
+    transientSetup(
+      Object.assign(coded('28P01', 'password authentication failed'), {
+        name: 'PostgresError',
+        severity: 'FATAL',
+      }),
+    ) === undefined,
+    'a refused login is not retried in the background',
   );
 });

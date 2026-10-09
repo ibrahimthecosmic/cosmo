@@ -95,7 +95,7 @@ CosmoError                       every deliberate cosmo failure (unchanged)
       ├── LockTimeoutError       55P03   a lock wait gave up
       ├── ReadOnlyError          25006   the server refused a write (B150)
       ├── TransactionAbortedError 25P02  an earlier statement aborted the transaction (B224)
-      ├── ConnectionError        errno | driver code | 08xxx | 57P01–3   the connection failed (B298)
+      ├── ConnectionError        errno | driver code | 08xxx | 57P01–3 | a FATAL refusal   the connection failed (B298, B414)
       ├── SchemaDriftError       42703 | 42P01 | 22P02 (enum) | 42883 / 42804 (a changed type; a read's own, B396)  prop?, column?, relation?
       ├── ViewNotPopulatedError  55000   a materialized view never refreshed (B118)
       └── DataError              22xxx (data exception class) | 42601 / 42622 with no position
@@ -175,9 +175,16 @@ Field rules:
   (`CONNECTION_CLOSED`, `CONNECTION_ENDED`, `CONNECT_TIMEOUT`), or the server
   said the node is going (SQLSTATE class `08`, `57P01`–`57P03`) or that it
   closed the session (`57P05` idle-session timeout, `25P03` idle-in-transaction
-  timeout — B344) — the shapes `read-replicas.md` fails over on. `code` is what
-  the driver's error carried (the errno, the driver's code or the SQLSTATE),
-  `cause` is that error, and the message names the model and verb:
+  timeout — B344), or the server refused the connection itself: any `FATAL`
+  outside those, which a server sends only at connection start or to end a
+  backend — `53300` too many connections, `3D000` no such database, class `28` a
+  refused login, `42501` no `CONNECT` privilege, `55000` a database that takes
+  no connections (B414, `replicas.ts#refusedAtConnect`; always
+  `retryable: false`, with `the server refused the connection` in the message,
+  and the CLI's exit 3 covers the same set) — the shapes `read-replicas.md`
+  fails over on. `code` is what the driver's error carried (the errno, the
+  driver's code or the SQLSTATE), `cause` is that error, and the message names
+  the model and verb:
   `cosmo: post.findMany: the connection failed — connect ECONNREFUSED 127.0.0.1:5432 (ECONNREFUSED)`.
   It is built in `runStatement`, inside the caller's await, so its stack carries
   the call site; the driver's error has only `node:net` frames, and an error

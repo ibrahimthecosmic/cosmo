@@ -120,6 +120,25 @@ const SOCKET_CODES: ReadonlySet<string> = new Set([
  * met one and failed raw. */
 const NODE_GONE = /^(08[0-9A-Z]{3}|57P0[1235]|25P03)$/;
 
+/** Whether a rejection is the server refusing the connection itself (B414):
+ * a `FATAL` the server sends before or instead of serving a session — too
+ * many connections (`53300`), no such database (`3D000`), a refused login
+ * (class `28`), no `CONNECT` privilege (`42501`), a database that takes no
+ * connections (`55000`). A `FATAL` ends the backend, so no statement ran:
+ * the node, not the statement, answered. The shapes `NODE_GONE` already
+ * names (an administrator's terminate, an idle timeout) are losses of a
+ * session that was serving, and stay those. */
+export function refusedAtConnect(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const { name, code, severity } = error as {
+    name?: unknown;
+    code?: unknown;
+    severity?: unknown;
+  };
+  return name === 'PostgresError' && typeof code === 'string' &&
+    (severity === 'FATAL' || severity === 'PANIC') && !NODE_GONE.test(code);
+}
+
 /** Whether a rejection means the node could not be reached, rather than the
  * statement being wrong (specs/read-replicas.md "Failover"). Three shapes,
  * and only three:
@@ -138,8 +157,9 @@ const NODE_GONE = /^(08[0-9A-Z]{3}|57P0[1235]|25P03)$/;
  *   statement hands that statement the server's `57P01`, where it used to
  *   get `CONNECTION_CLOSED` (backlog B110).
  *
- * And any of those as `runStatement` hands it on: a `ConnectionError`
- * (B298), whatever its code.
+ * And the server refusing the connection itself (`refusedAtConnect`,
+ * B414), and any of those as `runStatement` hands it on: a
+ * `ConnectionError` (B298), whatever its code.
  *
  * Every other server answer is excluded: a `PostgresError` — and the cosmo
  * class `mapError` turns it into — carries a five-character SQLSTATE and no
@@ -148,6 +168,7 @@ export function isConnectionError(error: unknown): boolean {
   if (error instanceof ConnectionError) return true;
   if (typeof error !== 'object' || error === null) return false;
   if (typeof (error as { syscall?: unknown }).syscall === 'string') return true;
+  if (refusedAtConnect(error)) return true;
   const code = (error as { code?: unknown }).code;
   return typeof code === 'string' &&
     (code === 'CONNECT_TIMEOUT' || code.startsWith('CONNECTION_') ||

@@ -177,8 +177,14 @@ jobs:
           docker network rm "$PG_NAME-net" >/dev/null 2>&1 || true
 
   bun:
-    name: unit suite on Bun
+    name: unit suite on Bun ${{ matrix.bun }}
     runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    # The floor docs/compatibility.md states (B421) beside the newest; a unit
+    # test holds the page's number to the first entry.
+    strategy:
+      fail-fast: false
+      matrix:
+        bun: ['1.4.x', latest]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
@@ -190,7 +196,7 @@ jobs:
           cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ matrix.bun }}
       - run: pnpm install --frozen-lockfile
 
       # `bun test` over the same files: a third engine (JavaScriptCore) and a
@@ -204,8 +210,14 @@ jobs:
         run: bun test --timeout 120000 tests/unit/
 
   workers:
-    name: client under workerd
+    name: client under workerd · wrangler ${{ matrix.wrangler }}
     runs-on: ${{ vars.RUNS_ON || 'self-hosted' }}
+    # The floor docs/compatibility.md states (B421) — the lockfile's wrangler,
+    # which a unit test holds to the page — beside the newest release.
+    strategy:
+      fail-fast: false
+      matrix:
+        wrangler: [floor, latest]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
@@ -221,6 +233,10 @@ jobs:
       # root devDependencies.
       - name: Install the workers harness
         run: pnpm install --frozen-lockfile
+        working-directory: tests/workers
+      - name: Move wrangler to its newest release
+        if: matrix.wrangler == 'latest'
+        run: pnpm add --save-dev wrangler@latest
         working-directory: tests/workers
 
       # Bundles src/mod.ts for the `workerd` condition and runs it: a node

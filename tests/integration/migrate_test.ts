@@ -100,9 +100,24 @@ test('cosmo migrate: apply, integrity, status, no-transaction, race guard', asyn
         assertContains(text, '-- cosmo: no-transaction');
         rmSync(join(migrations, created[0]));
 
-        const bad = await runCli([...base, 'new', 'Add-Users']);
-        assert(bad.code === 4, 'bad slug rejected');
-        assertContains(bad.err, "'Add-Users' is not a valid name");
+        // A name the command line got wrong is a usage error (B418).
+        for (const name of ['Add-Users', '', '../x', 'a/b', 'add users']) {
+          const bad = await runCli([...base, 'new', name]);
+          assert(bad.code === 2, `bad slug rejected: '${name}'`);
+          assertContains(bad.err, `'${name}' is not a valid name`);
+        }
+        // Past the file system's name limit it was a raw ENAMETOOLONG.
+        const long = await runCli([...base, 'new', 'a'.repeat(300)]);
+        assert(long.code === 2, `a long name: ${long.err}`);
+        assertContains(
+          long.err,
+          'cosmo migrate new: the name is 300 characters — at most 200',
+        );
+        const longest = await runCli([...base, 'new', 'a'.repeat(200)]);
+        assert(longest.code === 0, `the longest name: ${longest.err}`);
+        for (const file of readdirSync(migrations)) {
+          if (file.includes('a'.repeat(200))) rmSync(join(migrations, file));
+        }
         const nameless = await runCli([...base, 'new']);
         assert(nameless.code === 2, 'name required');
         assertContains(nameless.err, 'a name is required');

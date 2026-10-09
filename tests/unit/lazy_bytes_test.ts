@@ -187,6 +187,43 @@ test('lazy bytes: the failures a read names', async () => {
   assertEq(custom.message, 'custom', 'a given message');
 });
 
+test('lazy bytes: stream() and bytes() take a closed argument (B413)', async () => {
+  const cases: [unknown, string][] = [
+    [null, 'stream(): the options are an object ({ chunk }), got null'],
+    [[4], 'stream(): the options are an object ({ chunk }), got an array'],
+    [4, 'stream(): the options are an object ({ chunk }), got number'],
+    [
+      { chunk: 4, bogus: 1 },
+      "stream(): unknown option 'bogus' — it takes { chunk }",
+    ],
+    [{ chnk: 4 }, "stream(): unknown option 'chnk' (did you mean 'chunk'?)"],
+  ];
+  for (const [options, expected] of cases) {
+    let thrown: unknown;
+    try {
+      handle(readerOf(() => []), 3).stream(options as never);
+    } catch (error) {
+      thrown = error;
+    }
+    assert(
+      thrown instanceof CosmoError && thrown.reason === 'invalid-query' &&
+        thrown.message.includes(`upload.picture.${expected}`),
+      `stream(${JSON.stringify(options)}): ${String(thrown)}`,
+    );
+  }
+  const reader = readerOf(() => []);
+  await rejects(
+    (handle(reader, 3) as unknown as {
+      bytes(arg: unknown): Promise<Uint8Array>;
+    }).bytes({ chunk: 1 }),
+    (error) =>
+      error instanceof CosmoError && error.reason === 'invalid-query' &&
+      error.message.includes('upload.picture.bytes() takes no arguments'),
+    'bytes({ chunk })',
+  );
+  assertEq(reader.ran.length, 0, 'a refused bytes() runs nothing');
+});
+
 test('lazy bytes: stream() pulls one chunk per read', async () => {
   const value = new Uint8Array(10).map((_, at) => at);
   const reader = readerOf((statement) => {

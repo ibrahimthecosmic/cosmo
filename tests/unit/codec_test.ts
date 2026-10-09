@@ -274,6 +274,15 @@ test('codec: createClient takes exactly the codecs the columns name', () => {
       }),
     "cosmo: codecs['csv'] needs parse and serialize functions",
     'half a codec',
+  ); // B413: the entry's key set is closed, as the options around it are.
+  assertThrowsMessage(
+    () =>
+      buildSchema(META, {}, {}, {
+        ...CODECS,
+        csv: { ...CODECS.csv, parce: CODECS.csv.parse } as never,
+      }),
+    "cosmo: codecs['csv'] has an unknown key 'parce' (did you mean 'parse'?) — it takes `parse`, `serialize`",
+    'a stray key beside the pair',
   );
 });
 

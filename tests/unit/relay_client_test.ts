@@ -214,10 +214,22 @@ test('relay client: handshake, frames, watches, reconnect', async () => {
       [{ t: 'hello', since: null, watch: ['public.posts'] }],
       'hello',
     );
-    ws.frame({ t: 'ready', resumed: false, slot: 's', position: '0/100' });
+    // A key a later minor adds to `ready` is read past (B416).
+    ws.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 's',
+      position: '0/100',
+      future: { x: 1 },
+    });
     await started;
     assertEq(seen.subscribed, [false], 'subscribed');
     assertEq(counters.relay!.positionLsn, '0/100', 'position from ready');
+    // …and so is a frame type this release does not know: no protocol
+    // error, the connection stays (docs/compatibility.md "Between
+    // processes").
+    ws.frame({ t: 'future', x: 1 });
+    assertEq(ws.closed, null, 'an unknown frame type is ignored');
 
     // A transaction frame reaches the sink, decoded, keyed by the end LSN.
     ws.frame(tx('0/200', 7));

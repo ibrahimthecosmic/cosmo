@@ -396,13 +396,16 @@ URL than the previous one.
 
 Flags mirror them: `--ha`, `--acquire-interval`, `--grace`, `--takeover-grace`,
 `--stall-timeout`, `--step-down-hold`, `--ha-priority`, `--failback-after`.
-`priority` is any integer (negative included — "never lead if anyone else can"
-is a legitimate wish for a cross-region spare); `failbackAfter` is a
-non-negative integer, and `0` disables failback while keeping the acquisition
-preference. _Built:_ a negative value needs the `=` form — `--ha-priority=-5`,
-not `--ha-priority -5` — because `parseArgs` cannot tell a dashed value from a
-missing one; it says so itself, and the guide spells it out. `lingerMs` and
-`positionDelayMs` stay test knobs — nothing in this spec moves them.
+`priority` is an integer from −999,999,999 to 999,999,999 (negative included —
+"never lead if anyone else can" is a legitimate wish for a cross-region spare;
+the bound is the nine digits the advertisement below parses, B417: a wider one
+advertised a label no peer read, and its relay dropped out of the set);
+`failbackAfter` is a non-negative integer, and `0` disables failback while
+keeping the acquisition preference. _Built:_ a negative value needs the `=` form
+— `--ha-priority=-5`, not `--ha-priority -5` — because `parseArgs` cannot tell a
+dashed value from a missing one; it says so itself, and the guide spells it out.
+`lingerMs` and `positionDelayMs` stay test knobs — nothing in this spec moves
+them.
 
 `--ha --temporary` is refused at start: a temporary slot dies with the session
 that made it, so there is nothing for a standby to take over.
@@ -440,9 +443,10 @@ process _should_ lead, and lets the set move leadership there on its own once
 that process is healthy again — without adding a coordinator, a lease, a wire
 frame or any state that crosses between processes.
 
-**The priority.** `relay.priority` / `--ha-priority <n>`, an integer, default
-`0`. Higher wins; equal is no preference and is exactly today's behaviour: a set
-whose members all run the default cannot tell that this section exists.
+**The priority.** `relay.priority` / `--ha-priority <n>`, an integer of up to
+nine digits either side of zero (B417), default `0`. Higher wins; equal is no
+preference and is exactly today's behaviour: a set whose members all run the
+default cannot tell that this section exists.
 
 **Advertised through Postgres, on connections the processes already hold.**
 Every relay process already has two sessions on the primary: the probe
@@ -462,8 +466,14 @@ advertisement a relay would defer to, and hand its slot to, a process that was
 never racing it for anything. A set is the processes on **one** slot, so that is
 what a peer is matched on. The name itself would not fit beside the rest —
 `application_name` is truncated at 63 bytes and a slot name may be 63 — so it
-travels as 8 hex characters (FNV-1a); the whole advertisement is at most 56
-bytes, the widest priority included. The poll's one query re-asserts the name
+travels as 8 hex characters (FNV-1a); the whole advertisement is at most 55
+bytes, the widest priority included. _Built (B416):_ a later 1.x minor may add
+trailing `key=value` fields (`[a-z][a-z0-9]*=` and no space in the value), and a
+relay reads past the ones it does not know, so the peers of a rolling upgrade
+still recognise each other (docs/compatibility.md "Between processes"). The
+`cosmo-relay` prefix stays: it is the `LIKE` filter every released relay polls
+with. The room a field has is what the bounded priority leaves — eight bytes at
+the widest, more for a typical one. The poll's one query re-asserts the name
 with `set_config` as it reads the slot and the peers, so a reconnected probe
 session is correctly labelled again on its next poll, and the leader's walsender
 gets it from the startup packet of the instance built for the attempt. There is
@@ -886,8 +896,8 @@ them.
   (`src/relay/mod.ts`) gains `instance`, `priority`, `observePeers()`,
   `noteDeferral()`, `noteFailback()`, the fields on `/healthz` and `/metrics`
   and the four Prometheus families. `src/cli/config.ts` + `main.ts` the two keys
-  and flags (`priority` any integer; `failbackAfter` ≥ 0 — a new `integerFlag`
-  beside `byteFlag`).
+  and flags (`priority` an integer, bounded to nine digits by B417;
+  `failbackAfter` ≥ 0 — a new `integerFlag` beside `byteFlag`).
 - Tests for preference. **Unit** (`tests/unit/relay_preference_test.ts`, no
   Postgres): the advertisement round trip and its rejections; peer summary (self
   excluded, sessions grouped, the walsender's pid making `leading`, freshness at

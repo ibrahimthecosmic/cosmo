@@ -168,6 +168,17 @@ the same way:
   (`--narrow`, `--all-tables`, `--tenant-key`, `--replica-identity-full`) was
   dropped; and `--narrow` and `--all-tables` ask for opposite publications.
 - **`--publication`** is held to the stream's rule, like the config key.
+- **A value is never blank** (B418): every value-taking flag but `--url` (which
+  names its source when empty) refuses an empty or whitespace value. An empty
+  `--drop-slot` reported the slot "does not exist" at exit 0, `--import ""`
+  wrote `from ''`, and `--ha-priority ""` read as 0. So does every `cosmo.json`
+  string key that names something (B419: `"project": ""` was an identity of its
+  own, distinct from leaving the key out). `env:` needs a variable name.
+  `migrate new`'s name is a slug of at most 200 characters, refused as a usage
+  error. `migrations.table` is at most 63 bytes, the length Postgres would
+  truncate it to; `migrations.lockTimeout` / `statementTimeout` at most
+  2,147,483,647 ms, the server's own cap; `relay.priority` / `--ha-priority` at
+  most nine digits either side of zero (B417).
 
 A failure is one line on stderr. The database's and the network's read as their
 message and code; they used to read as a class name (`cosmo: PostgresError: …`,
@@ -179,8 +190,9 @@ cosmo pull: cannot connect to the database: password authentication failed for u
 
 "cannot connect" marks the failures that happen before a connection is up: the
 network's, the driver's connect timeout, SQLSTATE classes 08, 28 and 3D, `57P03`
-and `53300`. A failure without a code is a bug, and keeps its class name for
-whoever reports it.
+and `53300`, and any other `FATAL` a server refuses a connection with — the set
+the client calls a `ConnectionError` (B414). A failure without a code is a bug,
+and keeps its class name for whoever reports it.
 
 An unknown option is one line too, with the nearest flag cosmo knows, and an
 unknown command names the nearest command; the help prints only for `--help` (on
@@ -192,7 +204,9 @@ was what both used to print (B230):
 cosmo: unknown option --verison (did you mean --version?) — `cosmo --help` lists every option
 ```
 
-`cosmo --version` (`-v`) prints the installed package's version.
+`cosmo --version` (`-v`) prints the installed package's version — beside a
+command too, but a word that is no command, or one the command does not take, is
+refused (B418).
 
 #### Exit codes
 
@@ -623,24 +637,28 @@ the publication. A published table no model of this artifact covers is dropped
 unless another project's record wants it — then it is kept, and the line says
 which project; `--prune` drops it anyway (the reconcile before B263). An unnamed
 project's drop line adds that another app on the database needs a `project`. The
-record is rewritten only when this project's set changed; `migrate`'s add-only
-reconcile (B221) only adds to it. A comment cosmo did not write is replaced, and
-said so. The client checks the coverage it relies on again every
-`subscribe.publicationCheck` ms (`subscriptions.md`), so a drop that happens
-anyway — another app without a `project`, a hand `ALTER PUBLICATION` — is an
-outage on that table, not silence. Every change is logged; a table the database
-lacks is reported and skipped, and when it lacks every one the command stops
-with that (run `migrate` first) instead of sending an empty table list. An
-existing `FOR ALL TABLES` publication is reported and left alone; `--narrow`
-drops and recreates it as a table list (every consumer reconnects once),
-`--all-tables` creates the `FOR ALL TABLES` form without an artifact and skips
-reconciliation. It also applies replica identity changes the user requests
-(`--replica-identity-full <table>`, once per table, and `--tenant-key <column>`
-/ `cosmo.json#subscription.tenantKey`: for every table carrying that column and
-a primary key, create a unique index over `(pk…, <column>)` named
-`<table>_cosmo_ri` — kept within 63 bytes: a longer name keeps a prefix and
-gains an 8-character hash of the table name (B168; a 63-byte table name
-truncated back to the table's own name) — if absent and set
+record is rewritten only when this project's set changed, and a rewrite is a
+change the run prints (`→ recorded the tables …`), never "up to date";
+`migrate`'s add-only reconcile (B221) only adds to it. A rewrite replaces
+`cosmo.members` and keeps every other key of the record (B415): a later minor
+may record more there, and an older cosmo deploying beside it must not erase
+that (docs/compatibility.md "Between processes"). A comment cosmo did not write
+— not JSON, or no `cosmo.members` object in it — is replaced, and said so. The
+client checks the coverage it relies on again every `subscribe.publicationCheck`
+ms (`subscriptions.md`), so a drop that happens anyway — another app without a
+`project`, a hand `ALTER PUBLICATION` — is an outage on that table, not silence.
+Every change is logged; a table the database lacks is reported and skipped, and
+when it lacks every one the command stops with that (run `migrate` first)
+instead of sending an empty table list. An existing `FOR ALL TABLES` publication
+is reported and left alone; `--narrow` drops and recreates it as a table list
+(every consumer reconnects once), `--all-tables` creates the `FOR ALL TABLES`
+form without an artifact and skips reconciliation. It also applies replica
+identity changes the user requests (`--replica-identity-full <table>`, once per
+table, and `--tenant-key <column>` / `cosmo.json#subscription.tenantKey`: for
+every table carrying that column and a primary key, create a unique index over
+`(pk…, <column>)` named `<table>_cosmo_ri` — kept within 63 bytes: a longer name
+keeps a prefix and gains an 8-character hash of the table name (B168; a 63-byte
+table name truncated back to the table's own name) — if absent and set
 `REPLICA IDENTITY USING INDEX` on it — idempotent. A unique the schema already
 has on exactly those columns, in any order (valid, not partial, not deferrable,
 no expression; INCLUDE columns aside), is used instead of creating ours — a

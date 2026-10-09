@@ -602,6 +602,7 @@ export function buildSchema(
     }
     tables.set(key, model);
   };
+  checkCustomNames(metadata, custom);
   for (const [modelKey, raw] of Object.entries(metadata.models)) {
     validateShape(modelKey, raw);
     validateColumns(metadata, custom, modelKey, raw);
@@ -642,6 +643,104 @@ export function buildSchema(
   };
 }
 
+/** What a `codecs` or `scalars` entry, a Custom resolver, a CustomSql
+ * expression and a model's `custom` entry may carry (B413). */
+const CODEC_KEYS = ['parse', 'serialize'] as const;
+const RESOLVER_KEYS = ['deps', 'resolve'] as const;
+const EXPRESSION_KEYS = ['sql', 'reads', 'pure'] as const;
+const CUSTOM_ENTRY_KEYS = ['resolvers', 'expressions'] as const;
+
+/** One entry's key set, closed: an unknown key is refused with the nearest
+ * known one — `{ parse, serialize, bogus }` was taken, and a typo beside a
+ * correct pair read as configuration that does nothing (B413). */
+function closedEntry(
+  at: string,
+  entry: object,
+  keys: readonly string[],
+): void {
+  for (const key of Object.keys(entry)) {
+    if (keys.includes(key)) continue;
+    const near = nearestName(key, keys);
+    throw new CosmoError({
+      reason: 'invalid-option',
+      message: `cosmo: ${at} has an unknown key '${key}'${
+        near === undefined ? '' : ` (did you mean '${near}'?)`
+      } — it takes ${keys.map((k) => `\`${k}\``).join(', ')}`,
+    });
+  }
+}
+
+/** `custom`'s names, closed against the artifact as `scalars` and `codecs`
+ * are (B413): every key a model, each entry `{ resolvers, expressions }`,
+ * every resolver a Custom column of that model and every expression a
+ * CustomSql one. `custom: { ownr: {} }` and a resolver for a column the
+ * model has no Custom column for were accepted, and configured nothing. A
+ * model with no custom column may still carry an empty entry (a class whose
+ * `cosmo` static is `{}`). */
+function checkCustomNames(
+  metadata: CosmoMetadata,
+  custom: RuntimeCustomConfig,
+): void {
+  const option = (message: string): never => {
+    throw new CosmoError({ reason: 'invalid-option', message });
+  };
+  if (typeof custom !== 'object' || custom === null) {
+    option('cosmo: `custom` is an object of per-model entries');
+  }
+  const models = Object.keys(metadata.models);
+  for (const [modelKey, entry] of Object.entries(custom)) {
+    if (!Object.hasOwn(metadata.models, modelKey)) {
+      const near = nearestName(modelKey, models);
+      option(
+        `cosmo: custom['${modelKey}'] is not a model in the metadata${
+          near === undefined ? '' : ` (did you mean '${near}'?)`
+        } — keys are model keys`,
+      );
+    }
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      option(
+        `cosmo: custom['${modelKey}'] is an object of { resolvers, expressions }`,
+      );
+    }
+    closedEntry(`custom['${modelKey}']`, entry, CUSTOM_ENTRY_KEYS);
+    const columns = metadata.models[modelKey].columns;
+    const flavors = [
+      ['resolvers', 'app', 'Custom', RESOLVER_KEYS],
+      ['expressions', 'sql', 'CustomSql', EXPRESSION_KEYS],
+    ] as const;
+    for (const [member, flavor, tag, keys] of flavors) {
+      const map: unknown = entry[member];
+      if (map === undefined) continue;
+      if (typeof map !== 'object' || map === null || Array.isArray(map)) {
+        option(
+          `cosmo: custom['${modelKey}'].${member} is an object keyed by ${tag} column`,
+        );
+      }
+      const own = Object.entries(columns)
+        .filter(([, column]) => column.custom === flavor)
+        .map(([prop]) => prop);
+      for (const [prop, config] of Object.entries(map as object)) {
+        if (!own.includes(prop)) {
+          const near = nearestName(prop, own);
+          option(
+            `cosmo: custom['${modelKey}'].${member}['${prop}'] is not a ${tag} column of ${modelKey}${
+              near === undefined
+                ? own.length === 0 ? ` (${modelKey} has none)` : ''
+                : ` (did you mean '${near}'?)`
+            }`,
+          );
+        }
+        if (typeof config !== 'object' || config === null) {
+          option(
+            `cosmo: custom['${modelKey}'].${member}['${prop}'] must be an object`,
+          );
+        }
+        closedEntry(`custom['${modelKey}'].${member}['${prop}']`, config, keys);
+      }
+    }
+  }
+}
+
 /** Index the column codecs by name (B358): each a `{ parse, serialize }`,
  * every name a column carries present — the types require it, a JS caller
  * or a stale artifact can still miss one, and a column read without its
@@ -678,6 +777,7 @@ function validateCodecs(
     ) {
       option(`cosmo: codecs['${name}'] needs parse and serialize functions`);
     }
+    closedEntry(`codecs['${name}']`, codec, CODEC_KEYS);
     index.set(name, codec);
   }
   for (const [name, column] of used) {
@@ -711,6 +811,17 @@ function validateScalars(
           `cosmo: scalars['${pgType}'] matches no Opaque column in the metadata (keys are the column's Postgres type as pull spelled it)`,
       });
     }
+    if (
+      typeof codec?.parse !== 'function' ||
+      typeof codec?.serialize !== 'function'
+    ) {
+      throw new CosmoError({
+        reason: 'invalid-option',
+        message:
+          `cosmo: scalars['${pgType}'] needs parse and serialize functions`,
+      });
+    }
+    closedEntry(`scalars['${pgType}']`, codec, CODEC_KEYS);
     codecs.set(pgType, codec);
   }
   return codecs;

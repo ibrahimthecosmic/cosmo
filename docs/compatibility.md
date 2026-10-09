@@ -503,11 +503,123 @@ value) stays refused.
 ### The CLI
 
 The commands, their flags and positionals, `cosmo --version`, the `cosmo.json`
-keys (`url`, `models.base`, `models.entry`, `metadata`, `classes`, `seed`,
-`publication`, `project`, `tenantKey`, `subscription.tenantKey`, `import`,
-`pull.exclude`, `migrations.dir`, `migrations.table`, `migrations.lockTimeout`,
-the `relay` block), and the exit codes, which scripts branch on
-([specs/cli.md "Exit codes"](../specs/cli.md)):
+keys, and the exit codes, which scripts branch on
+([specs/cli.md "Exit codes"](../specs/cli.md)). Each list below is held to the
+code by `tests/unit/surface_test.ts` (B420): a command, flag, key or exit code
+cannot be added or dropped without this page changing with it.
+
+The commands (the `migrate` subcommands count as their own):
+
+<!-- surface: cli commands -->
+
+```text
+pull
+generate
+subscription-setup
+migrate
+migrate status
+migrate new
+migrate baseline
+migrate reset
+seed
+relay
+```
+
+The flags (`cosmo --help` says which command reads each, and a command refuses
+one it does not read):
+
+<!-- surface: cli flags -->
+
+```text
+--url
+--config
+--base
+--entry
+--metadata
+--classes
+--import
+--schema
+--split
+--no-scaffold
+--check
+--publication
+--narrow
+--all-tables
+--replica-identity-full
+--tenant-key
+--drop-slot
+--prune
+--dir
+--dry-run
+--repair
+--allow-out-of-order
+--no-pull
+--force
+--database
+--listen
+--slot
+--token
+--insecure-no-auth
+--temporary
+--replay-bytes
+--socket-bytes
+--tx-bytes
+--ha
+--acquire-interval
+--grace
+--takeover-grace
+--stall-timeout
+--step-down-hold
+--ha-priority
+--failback-after
+--help
+--version
+```
+
+The `cosmo.json` keys:
+
+<!-- surface: cosmo.json keys -->
+
+```text
+url
+metadata
+classes
+seed
+publication
+project
+tenantKey
+import
+models.base
+models.entry
+pull.exclude
+subscription.tenantKey
+migrations.dir
+migrations.table
+migrations.lockTimeout
+migrations.statementTimeout
+relay.listen
+relay.slot
+relay.token
+relay.replayBytes
+relay.socketBytes
+relay.txBytes
+relay.ha
+relay.acquireInterval
+relay.grace
+relay.takeoverGrace
+relay.stallTimeout
+relay.stepDownHold
+relay.priority
+relay.failbackAfter
+```
+
+A string key that names something cannot be blank, and a value refused today (a
+blank name, a ledger table past Postgres's 63-byte identifier limit, a duration
+past 2,147,483,647 ms) stays refused (B418, B419).
+
+The exit codes:
+
+<!-- surface: exit codes -->
 
 | Code | Meaning                                                          |
 | ---- | ---------------------------------------------------------------- |
@@ -551,16 +663,47 @@ release of the fork that changes them is a major release of cosmo.
 
 ### Where it runs
 
-- Node.js ≥ 26, Deno ≥ 2.9; the client on Bun and on workerd.
-- Linux, macOS and Windows, for the CLI and the client. Linux is where the full
-  suite runs; macOS and Windows run the unit suite and a CLI smoke (migrate,
-  pull, generate, `generate --check`, seed, from a path with a space and
-  non-ASCII characters; on Windows with a CRLF checkout) on GitHub's runners.
-  Line endings and a byte-order mark in the files cosmo reads are not content.
+<!-- surface: runtimes -->
+
+- Node.js ≥ 26, Deno ≥ 2.9; the client on Bun ≥ 1.4 and on workerd with a
+  `compatibility_date` of 2026-09-01 or later (wrangler ≥ 4.130). CI runs one
+  job of each at its floor beside the latest.
+- Linux, for the CLI and the client: the whole suite runs there.
 - Postgres ≥ 13.
 - TypeScript 5.9 through 7.x, with `strictNullChecks` (or `strict`) on.
 
 A window narrows only in a major release, and widens in any.
+
+macOS and Windows are not yet covered. `os-smoke.yml` runs the unit suite and a
+CLI smoke there (migrate, pull, generate, `generate --check`, seed, from a path
+with a space and non-ASCII characters; on Windows with a CRLF checkout), and
+line endings and a byte-order mark in the files cosmo reads are not content —
+but until a minor release covers them, a failure on either is not a break of
+this page. Covering them is a widening, which any release may make (B421).
+
+### Between processes
+
+cosmo runs as more than one process, and a fleet upgrades them one at a time:
+apps beside a `cosmo relay`, the relays of an `--ha` set, two projects on one
+database. Within a major release (B416):
+
+- **A relay and its apps interoperate in either order of upgrade.** What a minor
+  release adds to the wire is negotiated through `hello` and `ready`; an app
+  ignores a frame type it does not know and a key in a frame it does not read,
+  and so does a relay. The subprotocol, `cosmo-relay.1`, changes only in a
+  major.
+- **The relays of an `--ha` set recognise each other.** The advertisement in
+  `application_name` (`cosmo-relay <role> p=… s=… id=…`) may gain trailing
+  `key=value` fields in a minor, and a relay reads past the ones it does not
+  know.
+- **The relay's `/metrics`** — its JSON and the Prometheus names — are covered
+  on `$metrics()`'s terms: a key or a name may be added in any release, and an
+  existing one keeps its meaning. `/healthz` and `/v1/step-down` keep their
+  paths and answers.
+- **The publication's record** of which project wants which table (its comment):
+  a cosmo rewrites the part it owns and keeps every key it does not know (B415).
+- **The migrations ledger**: a column a minor adds is nullable, and an older
+  cosmo reads and writes the rows without it.
 
 ## What is not covered
 

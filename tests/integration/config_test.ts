@@ -177,6 +177,76 @@ test('config: wrongly-typed keys error by name', async () => {
   rmSync(dir, { recursive: true });
 });
 
+test('config: blank, oversized and out-of-range values are refused by name (B417–B419)', async () => {
+  const dir = makeProjectDir();
+  const blank = (key: string) =>
+    `invalid value for "${key}": it is blank — leave the key out for its default`;
+  const cases: [unknown, string][] = [
+    // An empty project was an identity of its own, not "unset" (B419).
+    [{ project: '' }, blank('project')],
+    [{ project: '  ' }, blank('project')],
+    [{ import: '' }, blank('import')],
+    [{ metadata: ' ' }, blank('metadata')],
+    [{ tenantKey: ' ' }, blank('tenantKey')],
+    [{ migrations: { dir: '' } }, blank('migrations.dir')],
+    [{ models: { base: '' } }, blank('models.base')],
+    [{ models: { entry: ' ' } }, blank('models.entry')],
+    [{ subscription: { tenantKey: '' } }, blank('subscription.tenantKey')],
+    [{ relay: { listen: '' } }, blank('relay.listen')],
+    [{ relay: { slot: ' ' } }, blank('relay.slot')],
+    [{ pull: { exclude: [' '] } }, 'invalid value for "pull.exclude"'],
+    // Truncated by the server to 63 bytes: two configs alike that far
+    // shared one ledger.
+    [
+      { migrations: { table: 't'.repeat(64) } },
+      `invalid value for "migrations.table": it is 64 bytes, past Postgres's 63-byte identifier limit`,
+    ],
+    // Past INT_MAX the server refused it at the first file (B418).
+    [
+      { migrations: { lockTimeout: 3e9 } },
+      'invalid value for "migrations.lockTimeout"',
+    ],
+    [
+      { migrations: { statementTimeout: 2 ** 31 } },
+      'invalid value for "migrations.statementTimeout"',
+    ],
+    // Past nine digits a relay advertised a label no peer parses (B417).
+    [{ relay: { priority: 1e9 } }, 'invalid value for "relay.priority"'],
+    [{ relay: { priority: -1e10 } }, 'invalid value for "relay.priority"'],
+    // `env:` with no name threw a raw TypeError at exit 4 (B418).
+    [{ url: 'env:' }, '"url" is env: with no variable name — write env:<NAME>'],
+    [
+      { relay: { token: 'env: ' } },
+      '"relay.token" is env: with no variable name',
+    ],
+  ];
+  for (const [config, needle] of cases) {
+    writeConfig(dir, config);
+    const result = await runCli(['pull'], {
+      cwd: dir,
+      env: { DATABASE_URL: undefined },
+    });
+    assert(result.code === 2, `exit code for ${JSON.stringify(config)}`);
+    assertContains(result.err, needle);
+  }
+  // The edges themselves are taken.
+  for (
+    const config of [
+      { migrations: { table: 't'.repeat(63), lockTimeout: 2 ** 31 - 1 } },
+      { relay: { priority: 999_999_999 } },
+      { relay: { priority: -999_999_999 } },
+    ]
+  ) {
+    writeConfig(dir, config);
+    const result = await runCli(['pull'], {
+      cwd: dir,
+      env: { DATABASE_URL: undefined },
+    });
+    assertContains(result.err, 'no connection URL');
+  }
+  rmSync(dir, { recursive: true });
+});
+
 test('config: tenantKey implies subscription.tenantKey, and a second column is refused (B260)', async () => {
   const dir = makeProjectDir();
   const path = writeConfig(dir, {

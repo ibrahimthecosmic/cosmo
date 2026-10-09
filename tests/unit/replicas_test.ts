@@ -12,6 +12,7 @@ import {
   isConnectionError,
   isRecoveryConflict,
   parseLsn,
+  refusedAtConnect,
   REPLICA_DEFAULTS,
   ReplicaRouter,
 } from '../../src/client/replicas.ts';
@@ -94,6 +95,41 @@ test('replicas: pg_lsn text parses as one integer, both halves unpadded', () => 
   // text but is the smaller LSN by value only in one of those readings.
   assert(parseLsn('2/0') < parseLsn('10/0'), 'ordering is numeric, not text');
   assert(parseLsn('1/FFFFFFFF') < parseLsn('2/0'), 'across the half boundary');
+});
+
+test('replicas: a FATAL at connection start is a refusal (B414)', () => {
+  const server = (code: string, severity: string) =>
+    Object.assign(new Error('refused'), {
+      name: 'PostgresError',
+      code,
+      severity,
+    });
+  for (const code of ['53300', '3D000', '28P01', '28000', '42501', '55000']) {
+    assert(refusedAtConnect(server(code, 'FATAL')), `${code} FATAL`);
+    assert(isConnectionError(server(code, 'FATAL')), `${code} connects`);
+  }
+  assert(refusedAtConnect(server('XX000', 'PANIC')), 'a PANIC');
+  // A session that was serving and was ended stays a loss, not a refusal.
+  assert(!refusedAtConnect(server('57P01', 'FATAL')), '57P01');
+  // The same SQLSTATE as a statement's ERROR is the statement's.
+  assert(!refusedAtConnect(server('3D000', 'ERROR')), '3D000 ERROR');
+  assert(!isConnectionError(server('42501', 'ERROR')), '42501 ERROR');
+  assert(
+    !refusedAtConnect(
+      Object.assign(new Error('x'), { code: '53300', severity: 'FATAL' }),
+    ),
+    "not the driver's server error",
+  );
+  assert(
+    !refusedAtConnect(
+      Object.assign(new Error('x'), {
+        name: 'PostgresError',
+        severity: 'FATAL',
+      }),
+    ),
+    'no code',
+  );
+  assert(!refusedAtConnect(null) && !refusedAtConnect('x'), 'not an object');
 });
 
 test('replicas: only a node that never answered fails over', () => {

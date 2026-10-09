@@ -15,6 +15,7 @@ import {
   DEFAULT_MIGRATIONS_DIR,
   DEFAULT_MIGRATIONS_TABLE,
   loadConfig,
+  MAX_PRIORITY,
   replicaTenantKey,
   resolveEnvRef,
   resolvePath,
@@ -22,6 +23,7 @@ import {
 } from './config.ts';
 import { isPublicationName, PUBLICATION_RULE } from '../client/transport.ts';
 import { nearestName } from '../client/names.ts';
+import { refusedAtConnect } from '../client/replicas.ts';
 import { VERSION } from '../version.ts';
 import { MAX_TIMER_MS, TIMER_BOUND } from '../runtime/timers.ts';
 import { pull, type PullOptions } from './pull.ts';
@@ -159,7 +161,8 @@ and generate options its hand-off uses):
                          default 10000).
   --ha-priority <n>      relay: this process's standing among an --ha set —
                          higher wins, equal is no preference (config:
-                         relay.priority; default 0; any integer).
+                         relay.priority; default 0; an integer of up to
+                         nine digits, either sign).
   --failback-after <ms>  relay: how long a healthier-placed standby must
                          stand before this process hands the slot over; 0
                          disables failback (config: relay.failbackAfter;
@@ -213,6 +216,22 @@ export async function main(args: string[]): Promise<number> {
     return EXIT.ok;
   }
   if (values.version === true) {
+    // Beside a command it prints the version alone; a word that is no
+    // command, or one the command does not take, is refused rather than
+    // ignored (B418).
+    if (command !== undefined) {
+      try {
+        if (!COMMANDS.includes(command)) {
+          throw new UsageError(
+            `cosmo: --version takes no argument, got '${command}'`,
+          );
+        }
+        checkInvocation(command, positionals, tokens);
+      } catch (error) {
+        console.error((error as Error).message);
+        return EXIT.usage;
+      }
+    }
     console.log(VERSION);
     return EXIT.ok;
   }
@@ -302,6 +321,7 @@ export async function main(args: string[]): Promise<number> {
           if (name === undefined) {
             throw new UsageError('cosmo migrate new: a name is required');
           }
+          // The name's own checks are migrateNew's, as a UsageError.
           return migrateNew({ dir: migrationsDir, name, log: console.log });
         }
         const url = connectionUrl(config, values.url);
@@ -425,7 +445,7 @@ export async function main(args: string[]): Promise<number> {
           stepDownHoldMs:
             msFlag(values['step-down-hold'], '--step-down-hold') ??
               config.relay?.stepDownHold,
-          priority: integerFlag(values['ha-priority'], '--ha-priority') ??
+          priority: priorityFlag(values['ha-priority']) ??
             config.relay?.priority,
           failbackAfterMs:
             msFlag(values['failback-after'], '--failback-after', 0) ??
@@ -545,18 +565,20 @@ function report(command: string, error: unknown): string {
   }${error.message}${error.message.includes(code) ? '' : ` (${code})`}`;
 }
 
-/** A failure to reach or log in to the database: exit 3. */
+/** A failure to reach or log in to the database: exit 3 — and every
+ * refusal the client calls a `ConnectionError` (B414), so the two agree. */
 function connecting(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' &&
-    (CONNECT_CODES.has(code) || /^(08|28|3D)/.test(code));
+    (CONNECT_CODES.has(code) || /^(08|28|3D)/.test(code) ||
+      refusedAtConnect(error));
 }
 
 /** What each invocation takes beyond `--url`, `--config` and `--help`: the
  * flags it reads, and how many positionals, its own name included. `migrate`
  * is split by subcommand, and plain `migrate` reads the pull and generate
  * flags its hand-off uses. */
-interface Invocation {
+export interface Invocation {
   flags: readonly string[];
   positionals: number;
 }
@@ -570,7 +592,7 @@ const PULL_FLAGS = [
   'no-scaffold',
 ] as const;
 
-const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
+export const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
   ['pull', { positionals: 1, flags: [...PULL_FLAGS, 'force'] }],
   ['generate', {
     positionals: 1,
@@ -698,6 +720,18 @@ function checkInvocation(
     if (token.kind !== 'option') continue;
     const option: { type: string; multiple?: boolean } =
       OPTIONS[token.name as keyof typeof OPTIONS];
+    // A value flag given nothing (B418): `--drop-slot ""` reported the slot
+    // "does not exist" at exit 0, `--import ""` wrote `from ''`, and an
+    // empty path reached the file system as the directory. `--url` names
+    // its own source when empty (connectionUrl).
+    if (
+      option.type === 'string' && token.name !== 'url' &&
+      token.value?.trim() === ''
+    ) {
+      throw new UsageError(
+        `cosmo ${name}: --${token.name} is blank — give it a value, or leave it out for its default`,
+      );
+    }
     if (option.type === 'string' && option.multiple !== true) {
       if (seen.has(token.name)) {
         throw new UsageError(
@@ -949,8 +983,9 @@ function msFlag(
   return parsed;
 }
 
-/** An integer flag with an optional floor: `--ha-priority` takes any
- * integer (a negative one is "never lead if anyone else can"),
+/** An integer flag with an optional floor: `--ha-priority` takes an
+ * integer of either sign (a negative one is "never lead if anyone else
+ * can"; `priorityFlag` bounds it),
  * `--failback-after` a non-negative one where 0 disables failback
  * (specs/relay-ha.md "Preference and failback"). */
 function integerFlag(
@@ -971,10 +1006,24 @@ function integerFlag(
   return parsed;
 }
 
+/** `--ha-priority`: an integer of up to nine digits, either sign (B417) —
+ * the widest an HA advertisement carries. */
+function priorityFlag(value: string | undefined): number | undefined {
+  const parsed = integerFlag(value, '--ha-priority');
+  if (parsed !== undefined && Math.abs(parsed) > MAX_PRIORITY) {
+    throw new UsageError(
+      `cosmo relay: --ha-priority must be an integer from -${MAX_PRIORITY} to ${MAX_PRIORITY}`,
+    );
+  }
+  return parsed;
+}
+
 /** Every flag the CLI knows; `parseArgs` refuses the rest in strict mode.
  * `checkInvocation` reads each one's type to find a single-value flag given
- * twice, which `parseArgs` resolves by keeping the last. */
-const OPTIONS = {
+ * twice, which `parseArgs` resolves by keeping the last. This table, the
+ * invocations and the exit codes are held to docs/compatibility.md by
+ * `tests/unit/surface_test.ts` (B420). */
+export const OPTIONS = {
   url: { type: 'string' },
   config: { type: 'string' },
   base: { type: 'string' },

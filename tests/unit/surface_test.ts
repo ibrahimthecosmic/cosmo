@@ -132,3 +132,84 @@ test('surface: docs/compatibility.md lists every export, and nothing else', asyn
     }`,
   );
 });
+
+/** The codes in the table under `<!-- surface: key -->`. */
+function tabled(key: string): string[] {
+  const marker = `<!-- surface: ${key} -->`;
+  const at = PAGE.indexOf(marker);
+  assert(at >= 0, `docs/compatibility.md has no ${marker}`);
+  const rows: string[] = [];
+  for (const line of PAGE.slice(at + marker.length).trimStart().split('\n')) {
+    if (!line.startsWith('|')) break;
+    const cell = line.split('|')[1].trim();
+    if (/^\d+$/.test(cell)) rows.push(cell);
+  }
+  return rows;
+}
+
+test('surface: docs/compatibility.md lists the CLI — commands, flags, keys, exit codes (B420)', async () => {
+  const { KEYS } = await import('../../src/cli/config.ts');
+  const { EXIT, INVOCATIONS, OPTIONS } = await import('../../src/cli/main.ts');
+  const { Interrupted } = await import('../../src/cli/session.ts');
+  // A key whose value is a block of its own is listed as its leaves.
+  const keys = [...KEYS].flatMap(([block, names]) =>
+    names
+      .filter((name) => block !== '' || !KEYS.has(name))
+      .map((name) => block === '' ? name : `${block}.${name}`)
+  );
+  const interrupted = new Interrupted('x').exitCode;
+  const problems = [
+    differs('cli commands', INVOCATIONS.keys(), listed('cli commands')),
+    differs(
+      'cli flags',
+      Object.keys(OPTIONS).map((name) => `--${name}`),
+      listed('cli flags'),
+    ),
+    differs('cosmo.json keys', keys, listed('cosmo.json keys')),
+    differs(
+      'exit codes',
+      [...Object.values(EXIT), interrupted].map(String),
+      tabled('exit codes'),
+    ),
+  ].filter((problem) => problem !== undefined);
+  assert(
+    problems.length === 0,
+    `the CLI's surface moved — update docs/compatibility.md "The CLI":\n  ${
+      problems.join('\n  ')
+    }`,
+  );
+});
+
+test('surface: the runtime floors on the page are the ones CI runs (B421)', () => {
+  const read = (path: string) =>
+    readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
+  const ci = read('.github/workflows/ci.yml');
+  const bun = /bun: \['(\d+)\.(\d+)\.x', latest\]/.exec(ci);
+  assert(bun !== null, 'ci.yml runs Bun at a floor beside latest');
+  const wrangler = /\n {2}wrangler@(\d+)\.(\d+)\.\d+:/.exec(
+    read('tests/workers/pnpm-lock.yaml'),
+  );
+  assert(wrangler !== null, "the workers harness's lockfile pins wrangler");
+  assert(
+    /wrangler: \[floor, latest\]/.test(ci),
+    'ci.yml runs wrangler at the floor beside latest',
+  );
+  const date = /"compatibility_date": "([\d-]+)"/.exec(
+    read('tests/workers/wrangler.jsonc'),
+  );
+  assert(date !== null, 'wrangler.jsonc names a compatibility_date');
+  const section = PAGE.slice(PAGE.indexOf('<!-- surface: runtimes -->'));
+  for (
+    const said of [
+      `Bun ≥ ${bun[1]}.${bun[2]}`,
+      `\`compatibility_date\` of ${date[1]} or later (wrangler ≥ ${
+        wrangler[1]
+      }.${wrangler[2]})`,
+    ]
+  ) {
+    assert(
+      section.replaceAll('\n  ', ' ').includes(said),
+      `docs/compatibility.md "Where it runs" says ${said}`,
+    );
+  }
+});

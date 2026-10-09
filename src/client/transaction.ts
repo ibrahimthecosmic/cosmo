@@ -22,7 +22,7 @@ import {
   QueryCancelledError,
   TransactionAbortedError,
 } from './errors.ts';
-import { isConnectionError } from './replicas.ts';
+import { isConnectionError, refusedAtConnect } from './replicas.ts';
 import type { RuntimeSchema } from './schema.ts';
 import type { Counters } from './metrics.ts';
 import {
@@ -352,6 +352,16 @@ function transactionLost(
   }
   const raised = error as Error & { code?: unknown };
   const code = String(raised.code);
+  // BEGIN's connection refused by the server (B414): nothing began.
+  if (refusedAtConnect(raised)) {
+    return new ConnectionError({
+      code,
+      message:
+        `cosmo: $transaction: the server refused the connection — ${raised.message} (SQLSTATE ${code})`,
+      cause: raised,
+      retryable: false,
+    });
+  }
   const certain = !committing || code === '25P03';
   return new ConnectionError({
     code,
