@@ -127,7 +127,7 @@ round: the compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs
 - **Bun** for the unit suite: `bun test --timeout 120000 tests/unit/`.
 - Deno and Node runs share the `cosmo_e2e_*` names, and so do two agents on one
   container — run gates one after another, never side by side.
-- CI runs on GitHub's hosted runners, every job (B428: the repository is
-  public, and a pull request's code must not reach a machine of ours). The `gh`
-  CLI's default account here is not the repo owner — use
+- CI runs on GitHub's hosted runners, every job (B428: the repository is public,
+  and a pull request's code must not reach a machine of ours). The `gh` CLI's
+  default account here is not the repo owner — use
   `GH_TOKEN=$(gh auth token --user ibrahimthecosmic)`.

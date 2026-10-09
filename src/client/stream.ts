@@ -234,18 +234,16 @@ export function runMutationStream(
     );
     selfWrite?.push(images);
     // A foreign-key action the row's write set off (B320).
-    return row === null || image === undefined
-      ? row
-      : await rereadSingular(
-        core,
-        on,
-        model,
-        rowQ,
-        sql,
-        image,
-        signal,
-        kind === 'delete' ? row : undefined,
-      );
+    return row === null || image === undefined ? row : await rereadSingular(
+      core,
+      on,
+      model,
+      rowQ,
+      sql,
+      image,
+      signal,
+      kind === 'delete' ? row : undefined,
+    );
   };
 
   /** A create slice's statement: its rows, each with its position in the
