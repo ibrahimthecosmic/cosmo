@@ -559,7 +559,7 @@ function caseFolding(op: OpBuilder): OpBuilder {
         reason: 'invalid-query',
         message: `cosmo: ${
           subjectAt(env.ctx, env.model, at)
-        } is a case-insensitive pattern operator, and the column's collation is nondeterministic — Postgres has no ILIKE under one. \`eq\` already compares under the column's collation (case-insensitively, for a case-insensitive one); for another comparison, write it with $sql and an explicit COLLATE (docs/querying.md)`,
+        } is a case-insensitive pattern operator, and the column's collation is nondeterministic — Postgres has no ILIKE under one. \`eq\` already compares under the column's collation (case-insensitively, for a case-insensitive one); for another comparison, write it with $sql and an explicit COLLATE (docs/querying/filters.md)`,
       });
     }
     return op(env, value, at);
@@ -1739,7 +1739,7 @@ export function rawFragments(
       message:
         `cosmo: ${scope.model.key}: \`$sql\` takes a fragment builder — (col, sql) => sql\`…\` — or { expr, reads }, got ${
           showValue(entry)
-        } (specs/raw-sql.md)`,
+        } (docs/raw-sql.md)`,
     });
   }
   recordReads(ctx, reads, `${scope.model.key}.$sql`);
@@ -2065,7 +2065,7 @@ function lazyCondition(
         showPath(at)
       }\` is a LazyBytes column — it filters by \`{ isNull: boolean }\` alone, got ${
         showValue(condition)
-      }; a comparison would read the whole value (specs/lazy-bytes.md)`,
+      }; a comparison would read the whole value (docs/postgres-types/lazy-bytes.md)`,
     });
   }
   if (isNull === undefined) return undefined;
@@ -2120,7 +2120,7 @@ export function refuseCodecColumn(
     reason: 'invalid-query',
     message: `cosmo: ${model}: \`${
       showPath(at)
-    }\` is a codec column (codecs['${column.codec}']) — it filters by identity and is never ${what} (specs/extensible-scalars.md)`,
+    }\` is a codec column (codecs['${column.codec}']) — it filters by identity and is never ${what} (docs/extensible-scalars/encoded-columns.md)`,
   });
 }
 
@@ -2137,7 +2137,7 @@ export function refuseLazy(
     reason: 'invalid-query',
     message: `cosmo: ${model}: \`${
       showPath(at)
-    }\` is a LazyBytes column — it is never ${what}: that would read the whole value (specs/lazy-bytes.md)`,
+    }\` is a LazyBytes column — it is never ${what}: that would read the whole value (docs/postgres-types/lazy-bytes.md)`,
   });
 }
 
@@ -2156,7 +2156,7 @@ function numericOnly(
   throw new CosmoError({
     reason: 'invalid-query',
     message:
-      `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (specs/aggregates.md)`,
+      `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a numeric column — it is ${column.decode} (docs/querying/aggregates.md)`,
   });
 }
 
@@ -2184,7 +2184,7 @@ function minMaxOnly(
     message:
       `cosmo: ${scope.model.key}: \`${block}.${column.column}\` needs a column Postgres can order — it is ${
         column.decode === 'opaque' ? column.pgType : column.decode
-      } (specs/relation-aggregates.md)`,
+      } (docs/querying/aggregates.md)`,
   });
 }
 
@@ -2448,7 +2448,7 @@ export function aggregateOf(
       reason: 'invalid-query',
       message: `cosmo: ${
         subjectAt(ctx, target.model.key, [...at, name])
-      } is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)`,
+      } is a custom column — it has no value to aggregate here (docs/querying/filters.md)`,
     });
   }
   return aggregateExpr(ctx, target, block, name);
@@ -2478,7 +2478,7 @@ function refuseToOneAggregate(
       reason: 'invalid-query',
       message: `cosmo: ${
         subjectAt(ctx, scope.model.key, [...at, key])
-      } aggregates a list relation's rows — ${prop} is to-one: filter its columns directly, \`{ ${prop}: { col: … } }\` (specs/relation-aggregates.md)`,
+      } aggregates a list relation's rows — ${prop} is to-one: filter its columns directly, \`{ ${prop}: { col: … } }\` (docs/querying/filters.md)`,
     });
   }
 }
@@ -2651,7 +2651,7 @@ function whereTerm(
         reason: 'invalid-query',
         message: `cosmo: ${
           subjectAt(ctx, scope.model.key, [...at, key])
-        }: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } } (specs/column-refs.md)`,
+        }: a column reference goes in an operator's value — { col: { gt: { $ref: 'other' } } } (docs/column-references/outer-row.md)`,
       });
     } else if (scope.model.meta.relations[key] !== undefined) {
       terms.push(

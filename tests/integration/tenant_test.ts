@@ -337,7 +337,7 @@ test('tenant scopes (B260)', async (t) => {
           assert(ok.code === 0, `generate: ${ok.err}`);
           assertContains(
             ok.err,
-            "cosmo generate: comment: belongs to task (tenant-scoped by workspace_id) but has no workspace_id — it is not scoped, and a scoped client reads every tenant's comment rows by their own key; add the column (docs/tenancy.md)",
+            "cosmo generate: comment: belongs to task (tenant-scoped by workspace_id) but has no workspace_id — it is not scoped, and a scoped client reads every tenant's comment rows by their own key; add the column (docs/tenancy/declaring.md)",
           );
           assertContains(
             ok.err,
@@ -355,7 +355,7 @@ test('tenant scopes (B260)', async (t) => {
           // B283: a tagged table's key into another leaves the tenant out.
           assertContains(
             ok.err,
-            "cosmo generate: taskLabel.Label: the foreign key (label_id) → labels leaves out workspace_id, so the database accepts a reference to another tenant's label (a scoped client refuses one; $execute does not) — key it (workspace_id, label_id) → labels (workspace_id, id) (docs/tenancy.md)",
+            "cosmo generate: taskLabel.Label: the foreign key (label_id) → labels leaves out workspace_id, so the database accepts a reference to another tenant's label (a scoped client refuses one; $execute does not) — key it (workspace_id, label_id) → labels (workspace_id, id) (docs/tenancy/declaring.md)",
           );
           // B284: the one table the tenant columns reference is the root.
           assertSame(

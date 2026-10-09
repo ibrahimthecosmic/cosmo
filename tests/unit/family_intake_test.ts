@@ -219,7 +219,7 @@ test('family intake: the messages name the path and the carrier', () => {
       () => client.row.updateMany({ where: {}, data: { flag: 1 } }).toSQL(),
       'flag write',
     ),
-    'cosmo: `data.flag`: a `boolean` column takes true or false, got 1 (specs/mutation-payloads.md)',
+    'cosmo: `data.flag`: a `boolean` column takes true or false, got 1 (docs/postgres-types/README.md)',
     'a boolean write',
   );
   assertEq(
@@ -237,7 +237,7 @@ test('family intake: the messages name the path and the carrier', () => {
       () => client.row.create({ data: { flags: [true, 'x'] } }).toSQL(),
       'flags write',
     ),
-    'cosmo: `data.flags[1]`: a `boolean[]` column takes true or false, got "x" (specs/mutation-payloads.md)',
+    'cosmo: `data.flags[1]`: a `boolean[]` column takes true or false, got "x" (docs/postgres-types/README.md)',
     'a boolean list write',
   );
   assertEq(
@@ -253,7 +253,7 @@ test('family intake: the messages name the path and the carrier', () => {
       () => client.row.create({ data: { blob: 'zz' } }).toSQL(),
       'blob',
     ),
-    'cosmo: `data.blob`: a `bytea` column takes bytes (a Uint8Array), got "zz" (specs/mutation-payloads.md)',
+    'cosmo: `data.blob`: a `bytea` column takes bytes (a Uint8Array), got "zz" (docs/postgres-types/README.md)',
     'bytea takes bytes only',
   );
   assertEq(
@@ -261,7 +261,7 @@ test('family intake: the messages name the path and the carrier', () => {
       () => client.row.create({ data: { day: 'yesterday' } }).toSQL(),
       'day',
     ),
-    'cosmo: `data.day`: a `date` column takes a Date or a date string, got "yesterday" (specs/mutation-payloads.md)',
+    'cosmo: `data.day`: a `date` column takes a Date or a date string, got "yesterday" (docs/postgres-types/README.md)',
     'an unparseable date write',
   );
   assertEq(
@@ -489,7 +489,7 @@ test('edges: a fraction against an integer column (B150)', () => {
       () => client.row.create({ data: { num: 1.5 } }).toSQL(),
       'message',
     ),
-    'cosmo: `data.num`: a `integer` column takes a whole number, got 1.5 (specs/mutation-payloads.md)',
+    'cosmo: `data.num`: a `integer` column takes a whole number, got 1.5 (docs/postgres-types/README.md)',
     'the write message',
   );
   // NaN and the infinities stay Postgres's to refuse, as before.
@@ -572,7 +572,7 @@ test('lists: a multi-dimensional write or filter is rectangular (B147)', () => {
       () => client.row.create({ data: { nums: [[1, 2], [3]] } }).toSQL(),
       'ragged write',
     ),
-    'cosmo: `data.nums[1]`: a multi-dimensional `integer[]` value is rectangular — every element at one depth is an array of the same length, or none is (specs/mutation-payloads.md)',
+    'cosmo: `data.nums[1]`: a multi-dimensional `integer[]` value is rectangular — every element at one depth is an array of the same length, or none is (docs/postgres-types/arrays.md)',
     'a ragged write',
   );
   refused(
@@ -595,7 +595,7 @@ test('lists: a multi-dimensional write or filter is rectangular (B147)', () => {
       () => client.row.create({ data: { nums: [[1, true]] } }).toSQL(),
       'a leaf',
     ),
-    'cosmo: `data.nums[0][1]`: a `integer[]` column takes a number value, got true (specs/mutation-payloads.md)',
+    'cosmo: `data.nums[0][1]`: a `integer[]` column takes a number value, got true (docs/postgres-types/README.md)',
     'a leaf is checked',
   );
   assert(
@@ -1173,7 +1173,7 @@ test('decode: no value at all names the pooler, not a type change (B143)', () =>
   }
   assertEq(
     message,
-    'cosmo: label.id (integer in the metadata artifact) decodes as a number, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment.md)',
+    'cosmo: label.id (integer in the metadata artifact) decodes as a number, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment/poolers.md)',
     'message',
   );
 });

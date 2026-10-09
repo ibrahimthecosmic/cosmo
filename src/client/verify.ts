@@ -474,7 +474,7 @@ export async function unpublishedGenerated(
         model: byTable.get(relation)!.key,
         relation,
         message:
-          `${relation}: Postgres refuses every UPDATE and DELETE on it — its REPLICA IDENTITY FULL holds ${fix} (docs/deployment.md "Moving to a new Postgres major")`,
+          `${relation}: Postgres refuses every UPDATE and DELETE on it — its REPLICA IDENTITY FULL holds ${fix} (docs/deployment/request-json.md "Moving to a new Postgres major")`,
       };
     });
 }

@@ -1723,7 +1723,7 @@ CREATE TABLE sq_c (id int);
         const result = await run();
         assertContains(
           result.err,
-          `${EARLY} is pending but sorts before an applied migration, and no applied migration's file is on disk — if another project migrates this database with the same ledger, those are its rows: give each project a \`project\` in cosmo.json (or its own \`migrations.table\`) and do not squash them; if it replaces them, add \`-- cosmo: squashes ${A} .. ${A}\` to its leading comments (docs/migrations.md "Squashing history")`,
+          `${EARLY} is pending but sorts before an applied migration, and no applied migration's file is on disk — if another project migrates this database with the same ledger, those are its rows: give each project a \`project\` in cosmo.json (or its own \`migrations.table\`) and do not squash them; if it replaces them, add \`-- cosmo: squashes ${A} .. ${A}\` to its leading comments (docs/migrations/from-code.md "Squashing history")`,
         );
       },
     );

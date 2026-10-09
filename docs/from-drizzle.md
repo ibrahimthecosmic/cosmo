@@ -8,7 +8,7 @@ every value difference was a Drizzle default (a `date` read as a string, a
 `text[]` NULL element read as `"NULL"`). This page is the reflex table for the
 port, and the recipe for the migrations folder.
 
-The snippets run against [`examples/blog/`](../examples/blog/): authors, posts
+The snippets run against [`examples/blog/`](../examples/blog): authors, posts
 (translated, soft-deletable), comments.
 
 ```ts
@@ -29,18 +29,18 @@ const client = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>(
 
 ## Schema and workflow
 
-| Drizzle                            | cosmo                                                                                                                                                               |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pgTable(…)` schema in TypeScript  | The database is the source: `cosmo pull` writes the base interfaces, your entry file extends them ([the schema workflow](schema-workflow.md)).                      |
-| `drizzle-kit pull`                 | `cosmo pull` — it reads `bytea`, enums, domains, partitions and views as well.                                                                                      |
-| `drizzle-kit generate` / `migrate` | `cosmo migrate`: hand-written SQL files and a checksummed ledger ([migrations](migrations.md)); no diffing from the models. The folder needs renaming once — below. |
-| `relations(…)` for the query API   | Pulled from foreign keys (`HasMany`, `BelongsTo`, through relations), or declared in the entry file.                                                                |
-| `drizzle(pool)`                    | `createClient<Models>({ connection, metadata })`.                                                                                                                   |
-| ``db.execute(sql`…`)``             | `` client.$execute`…` `` — the postgres.js tagged template itself.                                                                                                  |
-| `db.transaction(async (tx) => …)`  | `client.$transaction(async (tx) => …)`, with isolation, `retry` and savepoints ([transactions](transactions.md)).                                                   |
-| `.$type<T>()` on a `jsonb` column  | `Json<T>` in the entry file narrows the column; filters follow the shape.                                                                                           |
-| `mode: 'string'` / `mode: 'date'`  | Every date-family column reads as a `Date` — a naive `timestamp` as its UTC wall clock, `infinity` as JavaScript's extreme ([Postgres types](postgres-types.md)).   |
-| `bigint({ mode: 'bigint' })`       | `int8` is a `bigint` always; `numeric` a string, as in Drizzle.                                                                                                     |
+| Drizzle                            | cosmo                                                                                                                                                                      |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pgTable(…)` schema in TypeScript  | The database is the source: `cosmo pull` writes the base interfaces, your entry file extends them ([the schema workflow](schema-workflow/README.md)).                      |
+| `drizzle-kit pull`                 | `cosmo pull` — it reads `bytea`, enums, domains, partitions and views as well.                                                                                             |
+| `drizzle-kit generate` / `migrate` | `cosmo migrate`: hand-written SQL files and a checksummed ledger ([migrations](migrations/README.md)); no diffing from the models. The folder needs renaming once — below. |
+| `relations(…)` for the query API   | Pulled from foreign keys (`HasMany`, `BelongsTo`, through relations), or declared in the entry file.                                                                       |
+| `drizzle(pool)`                    | `createClient<Models>({ connection, metadata })`.                                                                                                                          |
+| ``db.execute(sql`…`)``             | `` client.$execute`…` `` — the postgres.js tagged template itself.                                                                                                         |
+| `db.transaction(async (tx) => …)`  | `client.$transaction(async (tx) => …)`, with isolation, `retry` and savepoints ([transactions](transactions/README.md)).                                                   |
+| `.$type<T>()` on a `jsonb` column  | `Json<T>` in the entry file narrows the column; filters follow the shape.                                                                                                  |
+| `mode: 'string'` / `mode: 'date'`  | Every date-family column reads as a `Date` — a naive `timestamp` as its UTC wall clock, `infinity` as JavaScript's extreme ([Postgres types](postgres-types/README.md)).   |
+| `bigint({ mode: 'bigint' })`       | `int8` is a `bigint` always; `numeric` a string, as in Drizzle.                                                                                                            |
 
 ### The migrations folder
 
@@ -67,18 +67,18 @@ folder is not `.sql`, so both are ignored. Its own ledger,
 
 ## Queries
 
-| Drizzle                                                 | cosmo                                                                                                                                           |
-| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `where(and(eq(t.a, x), cond ? eq(t.b, y) : undefined))` | `where: { a: x, ...(cond ? { b: y } : {}) }` — an `undefined` value in a filter is refused, naming its path, rather than dropped.               |
-| `.orderBy(desc(t.createdAt)).offset(37).limit(5)`       | `{ orderBy: { createdAt: 'desc' }, offset: 37, pageSize: 5 }`; numbered pages are `page` / `pageSize`, keyset ones `cursor` / `take`.           |
-| `inArray(t.id, [])` / `notInArray(t.id, [])`            | `{ in: [] }` matches nothing, `{ notIn: [] }` everything — the same.                                                                            |
-| ``where(sql`…`)``                                       | ``where: { $sql: (col, sql) => sql`…` }`` ([raw SQL](raw-sql.md)).                                                                              |
-| ``groupBy(sql`date_trunc('day', ${t.createdAt})`)``     | An argless `CustomSql<Date>` column in `by` ([custom columns](custom-columns.md#sql-expressions)).                                              |
-| `db.query.posts.findMany({ with: { comments: true } })` | `findMany({ include: { Comments: true } })` — with `where`, `orderBy`, `pageSize` and `offset` per relation.                                    |
-| `.insert(t).values(rows)`                               | `createMany({ data: rows })`, a count — one statement for any number of plain rows.                                                             |
-| `.returning()`                                          | `stream: true` with `select` on the bulk verb: a `createMany` stream writes 1,000 rows a statement; the others write one per row.               |
-| `.onConflictDoNothing()`                                | `skipDuplicates: true`.                                                                                                                         |
-| `.onConflictDoUpdate({ target, set })`                  | `createMany({ data, onConflict: { target, update } })` — `update: 'all'` takes every column the rows set ([querying](querying.md#bulk-upsert)). |
+| Drizzle                                                 | cosmo                                                                                                                                                       |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `where(and(eq(t.a, x), cond ? eq(t.b, y) : undefined))` | `where: { a: x, ...(cond ? { b: y } : {}) }` — an `undefined` value in a filter is refused, naming its path, rather than dropped.                           |
+| `.orderBy(desc(t.createdAt)).offset(37).limit(5)`       | `{ orderBy: { createdAt: 'desc' }, offset: 37, pageSize: 5 }`; numbered pages are `page` / `pageSize`, keyset ones `cursor` / `take`.                       |
+| `inArray(t.id, [])` / `notInArray(t.id, [])`            | `{ in: [] }` matches nothing, `{ notIn: [] }` everything — the same.                                                                                        |
+| ``where(sql`…`)``                                       | ``where: { $sql: (col, sql) => sql`…` }`` ([raw SQL](raw-sql.md)).                                                                                          |
+| ``groupBy(sql`date_trunc('day', ${t.createdAt})`)``     | An argless `CustomSql<Date>` column in `by` ([custom columns](custom-columns/sql-expressions.md#sql-expressions)).                                          |
+| `db.query.posts.findMany({ with: { comments: true } })` | `findMany({ include: { Comments: true } })` — with `where`, `orderBy`, `pageSize` and `offset` per relation.                                                |
+| `.insert(t).values(rows)`                               | `createMany({ data: rows })`, a count — one statement for any number of plain rows.                                                                         |
+| `.returning()`                                          | `stream: true` with `select` on the bulk verb: a `createMany` stream writes 1,000 rows a statement; the others write one per row.                           |
+| `.onConflictDoNothing()`                                | `skipDuplicates: true`.                                                                                                                                     |
+| `.onConflictDoUpdate({ target, set })`                  | `createMany({ data, onConflict: { target, update } })` — `update: 'all'` takes every column the rows set ([querying](querying/bulk-writes.md#bulk-upsert)). |
 
 ```ts
 declare const authorId: number | undefined; // from a query string

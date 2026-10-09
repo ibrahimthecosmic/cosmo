@@ -400,7 +400,7 @@ export type Models = { post: ModelEntry<Post> };
       assert(key.code !== 0, 'a primary key');
       assertContains(
         key.err,
-        'cosmo: post.id: cannot be a Codec column — a primary key is row identity, compared as stored (specs/extensible-scalars.md)',
+        'cosmo: post.id: cannot be a Codec column — a primary key is row identity, compared as stored (docs/extensible-scalars/encoded-columns.md)',
       );
       for (
         const [post, why] of [

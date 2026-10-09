@@ -53,7 +53,7 @@ export function settingsCheck(instances: readonly Sql[]): () => void {
               name === 'DateStyle'
                 ? 'ISO dates'
                 : "intervals in the 'postgres' style"
-            } — open the postgres() instance with \`connection: { DateStyle: 'ISO, MDY', IntervalStyle: 'postgres' }\`, or pass cosmo the URL and it pins both (docs/deployment.md)`,
+            } — open the postgres() instance with \`connection: { DateStyle: 'ISO, MDY', IntervalStyle: 'postgres' }\`, or pass cosmo the URL and it pins both (docs/deployment/poolers.md)`,
         });
       }
     }
@@ -83,7 +83,7 @@ export function settingsDifferences(
     message:
       `the server's ${name} is ${actual}, and cosmo reads ${expected} — set it for the app's database or role (\`ALTER DATABASE … SET ${name} = ${
         name === 'bytea_output' ? "'hex'" : '3'
-      }\`, or \`ALTER ROLE\`); a pooler rejects it as a startup parameter (docs/deployment.md)`,
+      }\`, or \`ALTER ROLE\`); a pooler rejects it as a startup parameter (docs/deployment/server-settings.md)`,
   });
   if (settings.bytea !== 'hex') {
     differences.push(setting('bytea_output', 'hex', settings.bytea));

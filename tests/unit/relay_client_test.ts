@@ -80,7 +80,7 @@ interface Recorded {
   subscribed: boolean[];
   lost: string[];
   resets: number;
-  /** What each `ready` negotiated (specs/relay-membership.md). */
+  /** What each `ready` negotiated (docs/relay/health.md). */
   membership: boolean[];
 }
 
@@ -126,7 +126,7 @@ function make(token: string | null = 'secret') {
   return { transport, counters, ...sink() };
 }
 
-/** A transport over an --ha pair (specs/relay-ha.md). */
+/** A transport over an --ha pair (docs/relay/running.md "Pointing a client at it"). */
 function makePair(urls: string[]) {
   FakeWebSocket.instances = [];
   const counters = newCounters().live;

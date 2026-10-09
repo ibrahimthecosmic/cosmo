@@ -104,7 +104,7 @@ export function renderPrometheus(metrics: RelayMetrics): string {
   one(
     'priority',
     'gauge',
-    "This process's priority among the set; higher wins, equal is no preference (specs/relay-ha.md).",
+    "This process's priority among the set; higher wins, equal is no preference (docs/relay/health.md).",
     metrics.priority,
   );
   one(
@@ -240,7 +240,7 @@ export function renderPrometheus(metrics: RelayMetrics): string {
   one(
     'matching_connections',
     'gauge',
-    'Connections whose registrations this relay matches (specs/relay-matching.md).',
+    'Connections whose registrations this relay matches (docs/relay/health.md).',
     metrics.matching.connections,
   );
   one(
@@ -264,7 +264,7 @@ export function renderPrometheus(metrics: RelayMetrics): string {
   one(
     'membership_registrations',
     'gauge',
-    'Registrations carrying membership keys (specs/relay-membership.md).',
+    'Registrations carrying membership keys (docs/relay/health.md).',
     metrics.matching.membership,
   );
   one(

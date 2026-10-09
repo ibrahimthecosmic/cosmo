@@ -145,7 +145,7 @@ and generate options its hand-off uses):
                          relay.txBytes; default 4 MiB).
   --ha                   relay: stand by when the slot is held and take it
                          over when it clears, instead of exiting (config:
-                         relay.ha; specs/relay-ha.md).
+                         relay.ha; docs/relay/failover.md).
   --acquire-interval <ms>
                          relay: how often a standby polls for the slot
                          (config: relay.acquireInterval; default 1000).

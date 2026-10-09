@@ -167,7 +167,7 @@ class LazyBytesHandle implements BytesHandle {
         new CosmoError({
           reason: 'invalid-query',
           message:
-            `cosmo: ${model}.${prop}.bytes() takes no arguments — stream({ chunk }) reads in chunks, slice(start, end) reads a range (specs/lazy-bytes.md)`,
+            `cosmo: ${model}.${prop}.bytes() takes no arguments — stream({ chunk }) reads in chunks, slice(start, end) reads a range (docs/postgres-types/lazy-bytes.md)`,
         }),
       );
     }
@@ -179,7 +179,7 @@ class LazyBytesHandle implements BytesHandle {
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: ${model}.${prop} is a BytesHandle, which has no JSON form — read its bytes first (\`await row.${prop}.bytes()\`), or leave ${prop} out of the select (specs/lazy-bytes.md)`,
+        `cosmo: ${model}.${prop} is a BytesHandle, which has no JSON form — read its bytes first (\`await row.${prop}.bytes()\`), or leave ${prop} out of the select (docs/postgres-types/lazy-bytes.md)`,
     });
   }
 
@@ -199,7 +199,7 @@ class LazyBytesHandle implements BytesHandle {
       throw new CosmoError({
         reason: 'invalid-state',
         message:
-          `cosmo: ${model}.${prop}: this BytesHandle was read inside a $transaction that has ended — read its bytes before the callback returns, or read the row again outside it (specs/lazy-bytes.md)`,
+          `cosmo: ${model}.${prop}: this BytesHandle was read inside a $transaction that has ended — read its bytes before the callback returns, or read the row again outside it (docs/postgres-types/lazy-bytes.md)`,
       });
     }
     const { sql } = reader;

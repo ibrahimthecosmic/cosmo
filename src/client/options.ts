@@ -81,11 +81,11 @@ const CONNECTION = group({
 }, [
   [
     'primary',
-    ' — the { primary, replicas } form names the writable node; a single node is the URL on its own (specs/read-replicas.md)',
+    ' — the { primary, replicas } form names the writable node; a single node is the URL on its own (docs/read-replicas.md)',
   ],
   [
     'replicas',
-    ' — the { primary, replicas } form routes reads to standbys; a single node is the URL on its own (specs/read-replicas.md)',
+    ' — the { primary, replicas } form routes reads to standbys; a single node is the URL on its own (docs/read-replicas.md)',
   ],
 ]);
 
@@ -100,7 +100,7 @@ const RELAY = group({
 }, [
   [
     'url',
-    " — the relay's ws:// or wss:// URL, or every relay of an --ha pair (specs/relay.md)",
+    ' — the relay\'s ws:// or wss:// URL, or every relay of an --ha pair (docs/relay/running.md "Pointing a client at it")',
   ],
 ]);
 
@@ -135,11 +135,11 @@ const READS = group({
 }, [
   [
     'ttl',
-    ' — an entry no mark ever reaches must still expire (specs/read-cache.md)',
+    ' — an entry no mark ever reaches must still expire (docs/read-cache.md)',
   ],
   [
     'models',
-    ' — a model absent from it never caches, so no models is no cache (specs/read-cache.md)',
+    ' — a model absent from it never caches, so no models is no cache (docs/read-cache.md)',
   ],
 ]);
 
@@ -178,7 +178,10 @@ const OPTIONS = group({
     'connection',
     ' — a connection URL, a postgres() instance, or { primary, replicas }',
   ],
-  ['metadata', ' — the artifact `cosmo generate` emitted (specs/metadata.md)'],
+  [
+    'metadata',
+    ' — the artifact `cosmo generate` emitted (docs/schema-workflow/cosmo-generate.md)',
+  ],
 ]);
 
 type Rec = Record<string, unknown>;

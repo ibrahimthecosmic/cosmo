@@ -256,7 +256,7 @@ export function setupError(error: Error): CosmoError | undefined {
     return new CosmoError({
       reason: 'server-setup',
       message:
-        `cosmo: live queries cannot stream: the server runs without logical decoding (${error.message}) — set wal_level = logical and restart the server (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag), see docs/deployment.md`,
+        `cosmo: live queries cannot stream: the server runs without logical decoding (${error.message}) — set wal_level = logical and restart the server (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag), see docs/deployment/poolers.md "Live queries on the server"`,
       cause: error,
     });
   }
@@ -264,7 +264,7 @@ export function setupError(error: Error): CosmoError | undefined {
     return new CosmoError({
       reason: 'server-setup',
       message:
-        `cosmo: live queries cannot stream: the database role may not open a replication connection (${error.message}) — grant it (ALTER ROLE <role> REPLICATION), or run a relay that streams for the app (docs/relay.md)`,
+        `cosmo: live queries cannot stream: the database role may not open a replication connection (${error.message}) — grant it (ALTER ROLE <role> REPLICATION), or run a relay that streams for the app (docs/relay/running.md)`,
       cause: error,
     });
   }
@@ -283,7 +283,7 @@ export function transientSetup(error: Error): CosmoError | undefined {
     return new CosmoError({
       reason: 'live-stream',
       message:
-        `cosmo: live queries cannot stream: every replication slot is in use (${error.message}) — other consumers hold them all (pg_replication_slots lists them); cosmo retries in the background and takes the next one freed. Raise max_replication_slots, or run a relay (docs/relay.md) so many apps share one slot`,
+        `cosmo: live queries cannot stream: every replication slot is in use (${error.message}) — other consumers hold them all (pg_replication_slots lists them); cosmo retries in the background and takes the next one freed. Raise max_replication_slots, or run a relay (docs/relay/running.md) so many apps share one slot`,
       cause: error,
     });
   }
@@ -1140,7 +1140,7 @@ export class LiveEngine {
         reason: 'server-setup',
         message: `cosmo: publication "${publication}" does not cover ${
           [...still].map((key) => `"${key}"`).join(', ')
-        } — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) after adding a model`,
+        } — run \`cosmo subscription-setup --publication ${publication}\` (docs/live-queries/prerequisites.md) after adding a model`,
       });
     }
   }
@@ -1208,7 +1208,7 @@ export class LiveEngine {
       throw new CosmoError({
         reason: 'server-setup',
         message:
-          `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (specs/cli.md) once, with sufficient privileges`,
+          `cosmo: publication "${publication}" does not exist in this database — run \`cosmo subscription-setup --publication ${publication}\` (docs/live-queries/prerequisites.md) once, with sufficient privileges`,
       });
     }
     this.tableList = !rows[0].allTables;

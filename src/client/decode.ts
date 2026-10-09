@@ -485,7 +485,7 @@ export function driftError(
     return new CosmoError({
       reason: 'unexpected-value',
       message:
-        `cosmo: ${label} decodes as ${carrier}, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment.md)`,
+        `cosmo: ${label} decodes as ${carrier}, but the database sent no value for this column — a connection shared by a pooler that does not keep prepared statements? (docs/deployment/poolers.md)`,
     });
   }
   return new CosmoError({

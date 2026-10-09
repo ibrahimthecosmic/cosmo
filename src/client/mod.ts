@@ -349,7 +349,7 @@ function resolveSlot(
     throw new CosmoError({
       reason: 'invalid-option',
       message:
-        `cosmo: subscribe.slot "${configured}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters (specs/durable-slots.md)`,
+        `cosmo: subscribe.slot "${configured}" is not a valid replication slot name — use lowercase letters, digits and underscores, 1–63 characters (docs/durable-slots.md)`,
     });
   }
   if (inherited !== null && inherited !== configured) {

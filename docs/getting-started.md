@@ -3,7 +3,8 @@
 From an empty directory to a query and a live query, with nothing but the CLI
 and an editor. You need Node 26 (24 works too), pnpm, and a Postgres 13 or newer
 server; the live query at the end also needs `wal_level = logical` and a role
-with `REPLICATION` ([deployment](deployment.md#live-queries-on-the-server)).
+with `REPLICATION`
+([deployment](deployment/poolers.md#live-queries-on-the-server)).
 
 ## 1. A project
 
@@ -126,6 +127,30 @@ fetch `github:` dependencies.
 4. `pnpm exec cosmo subscription-setup` after adding a model live queries read.
 
 An id column declared `bigserial` or `bigint` reads as a JavaScript `bigint`
-([querying](querying.md#bigint-ids)). From here,
-[the schema workflow](schema-workflow.md) covers relations and the entry file,
-and [querying](querying.md) the rest of the read and write surface.
+([querying](querying/filters.md#bigint-ids)). From here,
+[the schema workflow](schema-workflow/README.md) covers relations and the entry
+file, and [querying](querying/README.md) the rest of the read and write surface.
+
+## 7. Working with a coding agent
+
+An agent (Claude Code, Codex, Cursor, …) has never seen cosmo: it knows what it
+reads in your project. Paste this into the project's `CLAUDE.md` or `AGENTS.md`
+so it reads the right small file first instead of guessing from another ORM's
+habits or reading cosmo's type sources:
+
+<!-- docs-check: skip -->
+
+```md
+## Database: cosmo
+
+This project uses cosmo (a type-first Postgres ORM). Before writing or changing
+a query, read `node_modules/cosmo/docs/agents.md` (a one-page map), then only
+the one guide file it names for the question. Do not read cosmo's `src/` or
+`dist/`, the generated `*.meta.json` / `cosmo.metadata.json`, or all of
+`src/models.base.ts` (grep it for one interface).
+
+Schema changes: `npx cosmo migrate new <name>` → write the SQL →
+`npx cosmo migrate` → register a new model in `src/models.ts` →
+`npx cosmo generate`. `npx cosmo generate --check` must pass before a commit. An
+error message names the guide file that explains it.
+```

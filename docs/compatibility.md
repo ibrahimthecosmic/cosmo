@@ -99,6 +99,8 @@ CreatePayload
 CreateQuery
 CursorFindManyQuery
 CursorPaginatedResult
+CursorToken
+CursorValues
 Custom
 CustomConfig
 CustomResolver
@@ -268,7 +270,7 @@ editor shows on hover. They are **not covered**: any release may rename, reshape
 or remove one. Write the public type that contains one instead.
 
 <details>
-<summary>The machinery type exports (172)</summary>
+<summary>The machinery type exports (173)</summary>
 
 <!-- surface: cosmo machinery -->
 
@@ -352,6 +354,7 @@ MaterializedTag
 MinMaxFields
 NoListUpdateRefs
 NoRefs
+NotAVerb
 NullableKey
 NumericPure
 NumericTag
@@ -488,8 +491,8 @@ value) stays refused.
 
 ### Errors
 
-- The class hierarchy in [errors.md](errors.md), each class's fields, and its
-  constructor: one options object, the message derived when omitted (B231).
+- The class hierarchy in [errors.md](errors/README.md), each class's fields, and
+  its constructor: one options object, the message derived when omitted (B231).
 - `reason` on an error cosmo raises as the base `CosmoError`, from the closed
   set `CosmoErrorReason` lists. A new reason may arrive in a minor release; an
   existing one keeps its meaning.

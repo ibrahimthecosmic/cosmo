@@ -261,7 +261,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         message:
           `cosmo: ${model.key}: \`subscribe.throttle\` is a non-negative number of milliseconds, ${TIMER_BOUND} — got ${
             showValue(throttle)
-          } (specs/subscriptions.md)`,
+          } (docs/live-queries/refreshes.md "Throttling")`,
       });
     }
     this.throttle = throttle ?? live.throttle;
@@ -276,7 +276,7 @@ abstract class BaseLive extends EventEmitter implements ShareMember {
         message:
           `cosmo: ${model.key}: \`subscribe.every\` is an interval in milliseconds, a positive number ${TIMER_BOUND} — got ${
             showValue(every)
-          } (specs/subscriptions.md)`,
+          } (docs/live-queries/refreshes.md "Throttling")`,
       });
     }
     this.every = every;
@@ -1511,7 +1511,7 @@ class ListLive extends PaginatedLive {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          'cosmo: patch() cannot switch an offset PaginatedResult into cursor mode (specs/pagination.md)',
+          'cosmo: patch() cannot switch an offset PaginatedResult into cursor mode (docs/querying/pagination.md)',
       });
     }
   }
@@ -1763,7 +1763,7 @@ class CursorLive extends BaseLive {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          'cosmo: a CursorPaginatedResult patch needs `cursor` + `take` and no `page`/`pageSize` (specs/pagination.md)',
+          'cosmo: a CursorPaginatedResult patch needs `cursor` + `take` and no `page`/`pageSize` (docs/querying/pagination.md)',
       });
     }
   }

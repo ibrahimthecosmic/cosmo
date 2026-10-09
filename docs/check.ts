@@ -46,6 +46,15 @@ interface Probe {
   source: string;
   /** probe line (1-based) → `docs/<guide>.md:<line>` */
   origin: string[];
+  /** `--run`: `__docLine` (1-based) → the guide file and line it marks. */
+  runOrigins: string[];
+}
+
+/** One file of a guide: a whole guide, or one part of a guide directory
+ * (B427) — `querying/pagination.md`. */
+interface GuidePart {
+  label: string;
+  markdown: string;
 }
 
 /** A block the run leaves out (B277): illustrative only — a schema of its
@@ -59,111 +68,143 @@ const NO_RUN = '<!-- docs-check: no-run -->';
  * preceded by `__docLine = <guide line>`, which docs/run-guide.ts reports
  * when something throws. */
 function extract(
-  guide: string,
-  markdown: string,
+  name: string,
+  parts: GuidePart[],
   run = false,
 ): Probe | undefined {
-  const lines = markdown.split('\n');
   const imports: string[] = [];
   const body: string[] = [];
   const bodyOrigin: string[] = [];
-  let skipNext = false;
-  let noRun = false;
+  const runOrigins: string[] = [];
   let checked = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.trim() === SKIP) {
-      skipNext = true;
-      continue;
-    }
-    if (line.trim() === NO_RUN) {
-      noRun = true;
-      continue;
-    }
-    if (!line.startsWith('```')) {
-      if (line.trim() !== '') skipNext = noRun = false;
-      continue;
-    }
-    const info = line.slice(3).trim();
-    const fence = i;
-    const block: { text: string; n: number }[] = [];
-    while (++i < lines.length && !lines[i].startsWith('```')) {
-      block.push({ text: lines[i], n: i + 1 });
-    }
-    const skipped = info !== 'ts' || skipNext;
-    const unrun = run && noRun;
-    if (!skipped) checked++;
-    skipNext = noRun = false;
-    if (skipped) continue;
-    const code: { text: string; n: number }[] = [];
-    for (let k = 0; k < block.length; k++) {
-      if (!/^import\b/.test(block[k].text)) {
-        code.push(block[k]);
+  for (const { label: guide, markdown } of parts) {
+    const lines = markdown.split('\n');
+    let skipNext = false;
+    let noRun = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.trim() === SKIP) {
+        skipNext = true;
         continue;
       }
-      // Hoist the whole import statement (it may span lines).
-      let statement = block[k].text;
-      while (!/;\s*$/.test(statement) && k + 1 < block.length) {
-        statement += '\n' + block[++k].text;
+      if (line.trim() === NO_RUN) {
+        noRun = true;
+        continue;
       }
-      const rewritten = statement.replace(
-        /from '\.\/([^']+)'/,
-        (_, file: string) => `from '${pathToFileURL(join(schema, file))}'`,
-      );
-      if (!imports.includes(rewritten)) imports.push(rewritten);
-    }
-    // A block left out of the run still lends its imports to the rest.
-    if (unrun) continue;
-    body.push(`// ---- ${guide}:${fence + 1}`);
-    bodyOrigin.push(`${guide}:${fence + 1}`);
-    if (!run) {
-      for (const { text, n } of code) {
-        body.push(text);
-        bodyOrigin.push(`${guide}:${n}`);
+      if (!line.startsWith('```')) {
+        if (line.trim() !== '') skipNext = noRun = false;
+        continue;
       }
-      continue;
-    }
-    const starts = statementStarts(code.map(({ text }) => text));
-    const rejected = new Set<number>();
-    code.forEach(({ text }, k) => {
-      if (!/@ts-expect-error/.test(text)) return;
-      // The line it applies to is the next code line (the directive's
-      // comment may run on); its statement, the last start at or before it.
-      let target = k + 1;
-      while (
-        target < code.length &&
-        /^\s*(\/\/.*)?$/.test(code[target].text)
-      ) target++;
-      rejected.add(starts.filter((start) => start <= target).at(-1) ?? 0);
-    });
-    let current = -1;
-    for (const [k, { text, n }] of code.entries()) {
-      if (starts.includes(k)) {
-        current = k;
-        if (!rejected.has(k)) {
-          body.push(`(globalThis as { __docLine?: number }).__docLine = ${n};`);
+      const info = line.slice(3).trim();
+      const fence = i;
+      const block: { text: string; n: number }[] = [];
+      while (++i < lines.length && !lines[i].startsWith('```')) {
+        block.push({ text: lines[i], n: i + 1 });
+      }
+      const skipped = info !== 'ts' || skipNext;
+      const unrun = run && noRun;
+      if (!skipped) checked++;
+      skipNext = noRun = false;
+      if (skipped) continue;
+      const code: { text: string; n: number }[] = [];
+      for (let k = 0; k < block.length; k++) {
+        if (!/^import\b/.test(block[k].text)) {
+          code.push(block[k]);
+          continue;
+        }
+        // Hoist the whole import statement (it may span lines).
+        let statement = block[k].text;
+        while (!/;\s*$/.test(statement) && k + 1 < block.length) {
+          statement += '\n' + block[++k].text;
+        }
+        const rewritten = statement.replace(
+          /from '\.\/([^']+)'/,
+          (_, file: string) => `from '${pathToFileURL(join(schema, file))}'`,
+        );
+        if (!imports.includes(rewritten)) imports.push(rewritten);
+      }
+      // A block left out of the run still lends its imports to the rest.
+      if (unrun) continue;
+      body.push(`// ---- ${guide}:${fence + 1}`);
+      bodyOrigin.push(`${guide}:${fence + 1}`);
+      if (!run) {
+        for (const { text, n } of code) {
+          body.push(text);
           bodyOrigin.push(`${guide}:${n}`);
         }
+        continue;
       }
-      // A `declare`d input is erased: run as absent, it is `undefined`.
-      const declared = text.replace(
-        /^(\s*)declare const (\w+): ([^=;]+);/,
-        '$1const $2 = undefined as unknown as $3;',
-      );
-      body.push(rejected.has(current) ? `// ${text}` : declared);
-      bodyOrigin.push(`${guide}:${n}`);
+      const starts = statementStarts(code.map(({ text }) => text));
+      const rejected = new Set<number>();
+      code.forEach(({ text }, k) => {
+        if (!/@ts-expect-error/.test(text)) return;
+        // The line it applies to is the next code line (the directive's
+        // comment may run on); its statement, the last start at or before it.
+        let target = k + 1;
+        while (
+          target < code.length &&
+          /^\s*(\/\/.*)?$/.test(code[target].text)
+        ) target++;
+        rejected.add(starts.filter((start) => start <= target).at(-1) ?? 0);
+      });
+      let current = -1;
+      for (const [k, { text, n }] of code.entries()) {
+        if (starts.includes(k)) {
+          current = k;
+          if (!rejected.has(k)) {
+            body.push(
+              `(globalThis as { __docLine?: number }).__docLine = ${
+                runOrigins.push(`${guide}:${n}`)
+              };`,
+            );
+            bodyOrigin.push(`${guide}:${n}`);
+          }
+        }
+        // A `declare`d input is erased: run as absent, it is `undefined`.
+        const declared = text.replace(
+          /^(\s*)declare const (\w+): ([^=;]+);/,
+          '$1const $2 = undefined as unknown as $3;',
+        );
+        body.push(rejected.has(current) ? `// ${text}` : declared);
+        bodyOrigin.push(`${guide}:${n}`);
+      }
     }
   }
   if (checked === 0) return undefined;
-  const header = [`// probe for ${guide} — generated by docs/check.ts`];
+  const header = [`// probe for ${name} — generated by docs/check.ts`];
   const source = [...header, ...imports, '', ...body].join('\n') + '\n';
   const origin = [
-    ...header.map(() => guide),
-    ...imports.flatMap((statement) => statement.split('\n').map(() => guide)),
-    guide,
+    ...header.map(() => name),
+    ...imports.flatMap((statement) => statement.split('\n').map(() => name)),
+    name,
     ...bodyOrigin,
   ];
-  return { name: guide.replace(/\.md$/, '.ts'), source, origin };
+  return { name: name.replace(/\.md$/, '.ts'), source, origin, runOrigins };
+}
+
+/** A guide directory's files in reading order (B427): its README.md, then
+ * each part its "In this guide" list links, in that order. A part the list
+ * does not name fails the check — it would be unreachable from the index. */
+function guideParts(dir: string, name: string): GuidePart[] {
+  const index = readFileSync(join(dir, README), 'utf8');
+  const listed: string[] = [];
+  const at = index.indexOf('\n## In this guide');
+  for (const [, file] of index.slice(at).matchAll(/\]\(([\w-]+\.md)\)/g)) {
+    if (!listed.includes(file)) listed.push(file);
+  }
+  const present = readdirSync(dir).filter((f) => f.endsWith('.md'));
+  const stray = present.filter((f) => f !== README && !listed.includes(f));
+  if (at < 0 || stray.length > 0) {
+    throw new Error(
+      `docs/${name}/README.md: "In this guide" must list every part (missing: ${
+        stray.join(', ') || 'the list itself'
+      })`,
+    );
+  }
+  return [README, ...listed].map((file) => ({
+    label: `${name}/${file}`,
+    markdown: readFileSync(join(dir, file), 'utf8'),
+  }));
 }
 
 /** The lines (0-based) where a top-level statement of `lines` starts: a
@@ -268,21 +309,38 @@ function main(): number {
   // `check:docs README.md`); `--run` executes them instead (B277).
   const args = process.argv.slice(2);
   const run = args.includes('--run');
+  // A guide directory is named by itself, any of its files, or `<dir>.md`.
   const only = args.filter((arg) => arg !== '--run')
-    .map((arg) => arg.replace(/^docs\//, ''));
+    .map((arg) =>
+      arg.replace(/^docs\//, '').replace(/\/.*$/, '').replace(/\.md$/, '') +
+      '.md'
+    );
+  const single = (name: string, path: string) => ({
+    name,
+    parts: () => [{ label: name, markdown: readFileSync(path, 'utf8') }],
+  });
   const candidates = [
     // docs/README.md (the guide index) is a different file from the root
     // README this checks under the same bare name — excluded here so the
     // two never collide as candidates.
-    ...readdirSync(docs).filter((f) => f.endsWith('.md') && f !== README)
-      .map((name) => ({ name, path: join(docs, name) })),
-    { name: README, path: join(root, README) },
+    ...readdirSync(docs, { withFileTypes: true }).flatMap((entry) =>
+      entry.isFile() && entry.name.endsWith('.md') && entry.name !== README
+        ? [single(entry.name, join(docs, entry.name))]
+        : entry.isDirectory() &&
+            readdirSync(join(docs, entry.name)).includes(README)
+        ? [{
+          name: `${entry.name}.md`,
+          parts: () => guideParts(join(docs, entry.name), entry.name),
+        }]
+        : []
+    ),
+    single(README, join(root, README)),
   ];
   const guides = candidates
     .filter(({ name }) => only.length === 0 || only.includes(name))
     .sort((a, b) => a.name.localeCompare(b.name));
   const probes = guides
-    .map(({ name, path }) => extract(name, readFileSync(path, 'utf8'), run))
+    .map(({ name, parts }) => extract(name, parts(), run))
     .filter((probe): probe is Probe => probe !== undefined);
   if (probes.length === 0) {
     console.error('docs/check.ts: no checked snippets found');
@@ -432,7 +490,7 @@ function execute(probes: Probe[], files: string[], dir: string): number {
       const guide = displayPath(probe.name.replace(/\.ts$/, '.md'));
       const where = line === undefined || line === '0'
         ? guide
-        : `${guide}:${line}`;
+        : displayPath(probe.runOrigins[Number(line) - 1] ?? guide);
       const message = rest ??
         `no verdict: ${output.trim().split('\n').slice(-3).join(' / ')}`;
       console.log(`FAIL  ${where} ${message}`);

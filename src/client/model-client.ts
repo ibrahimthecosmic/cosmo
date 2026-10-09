@@ -409,11 +409,11 @@ const INTAKE: ReadonlyMap<string, VerbIntake> = new Map([
  * omitted key exactly like `where: {}` and rewrote the table (B64). */
 const REQUIRED_WHY: Readonly<Record<string, string>> = lookup({
   updateMany:
-    ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
+    ' — `where: {}` is the explicit spelling for every row; an omitted key never means the whole table (docs/querying/verbs.md)',
   deleteMany:
-    ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
+    ' — `where: {}` is the explicit spelling for every row; an omitted key never means the whole table (docs/querying/verbs.md)',
   restoreMany:
-    ' — `where: {}` is the explicit spelling for every row (specs/mutations.md: "an accidental table-wide update from an omitted key is the worst default in an ORM")',
+    ' — `where: {}` is the explicit spelling for every row; an omitted key never means the whole table (docs/querying/verbs.md)',
 });
 
 function isRecord(value: unknown): boolean {
@@ -593,7 +593,7 @@ function pageMode(model: RuntimeModel, query: Rec): void {
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: ${model.key}.findMany: \`offset\` cannot be combined with \`page\` — an offset page is { offset, pageSize }, a numbered one { page, pageSize } (specs/pagination.md)`,
+        `cosmo: ${model.key}.findMany: \`offset\` cannot be combined with \`page\` — an offset page is { offset, pageSize }, a numbered one { page, pageSize } (docs/querying/pagination.md)`,
     });
   }
   for (const key of ['take', 'skip']) {
@@ -601,7 +601,7 @@ function pageMode(model: RuntimeModel, query: Rec): void {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\`, or \`offset\`/\`pageSize\` (specs/pagination.md)`,
+          `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\`, or \`offset\`/\`pageSize\` (docs/querying/pagination.md)`,
       });
     }
   }
@@ -611,7 +611,7 @@ function pageMode(model: RuntimeModel, query: Rec): void {
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (specs/pagination.md)`,
+          `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (docs/querying/pagination.md)`,
       });
     }
   }
@@ -643,7 +643,7 @@ function liveUniqueGuard(model: RuntimeModel, verb: string, query: Rec): void {
         model.meta.columns[model.meta.deletedAt!].column
       } IS NULL), and ${
         verb === 'restore' ? 'a restore' : 'withDeleted / onlyDeleted'
-      } reaches deleted rows, where it may repeat — address the row by its primary key, found with findOne first (specs/soft-delete.md "Uniqueness")`,
+      } reaches deleted rows, where it may repeat — address the row by its primary key, found with findOne first (docs/soft-delete.md "Uniqueness")`,
     });
   }
 }
@@ -694,7 +694,7 @@ function bulkIntake(model: RuntimeModel, name: string, raw: unknown): Rec {
         throw new CosmoError({
           reason: 'invalid-query',
           message:
-            `cosmo: ${model.key}.${name}: \`${key}\` needs \`stream: true\` — a bulk verb resolves a count, which cannot be projected (specs/mutations.md)`,
+            `cosmo: ${model.key}.${name}: \`${key}\` needs \`stream: true\` — a bulk verb resolves a count, which cannot be projected (docs/querying/bulk-writes.md)`,
         });
       }
     }
@@ -708,7 +708,7 @@ function bulkIntake(model: RuntimeModel, name: string, raw: unknown): Rec {
       reason: 'invalid-query',
       message: `cosmo: ${model.key}.${name}: \`stream\` must be true, got ${
         showValue(query.stream)
-      } — the { chunk } form belongs to findMany (specs/streaming-reads.md)`,
+      } — the { chunk } form belongs to findMany (docs/streaming-reads.md)`,
     });
   }
   return query;
@@ -1315,7 +1315,7 @@ export function buildModelClient(
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          `cosmo: ${model.key}.${verb}: \`lock\` needs a transaction — a row lock outside one is released when the statement ends (specs/row-locking.md)`,
+          `cosmo: ${model.key}.${verb}: \`lock\` needs a transaction — a row lock outside one is released when the statement ends (docs/transactions/row-locks.md)`,
       });
     }
     if (isSubscribeQuery(query)) {
@@ -1344,8 +1344,21 @@ export function buildModelClient(
     return createSubscription(live, model, query, kind);
   };
 
+  /** Prisma's names for `findOne` (B430): a call says what to write, where
+   * it was `TypeError: … is not a function`. */
+  const notAVerb = (name: string, why: string) => () => {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${model.key}.${name} does not exist — use ${model.key}.findOne, which ${why} (docs/querying/verbs.md)`,
+    });
+  };
   const client: Rec = {
     cursorOf: (values: unknown) => cursorToken(model, values),
+    findFirst: notAVerb('findFirst', 'takes any where'),
+    findUnique: notAVerb('findUnique', 'takes a unique where too'),
+    findFirstOrThrow: notAVerb('findFirstOrThrow', 'returns null for no row'),
+    findUniqueOrThrow: notAVerb('findUniqueOrThrow', 'returns null for no row'),
     findOne: (raw: Rec = {}) => {
       const query = scoped(intake(model, 'findOne', raw));
       lockGuard('findOne', query);
@@ -1471,7 +1484,7 @@ export function buildModelClient(
           message:
             `cosmo: ${model.key}.$raw: the source must be a function taking the driver's \`sql\`, got ${
               showValue(source)
-            } (specs/raw-sql.md)`,
+            } (docs/raw-sql.md)`,
         });
       }
       const compileWith = (rest: Rec, sql?: Sql) => {
@@ -1671,7 +1684,7 @@ export function buildModelClient(
             throw new CosmoError({
               reason: 'invalid-query',
               message:
-                `cosmo: ${model.key}.createMany: \`onConflict\` cannot be combined with \`${key}\` (specs/mutations.md "Bulk upsert")`,
+                `cosmo: ${model.key}.createMany: \`onConflict\` cannot be combined with \`${key}\` (docs/querying/bulk-writes.md "Bulk upsert")`,
             });
           }
         }
@@ -1798,7 +1811,7 @@ export function buildModelClient(
             throw new CosmoError({
               reason: 'invalid-query',
               message:
-                `cosmo: cannot delete the last remaining translation of a ${model.key} row — remove the parent instead (specs/i18n.md)`,
+                `cosmo: cannot delete the last remaining translation of a ${model.key} row — remove the parent instead (docs/i18n.md)`,
             });
           }
           return row.remaining;
@@ -1926,7 +1939,7 @@ function scopedExecute(sql: ClientCore['sql'], ended: Ended): unknown {
     throw new CosmoError({
       reason: 'invalid-state',
       message:
-        `cosmo: $execute on a $transaction client that has already ${reason} — the transaction is over and its connection back in the pool; run the statement on the client, or inside another $transaction (specs/transactions.md)`,
+        `cosmo: $execute on a $transaction client that has already ${reason} — the transaction is over and its connection back in the pool; run the statement on the client, or inside another $transaction (docs/transactions/manual-form.md)`,
     });
   });
 }

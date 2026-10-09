@@ -434,14 +434,14 @@ function refuseEnded(core: ClientCore): void {
     throw new CosmoError({
       reason: 'invalid-state',
       message:
-        `cosmo: this query's $transaction lost its connection (${lost.code}) — the transaction rolled back; \`retry: true\` runs the callback again (specs/transactions.md)`,
+        `cosmo: this query's $transaction lost its connection (${lost.code}) — the transaction rolled back; \`retry: true\` runs the callback again (docs/transactions/manual-form.md)`,
       cause: lost,
     });
   }
   throw new CosmoError({
     reason: 'invalid-state',
     message:
-      `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (specs/transactions.md)`,
+      `cosmo: this query was created inside a $transaction that has already ${reason} — await it inside the transaction, or build it on the client to run it on its own (docs/transactions/manual-form.md)`,
   });
 }
 
@@ -720,7 +720,7 @@ function missingTranslation(
     seen.add(model);
     warn(
       'missing-translation',
-      `${model}.${prop} read null, but it is a required translated column and its row has no translation row — rows written outside cosmo (SQL seeds, migrations, other apps) must carry one (specs/i18n.md)`,
+      `${model}.${prop} read null, but it is a required translated column and its row has no translation row — rows written outside cosmo (SQL seeds, migrations, other apps) must carry one (docs/i18n.md)`,
     );
   };
 }
@@ -904,7 +904,7 @@ function markerError(
         reason: 'tenant-scope',
         message: `cosmo: ${op.model}.${op.verb}: ${
           tenant[1]
-        } is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written (specs/tenant-scopes.md)`,
+        } is not the scope's tenant — a scoped client writes its own tenant's rows only; nothing was written (docs/tenancy/writes.md)`,
       });
     }
     const reference = REFERENCE_MARKER.exec(wire.message);
@@ -915,7 +915,7 @@ function markerError(
           reference[1]
         } names another tenant's ${
           reference[2]
-        } — a scoped client writes references into its own tenant only (connect looks the row up through the scope); nothing was written (specs/tenant-scopes.md)`,
+        } — a scoped client writes references into its own tenant only (connect looks the row up through the scope); nothing was written (docs/tenancy/writes.md)`,
       });
     }
     const agree = AGREE_MARKER.exec(wire.message);
@@ -935,7 +935,7 @@ function markerError(
         reason: 'tenant-scope',
         message: `cosmo: ${op.model}.${op.verb}: ${
           move[1]
-        } links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (specs/tenant-scopes.md)`,
+        } links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (docs/tenancy/writes.md)`,
       });
     }
     if (compiled.raising !== true) return undefined;

@@ -59,7 +59,7 @@ function tenantColumn(
           configured === undefined
             ? 'cosmo.json sets no tenantKey'
             : `cosmo.json tenantKey is ${configured}`
-        } — one column scopes every model (specs/tenant-scopes.md)`,
+        } — one column scopes every model (docs/tenancy/declaring.md)`,
       );
     }
     if (found !== undefined && found.prop !== model.tenant) {
@@ -104,7 +104,7 @@ function tenantRoot(
     warn(
       `cosmo generate: the tenant columns reference ${
         [...found.keys()].sort().join(', ')
-      } — no one table is the tenant root, so a scoped client leaves their writes unaddressed by the scope (docs/tenancy.md)`,
+      } — no one table is the tenant root, so a scoped client leaves their writes unaddressed by the scope (docs/tenancy/declaring.md)`,
     );
     return undefined;
   }
@@ -157,7 +157,7 @@ function crossTenantKeys(models: Record<string, ModelMeta>): string[] {
           locals.join(', ')
         }) → ${target.table} (${targetTenant}, ${
           remote.join(', ')
-        }) (docs/tenancy.md)`,
+        }) (docs/tenancy/declaring.md)`,
       );
     }
   }
@@ -184,7 +184,7 @@ function unscopedChildren(models: Record<string, ModelMeta>): string[] {
           has ? `its ${column} is not tagged Tenant` : `has no ${column}`
         } — it is not scoped, and a scoped client reads every tenant's ${key} rows by their own key; ${
           has ? 'make the column NOT NULL and re-pull' : 'add the column'
-        } (docs/tenancy.md)`,
+        } (docs/tenancy/declaring.md)`,
       );
       break;
     }
@@ -216,7 +216,7 @@ export function generate(options: GenerateOptions): number {
     )
   ) {
     options.warn(
-      'cosmo generate: the introspection cache predates foreign-key actions — re-run `cosmo pull`, so a write whose key cascades or sets null returns the rows it left (B320)',
+      'cosmo generate: the introspection cache predates foreign-key actions — re-run `cosmo pull`, so a write whose key cascades or sets null returns the rows it left',
     );
   }
   if (!existsSync(entryPath)) {
@@ -386,14 +386,14 @@ function refuseBadOutputs(
       throw new UsageError(
         `cosmo generate: ${flag} ${given} is the ` +
           `${path === entryPath ? 'entry' : 'base'} file — generate would ` +
-          'overwrite the models it reads (specs/cli.md)',
+          'overwrite the models it reads (docs/schema-workflow/cosmo-generate.md)',
       );
     }
     if (!/\.[cm]?ts$/.test(path)) {
       throw new UsageError(
         `cosmo generate: ${flag} ${given} is not a TypeScript module — both ` +
           'outputs are `.ts`, and the artifact writes its data beside its ' +
-          'module as `.json` (specs/cli.md)',
+          'module as `.json` (docs/schema-workflow/cosmo-generate.md)',
       );
     }
   }

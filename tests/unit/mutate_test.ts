@@ -1158,7 +1158,7 @@ test('mutate: JsonNull writes the JSON document null, and nothing else (B360)', 
       compileCreate(ctx(), model('user'), {
         data: { email: 'a@x.com', name: JsonNull },
       }),
-    'cosmo: `data.name`: JsonNull writes the JSON document null, and this is a text column — write null for SQL NULL (specs/mutation-payloads.md)',
+    'cosmo: `data.name`: JsonNull writes the JSON document null, and this is a text column — write null for SQL NULL (docs/postgres-types/jsonb.md)',
     'a text column',
   );
   assertThrowsMessage(

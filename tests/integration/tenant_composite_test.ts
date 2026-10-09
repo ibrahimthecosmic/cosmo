@@ -346,7 +346,7 @@ test('composite keys carrying the tenant column (B312)', async (t) => {
           const move = (error: Error, call: string, link: string) =>
             assertContains(
               error.message,
-              `cosmo: ${call}: ${link} links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (specs/tenant-scopes.md)`,
+              `cosmo: ${call}: ${link} links a row of another tenant — the key carries the tenant column, so the link would move a row between tenants, which cosmo never does ($execute does it); nothing was written (docs/tenancy/writes.md)`,
             );
           move(
             await refused(raw.comment.update({

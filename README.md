@@ -2,6 +2,9 @@
 
 [![CI](https://github.com/ibrahimthecosmic/cosmo/actions/workflows/ci.yml/badge.svg)](https://github.com/ibrahimthecosmic/cosmo/actions/workflows/ci.yml)
 
+> **Coding agents:** read [`docs/agents.md`](docs/agents.md) — one page — before
+> this file, then the one guide file it names for the task.
+
 A type‑first, Postgres‑native ORM for **TypeScript**, running on both **Node.js
 and Deno**. The API is deliberately close to [Prisma](https://www.prisma.io/) —
 `findMany`, `where`, `select`, `include`, `create`, nested writes — but the
@@ -119,34 +122,40 @@ await client.$disconnect();
 
 Aggregates, `groupBy`, cursor pagination, nested writes, atomic updates,
 transactions with savepoints, and raw `$execute` round out the surface — see
-[Querying and writing](docs/querying.md) for the full read/write surface and
-[`specs/`](specs/README.md) for every feature's contract.
+[Querying and writing](docs/querying/README.md) for the full read/write surface
+and [`specs/`](specs/README.md) for every feature's contract.
 
 ## Guides
 
 [`docs/`](docs/README.md) holds task-oriented guides whose snippets are
 type-checked against the example schema:
-[coming from Prisma](docs/from-prisma.md), [from Kysely](docs/from-kysely.md),
-[querying and writing](docs/querying.md), [live queries](docs/live-queries.md),
-[translated columns](docs/i18n.md), [soft delete](docs/soft-delete.md),
-[durable slots](docs/durable-slots.md), [the relay](docs/relay.md),
-[custom columns](docs/custom-columns.md),
-[schema workflow](docs/schema-workflow.md), [migrations](docs/migrations.md),
-[errors](docs/errors.md), [observability](docs/observability.md),
-[column references](docs/column-references.md), [raw SQL](docs/raw-sql.md),
-[opaque columns and vectors](docs/extensible-scalars.md),
+[coming from Prisma](docs/from-prisma/README.md),
+[from Kysely](docs/from-kysely.md),
+[querying and writing](docs/querying/README.md),
+[live queries](docs/live-queries/README.md), [translated columns](docs/i18n.md),
+[soft delete](docs/soft-delete.md), [durable slots](docs/durable-slots.md),
+[the relay](docs/relay/README.md),
+[custom columns](docs/custom-columns/README.md),
+[schema workflow](docs/schema-workflow/README.md),
+[migrations](docs/migrations/README.md), [errors](docs/errors/README.md),
+[observability](docs/observability/README.md),
+[column references](docs/column-references/README.md),
+[raw SQL](docs/raw-sql.md),
+[opaque columns and vectors](docs/extensible-scalars/README.md),
 [timestamps and versions](docs/timestamps-versions.md),
 [generated columns](docs/generated-columns.md),
 [hidden columns](docs/hidden-columns.md),
 [streaming reads](docs/streaming-reads.md),
-[transactions](docs/transactions.md),
+[transactions](docs/transactions/README.md),
 [cancelling queries](docs/cancellation.md),
 [validating payloads](docs/validators.md),
 [seeding a database](docs/seeding.md), [read replicas](docs/read-replicas.md),
-[caching reads](docs/read-cache.md), [typing application code](docs/typing.md),
-[testing](docs/testing.md), [views and partitions](docs/views-and-partitions.md)
-and [Postgres types](docs/postgres-types.md) (PostGIS, full-text search, ranges,
-enums, JSON, arrays).
+[caching reads](docs/read-cache.md),
+[typing application code](docs/typing/README.md),
+[testing](docs/testing/README.md),
+[views and partitions](docs/views-and-partitions.md) and
+[Postgres types](docs/postgres-types/README.md) (PostGIS, full-text search,
+ranges, enums, JSON, arrays).
 
 ## Install (from GitHub — not published to npm)
 
@@ -301,11 +310,11 @@ parses it natively rather than transpiling it on start (and, with `--classes`,
 framework‑neutral shape classes for GraphQL/NestJS); `migrate` runs hand‑written
 SQL files one transaction each (`-- cosmo: no-transaction` opts a file out),
 checksums them into a ledger, and refuses edited or out‑of‑order history
-([guide](docs/migrations.md)); `seed` imports a module and hands its default
-export the client — URL, artifact and `$disconnect` included
+([guide](docs/migrations/README.md)); `seed` imports a module and hands its
+default export the client — URL, artifact and `$disconnect` included
 ([guide](docs/seeding.md)); `relay` owns one durable replication slot and fans
 its transactions out to app instances that then hold no slot and need no
-`REPLICATION` privilege ([guide](docs/relay.md)).
+`REPLICATION` privilege ([guide](docs/relay/README.md)).
 
 ## Repository layout
 
@@ -339,7 +348,7 @@ cosmo is licensed under the [Apache License 2.0](LICENSE), copyright 2026 MD.
 Ibrahim. Contributions are accepted under the same license (its section 5).
 
 The code you are meant to copy carries no obligations: everything under
-[`examples/`](examples/) and every code block in [`docs/`](docs/) is under the
+[`examples/`](examples) and every code block in [`docs/`](docs) is under the
 Zero-Clause BSD license ([0BSD](examples/LICENSE)) — paste it into your app
 without keeping a notice. The driver fork keeps postgres.js's
 [Unlicense](https://github.com/ibrahimthecosmic/postgres/blob/main/UNLICENSE).

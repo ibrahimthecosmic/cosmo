@@ -455,12 +455,12 @@ test('relation aggregates: refusals, before any SQL', () => {
     refusal(() => whereSql(where, modelKey), message, message);
   refusedWhere(
     { shop: { _avg: { rating: 1 } } },
-    "cosmo: item: `where.shop._avg` aggregates a list relation's rows — shop is to-one: filter its columns directly, `{ shop: { col: … } }` (specs/relation-aggregates.md)",
+    "cosmo: item: `where.shop._avg` aggregates a list relation's rows — shop is to-one: filter its columns directly, `{ shop: { col: … } }` (docs/querying/filters.md)",
     'item',
   );
   refusedWhere(
     { shop: { _count: 1 } },
-    "cosmo: item: `where.shop._count` aggregates a list relation's rows — shop is to-one: filter its columns directly, `{ shop: { col: … } }` (specs/relation-aggregates.md)",
+    "cosmo: item: `where.shop._count` aggregates a list relation's rows — shop is to-one: filter its columns directly, `{ shop: { col: … } }` (docs/querying/filters.md)",
     'item',
   );
   refusedWhere(
@@ -477,7 +477,7 @@ test('relation aggregates: refusals, before any SQL', () => {
   );
   refusedWhere(
     { items: { _avg: { sku: 1 } } },
-    'cosmo: item: `_avg.sku` needs a numeric column — it is string (specs/aggregates.md)',
+    'cosmo: item: `_avg.sku` needs a numeric column — it is string (docs/querying/aggregates.md)',
   );
   for (
     const [prop, family] of [['token', 'uuid'], ['meta', 'json'], [
@@ -487,20 +487,20 @@ test('relation aggregates: refusals, before any SQL', () => {
   ) {
     refusedWhere(
       { items: { _min: { [prop]: 'x' } } },
-      `cosmo: item: \`_min.${prop}\` needs a column Postgres can order — it is ${family} (specs/relation-aggregates.md)`,
+      `cosmo: item: \`_min.${prop}\` needs a column Postgres can order — it is ${family} (docs/querying/aggregates.md)`,
     );
   }
   refusedWhere(
     { items: { _avg: { friends: 1 } } },
-    'cosmo: shop: `where.items._avg.friends` (on item) is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
+    'cosmo: shop: `where.items._avg.friends` (on item) is a custom column — it has no value to aggregate here (docs/querying/filters.md)',
   );
   refusedWhere(
     { items: { _max: { rank: 1 } } },
-    'cosmo: shop: `where.items._max.rank` (on item) is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
+    'cosmo: shop: `where.items._max.rank` (on item) is a custom column — it has no value to aggregate here (docs/querying/filters.md)',
   );
   refusedWhere(
     { items: { _sum: { qty: { $ref: 'rating', where: {} } } } },
-    "cosmo: shop: `where.items._sum.qty` has 'where' beside `$ref` — a reference carries its path and `nullsEqual`, and an operator takes it as its value (specs/column-refs.md)",
+    "cosmo: shop: `where.items._sum.qty` has 'where' beside `$ref` — a reference carries its path and `nullsEqual`, and an operator takes it as its value (docs/column-references/outer-row.md)",
   );
   refusedWhere(
     { items: { _avg: { qty: { almost: 1 } } } },
@@ -509,15 +509,15 @@ test('relation aggregates: refusals, before any SQL', () => {
   // An undefined column or operator is refused, not dropped (B132).
   refusedWhere(
     { items: { _sum: { qty: undefined } } },
-    'cosmo: shop: `where.items._sum.qty` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)',
+    'cosmo: shop: `where.items._sum.qty` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (docs/querying/filters.md)',
   );
   refusedWhere(
     { items: { _sum: { qty: { gt: undefined } } } },
-    'cosmo: shop: `where.items._sum.qty.gt` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (specs/query-compilation.md)',
+    'cosmo: shop: `where.items._sum.qty.gt` is undefined — a filter refuses an undefined value instead of dropping the condition, which would match every row; leave the key out, or write {} for no condition (docs/querying/filters.md)',
   );
   refusedWhere(
     { items: { _avg: { qty: { gt: { $outer: 'rating' } } } } },
-    "cosmo: shop: `where.items._avg.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (specs/column-refs.md)",
+    "cosmo: shop: `where.items._avg.qty.gt` references the enclosing row with `$outer`, but no row encloses this `where` — `$outer` exists inside a relation filter (`X: { some: … }`, a to-one `X: { … }`, `_count`'s or an aggregate's `where`) and in an include's or a `_count` select's `where` (docs/column-references/outer-row.md)",
   );
   const refusedOrder = (orderBy: Rec, message: string) =>
     refusal(() => findText({ orderBy }), message, message);
@@ -532,7 +532,7 @@ test('relation aggregates: refusals, before any SQL', () => {
   refusedOrder({ items: {} }, toMany('an object'));
   refusedOrder(
     { items: { _avg: { sku: 'asc' } } },
-    'cosmo: item: `_avg.sku` needs a numeric column — it is string (specs/aggregates.md)',
+    'cosmo: item: `_avg.sku` needs a numeric column — it is string (docs/querying/aggregates.md)',
   );
   refusedOrder(
     { items: { _max: { addedAt: 'up' } } },
@@ -546,7 +546,7 @@ test('relation aggregates: aggregate() refuses a min Postgres does not have', ()
   refusal(
     () =>
       compileAggregate(aggCtx(), modelOf('item'), { _min: { token: true } }),
-    'cosmo: item: `_min.token` needs a column Postgres can order — it is uuid (specs/relation-aggregates.md)',
+    'cosmo: item: `_min.token` needs a column Postgres can order — it is uuid (docs/querying/aggregates.md)',
     'uuid _min',
   );
 });
@@ -766,7 +766,7 @@ test('aggregate projection: refusals, before any SQL', () => {
     compileFindMany(aggCtx(), modelOf('shop'), { select });
   refusal(
     find({ _avg: true }),
-    'cosmo: shop: `select._avg` must be { select: { <relation>: { <column>: true } } }, got true (specs/relation-aggregates.md)',
+    'cosmo: shop: `select._avg` must be { select: { <relation>: { <column>: true } } }, got true (docs/querying/projection.md)',
     'no true shorthand',
   );
   refusal(
@@ -794,7 +794,7 @@ test('aggregate projection: refusals, before any SQL', () => {
   );
   refusal(
     find({ _sum: { select: { items: { qty: false } } } }),
-    'cosmo: shop: `select._sum.select.items.qty` must be true or { where?, withDeleted?, onlyDeleted? }, got false (specs/relation-aggregates.md)',
+    'cosmo: shop: `select._sum.select.items.qty` must be true or { where?, withDeleted?, onlyDeleted? }, got false (docs/querying/projection.md)',
     'false is not a pick',
   );
   refusal(
@@ -809,17 +809,17 @@ test('aggregate projection: refusals, before any SQL', () => {
   );
   refusal(
     find({ _avg: { select: { items: { sku: true } } } }),
-    'cosmo: item: `_avg.sku` needs a numeric column — it is string (specs/aggregates.md)',
+    'cosmo: item: `_avg.sku` needs a numeric column — it is string (docs/querying/aggregates.md)',
     'avg of text',
   );
   refusal(
     find({ _max: { select: { items: { token: true } } } }),
-    'cosmo: item: `_max.token` needs a column Postgres can order — it is uuid (specs/relation-aggregates.md)',
+    'cosmo: item: `_max.token` needs a column Postgres can order — it is uuid (docs/querying/aggregates.md)',
     'max of uuid',
   );
   refusal(
     find({ _sum: { select: { items: { rank: true } } } }),
-    'cosmo: shop: `select._sum.select.items.rank` (on item) is a custom column — it has no value to aggregate here (specs/relation-aggregates.md § Deferred)',
+    'cosmo: shop: `select._sum.select.items.rank` (on item) is a custom column — it has no value to aggregate here (docs/querying/filters.md)',
     'a CustomSql column',
   );
   refusal(

@@ -329,7 +329,7 @@ test('transaction intake: readOnly and deferrable are booleans, and deferrable a
   ) {
     assertThrowsMessage(
       () => beginOptions(options),
-      "cosmo: $transaction deferrable needs isolationLevel 'serializable' and readOnly: true — Postgres ignores DEFERRABLE on any other transaction (specs/transactions.md)",
+      "cosmo: $transaction deferrable needs isolationLevel 'serializable' and readOnly: true — Postgres ignores DEFERRABLE on any other transaction (docs/transactions/retry.md)",
       JSON.stringify(options),
     );
   }
@@ -386,7 +386,7 @@ test('transaction intake: the options object, its key set, its signal, and retry
   for (const form of ['batch', 'manual'] as const) {
     assertThrowsMessage(
       () => checkOptions({ retry: true }, form),
-      `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (specs/transactions.md)`,
+      `cosmo: $transaction retry is the callback form's alone — the ${form} form has no callback to re-run (docs/transactions/manual-form.md)`,
       `retry on the ${form} form`,
     );
   }

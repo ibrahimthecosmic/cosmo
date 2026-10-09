@@ -99,7 +99,7 @@ export function scopeValue(schema: RuntimeSchema, arg: unknown): TenantScope {
     throw new CosmoError({
       reason: 'tenant-scope',
       message:
-        `cosmo: $scope takes { ${tenant.prop}: <value> } — ${why} (specs/tenant-scopes.md)`,
+        `cosmo: $scope takes { ${tenant.prop}: <value> } — ${why} (docs/tenancy/writes.md)`,
     });
   };
   if (typeof arg !== 'object' || arg === null || Array.isArray(arg)) {
@@ -155,7 +155,7 @@ export function refuseOnRoot(prototype: Rec, model: RuntimeModel): void {
       throw new CosmoError({
         reason: 'tenant-scope',
         message:
-          `cosmo: ${model.key} is tenant-scoped (${column}): the root client does not reach it — use db.$scope({ ${prop} }) for one tenant's rows, or db.$unscoped for every tenant's (specs/tenant-scopes.md)`,
+          `cosmo: ${model.key} is tenant-scoped (${column}): the root client does not reach it — use db.$scope({ ${prop} }) for one tenant's rows, or db.$unscoped for every tenant's (docs/tenancy/writes.md)`,
       });
     },
   });

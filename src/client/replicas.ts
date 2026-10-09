@@ -338,7 +338,7 @@ export class ReplicaRouter {
       if (!node.diverged) {
         this.warn?.(
           'replica-diverged',
-          `replica ${node.index} is not in recovery and is not the primary (system ${self.system}, timeline ${self.timeline}; the primary: ${primary.system}, ${primary.timeline}) — a standby promoted beside the live primary has a history of its own, so no read goes there until it is a standby again (specs/read-replicas.md)`,
+          `replica ${node.index} is not in recovery and is not the primary (system ${self.system}, timeline ${self.timeline}; the primary: ${primary.system}, ${primary.timeline}) — a standby promoted beside the live primary has a history of its own, so no read goes there until it is a standby again (docs/read-replicas.md)`,
         );
       }
       node.diverged = true;

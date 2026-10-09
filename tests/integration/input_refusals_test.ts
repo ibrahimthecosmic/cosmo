@@ -378,7 +378,7 @@ test('wrong input is refused by name', async (t) => {
             const [run, fragment] of [
               [
                 () => client.video.findMany({ select: { search: true } }),
-                'cosmo: video: `select.search` is a search column — it filters (`where`) and orders (`orderBy: { rank }`) and is never selected or omitted (specs/full-text-search.md)',
+                'cosmo: video: `select.search` is a search column — it filters (`where`) and orders (`orderBy: { rank }`) and is never selected or omitted (docs/postgres-types/postgis.md "Full-text search")',
               ],
               [
                 () =>
@@ -408,7 +408,7 @@ test('wrong input is refused by name', async (t) => {
                     where: {},
                     data: { plainSearch: 'a b' },
                   }),
-                'cosmo: place: `data.plainSearch` is a search column — it filters (`where`) and orders (`orderBy: { rank }`), and is filled by the database: a generated column or a trigger (specs/full-text-search.md)',
+                'cosmo: place: `data.plainSearch` is a search column — it filters (`where`) and orders (`orderBy: { rank }`), and is filled by the database: a generated column or a trigger (docs/postgres-types/postgis.md "Full-text search")',
               ],
               [
                 () =>

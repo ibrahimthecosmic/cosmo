@@ -140,7 +140,7 @@ function refuse(
   throw new CliError(
     `cosmo generate: ${entry.fileName} does not type-check, so the artifact ` +
       'would be extracted from declarations the compiler rejected ' +
-      '(specs/cli.md). Fix it and re-run:\n  ' +
+      '(docs/schema-workflow/cosmo-generate.md). Fix it and re-run:\n  ' +
       rendered.replaceAll('\n', '\n  ') +
       (rest === 0 ? '' : `\n  … and ${rest} more`),
   );
@@ -346,12 +346,12 @@ class Extractor {
           hasProp(nonNull, '__customSql') || isRelation(nonNull)
         ) {
           throw new CliError(
-            `cosmo: ${handle.key}.${name}: Hidden marks a scalar column — relations, Custom / CustomSql and TsVector columns are already out of every default projection (specs/hidden-columns.md)`,
+            `cosmo: ${handle.key}.${name}: Hidden marks a scalar column — relations, Custom / CustomSql and TsVector columns are already out of every default projection (docs/hidden-columns.md)`,
           );
         }
         if (hasProp(nonNull, '__pKey')) {
           throw new CliError(
-            `cosmo: ${handle.key}.${name}: a primary-key column cannot be Hidden — row identity rides every projection (specs/hidden-columns.md)`,
+            `cosmo: ${handle.key}.${name}: a primary-key column cannot be Hidden — row identity rides every projection (docs/hidden-columns.md)`,
           );
         }
       }
@@ -633,7 +633,7 @@ class Extractor {
     const { cacheModel } = handle;
     const at = `cosmo: ${handle.key}.${name}: LazyBytes`;
     const refuse = (why: string): never => {
-      throw new CliError(`${at} ${why} (specs/lazy-bytes.md)`);
+      throw new CliError(`${at} ${why} (docs/postgres-types/lazy-bytes.md)`);
     };
     if (meta.decode !== 'bytes') {
       refuse(`needs a bytea column, got '${meta.pgType}'`);
@@ -657,7 +657,7 @@ class Extractor {
       this.warnings.push(
         `${at}: ${cacheModel.schema}.${cacheModel.table}.${meta.column} is stored '${
           STORAGE[storage]
-        }', so every chunk read decompresses the value up to the chunk — a chunked read is quadratic in the value's size. Store it out of line, uncompressed: ALTER TABLE ${cacheModel.schema}.${cacheModel.table} ALTER COLUMN ${meta.column} SET STORAGE EXTERNAL (it applies to new writes; existing values keep their storage until rewritten) (specs/lazy-bytes.md)`,
+        }', so every chunk read decompresses the value up to the chunk — a chunked read is quadratic in the value's size. Store it out of line, uncompressed: ALTER TABLE ${cacheModel.schema}.${cacheModel.table} ALTER COLUMN ${meta.column} SET STORAGE EXTERNAL (it applies to new writes; existing values keep their storage until rewritten) (docs/postgres-types/lazy-bytes.md)`,
       );
     }
     return { ...meta, lazy: true };
@@ -779,7 +779,7 @@ class Extractor {
     const type = this.propType(nonNull, '__codecName');
     if (type === undefined || !type.isStringLiteral() || type.value === '') {
       throw new CliError(
-        `${at}: a Codec is named by a string literal — Codec<'tagList', string[]> (specs/extensible-scalars.md)`,
+        `${at}: a Codec is named by a string literal — Codec<'tagList', string[]> (docs/extensible-scalars/carriers.md)`,
       );
     }
     const refused = meta.custom !== undefined
@@ -795,7 +795,7 @@ class Extractor {
       : undefined;
     if (refused !== undefined) {
       throw new CliError(
-        `${at}: cannot be a Codec column — ${refused} (specs/extensible-scalars.md)`,
+        `${at}: cannot be a Codec column — ${refused} (docs/extensible-scalars/encoded-columns.md)`,
       );
     }
     return type.value;
@@ -1161,7 +1161,7 @@ class Extractor {
       // extend a pulled base interface", which names neither the cause nor
       // the recipe that works.
       throw new CliError(
-        `cosmo: Models entry '${key}' extends ${narrowed.helper}<${narrowed.base}, …> — an entry extends its pulled base whole; ${narrowed.helper} of a pulled column or relation is not supported. To name a relation differently, keep the pulled one and declare yours beside it (\`Labels: HasManyThrough<…>\`, docs/schema-workflow.md)`,
+        `cosmo: Models entry '${key}' extends ${narrowed.helper}<${narrowed.base}, …> — an entry extends its pulled base whole; ${narrowed.helper} of a pulled column or relation is not supported. To name a relation differently, keep the pulled one and declare yours beside it (\`Labels: HasManyThrough<…>\`, docs/schema-workflow/relations.md)`,
       );
     }
     // A base the heritage clause names that pull no longer emits (B219):

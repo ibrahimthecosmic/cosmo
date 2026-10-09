@@ -163,7 +163,7 @@ function selectionValue(
       showPath(at)
     }\` must be true, false or an argument object, got ${
       showValue(value)
-    } (specs/query-compilation.md)`,
+    } (docs/querying/projection.md)`,
   });
 }
 
@@ -271,7 +271,7 @@ function countArg(model: RuntimeModel, value: unknown, at: Path): void {
       showPath(at)
     }\` must be true or { select: { <relation>: true } }, got ${
       showValue(value)
-    } (specs/aggregates.md)`,
+    } (docs/querying/projection.md)`,
   });
 }
 
@@ -310,7 +310,7 @@ function aggregateArg(
       showPath(at)
     }\` must be { select: { <relation>: { <column>: true } } }, got ${
       showValue(value)
-    } (specs/relation-aggregates.md)`,
+    } (docs/querying/projection.md)`,
   });
 }
 
@@ -322,7 +322,7 @@ function refuseSearchColumn(model: RuntimeModel, at: Path): never {
     reason: 'invalid-query',
     message: `cosmo: ${model.key}: \`${
       showPath(at)
-    }\` is a search column — it filters (\`where\`) and orders (\`orderBy: { rank }\`) and is never selected or omitted (specs/full-text-search.md)`,
+    }\` is a search column — it filters (\`where\`) and orders (\`orderBy: { rank }\`) and is never selected or omitted (docs/postgres-types/full-text-search.md)`,
   });
 }
 
@@ -350,7 +350,7 @@ export function selectionOf(
           reason: 'invalid-query',
           message: `cosmo: ${model.key}: \`${
             showPath([...at, 'select'])
-          }\` and \`${other}\` are mutually exclusive — pick fields with \`select\`, or adjust the default row with \`include\`/\`omit\` (specs/query-compilation.md)`,
+          }\` and \`${other}\` are mutually exclusive — pick fields with \`select\`, or adjust the default row with \`include\`/\`omit\` (docs/querying/projection.md)`,
         });
       }
     }
@@ -897,7 +897,7 @@ function buildProjection(
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: model '${scope.model.key}' has no primary key — Custom columns need row identity (specs/metadata.md)`,
+        `cosmo: model '${scope.model.key}' has no primary key — Custom columns need row identity (docs/custom-columns/configuring.md)`,
     });
   }
   for (const { prop, args } of selection.customs) {
@@ -1198,7 +1198,7 @@ function countEntry(model: RuntimeModel, value: unknown, at: Path): void {
         showPath(at)
       }\` must be true or { where, withDeleted?, onlyDeleted? }, got ${
         showValue(value)
-      } (specs/aggregates.md)`,
+      } (docs/querying/projection.md)`,
     });
   }
   closedOption(model.key, showPath(at), value as Rec, ROWS_CLAUSE);
@@ -1271,7 +1271,7 @@ function aggregatePick(
         showPath(at)
       }\` must be true or { where?, withDeleted?, onlyDeleted? }, got ${
         showValue(value)
-      } (specs/relation-aggregates.md)`,
+      } (docs/querying/projection.md)`,
     });
   }
   let defined = false;
@@ -1502,7 +1502,7 @@ function relationBudget(ctx: Ctx, parent: Scope, at: Path): void {
       reason: 'invalid-query',
       message: `cosmo: ${ctx.rootModel!}: \`${
         showPath(at)
-      }\` nests relations ${depth} levels deep — ${MAX_INCLUDE_DEPTH} is the most one query includes; read deeper rows with a second query (specs/query-compilation.md)`,
+      }\` nests relations ${depth} levels deep — ${MAX_INCLUDE_DEPTH} is the most one query includes; read deeper rows with a second query (docs/querying/projection.md)`,
     });
   }
   const count = (ctx.aliases.relations ?? 0) + 1;
@@ -1511,7 +1511,7 @@ function relationBudget(ctx: Ctx, parent: Scope, at: Path): void {
     throw new CosmoError({
       reason: 'limit',
       message:
-        `cosmo: ${parent.model.key}: the query includes more than ${MAX_RELATION_VALUES} relation values — narrow its include / select; a request that includes every relation at every level grows several-fold per level (specs/query-compilation.md)`,
+        `cosmo: ${parent.model.key}: the query includes more than ${MAX_RELATION_VALUES} relation values — narrow its include / select; a request that includes every relation at every level grows several-fold per level (docs/querying/projection.md)`,
     });
   }
 }
@@ -1858,6 +1858,16 @@ export function buildOrder(
   hop = false,
 ): OrderItem[] {
   if (orderBy === undefined) return [];
+  // Prisma's and Drizzle's spelling (B430): its indexes read as columns `0`,
+  // `1`, … and the refusal sent the caller to re-run `generate`.
+  if (Array.isArray(orderBy)) {
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message: `cosmo: ${scope.model.key}: \`${
+        showPath(at)
+      }\` is one object, not an array — its key order is the sort order: { createdAt: 'desc', id: 'desc' } (docs/querying/projection.md)`,
+    });
+  }
   const { sql } = ctx;
   /** The column an operand at `operandAt` names, or undefined for a value. */
   const operandRef = (
@@ -1895,7 +1905,7 @@ export function buildOrder(
             message:
               `cosmo: ${what} takes { expr: (col, sql) => sql\`…\`, dir }, got ${
                 showValue(entry)
-              } (specs/raw-sql.md)`,
+              } (docs/raw-sql.md)`,
           });
         }
         // The tables the expression reads beyond this scope's own
@@ -2710,7 +2720,7 @@ export function compileRaw(
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        'cosmo: `lock` is not available on $raw — the source is a subquery with no root row to lock (specs/row-locking.md)',
+        'cosmo: `lock` is not available on $raw — the source is a subquery with no root row to lock (docs/transactions/row-locks.md)',
     });
   }
   const scope = newScope(ctx, model);
@@ -3006,7 +3016,7 @@ function requireCursorPk(model: RuntimeModel): void {
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `cosmo: model '${model.key}' has no primary key — cursor pagination needs row identity (specs/metadata.md)`,
+        `cosmo: model '${model.key}' has no primary key — cursor pagination needs row identity (docs/querying/pagination.md)`,
     });
   }
 }
@@ -3046,7 +3056,7 @@ function valueCursorInput(
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        `${at}\`cursor.after\` takes no \`skip\` — the walk starts strictly after the values, with no anchor row to step past (specs/pagination.md)`,
+        `${at}\`cursor.after\` takes no \`skip\` — the walk starts strictly after the values, with no anchor row to step past (docs/querying/pagination.md)`,
     });
   }
   const keys = Object.keys(orderBy);
@@ -3060,7 +3070,7 @@ function valueCursorInput(
       throw new CosmoError({
         reason: 'invalid-query',
         message:
-          `${at}\`cursor.after\` needs an order over the model's own columns — \`orderBy.${prop}\` is not one; anchor on a row with \`cursor: { <primary key> }\` (specs/pagination.md)`,
+          `${at}\`cursor.after\` needs an order over the model's own columns — \`orderBy.${prop}\` is not one; anchor on a row with \`cursor: { <primary key> }\` (docs/querying/pagination.md)`,
       });
     }
   }
@@ -3139,7 +3149,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
         pk.join(', ')
       }), got ${
         keys.length === 0 ? 'nothing' : keys.join(', ')
-      } — extra conditions belong in \`where\` (specs/pagination.md)`,
+      } — extra conditions belong in \`where\` (docs/querying/pagination.md)`,
     });
   }
   for (const prop of pk) {
@@ -3154,7 +3164,7 @@ function cursorInput(model: RuntimeModel, query: Rec): CursorInput {
         message:
           `${at}\`cursor.${prop}\` must be a plain primary-key value, got ${
             showValue(value)
-          } (specs/pagination.md)`,
+          } (docs/querying/pagination.md)`,
       });
     }
   }
@@ -3192,14 +3202,14 @@ function cursorOrder(model: RuntimeModel, query: Rec): Rec {
       reason: 'invalid-query',
       message: `${at}cursor pagination needs a non-empty \`orderBy\`, got ${
         showValue(orderBy)
-      } — without a stable order a cursor silently skips or repeats rows (specs/pagination.md)`,
+      } — without a stable order a cursor silently skips or repeats rows (docs/querying/pagination.md)`,
     });
   }
   if (hasRawOrder(orderBy as Rec)) {
     throw new CosmoError({
       reason: 'invalid-query',
       message:
-        'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (specs/raw-sql.md)',
+        'cosmo: cursor pagination cannot order by a $sql expression — the keyset needs real columns (docs/raw-sql.md)',
     });
   }
   return totalOrder(model, orderBy as Rec);

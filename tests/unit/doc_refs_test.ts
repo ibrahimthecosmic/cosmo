@@ -33,7 +33,7 @@ test('specs and guides: every file.ts#symbol reference resolves (B242)', () => {
   };
   const pages = [
     ...['specs', 'docs'].flatMap((dir) =>
-      readdirSync(join(ROOT, dir))
+      readdirSync(join(ROOT, dir), { recursive: true, encoding: 'utf8' })
         .filter((name) => name.endsWith('.md'))
         .map((name) => join(dir, name))
     ),

@@ -115,7 +115,7 @@ test('intake: an unknown top-level key is named, with the nearest option', () =>
       "cosmo: user.count: unknown option 'select'",
     ],
     [
-      'soft is a retired delete spelling (specs/mutations.md)',
+      'soft is a retired delete spelling (docs/querying/bulk-writes.md)',
       () => client.post.deleteMany({ where: {}, soft: true }),
       "cosmo: post.deleteMany: unknown option 'soft'",
     ],
@@ -288,7 +288,7 @@ test('intake: a bulk verb refuses an omitted `where` — B64', () => {
   // `where: {}`". The runtime read the key as optional and compiled the
   // table-wide statement.
   const explicit =
-    '`where: {}` is the explicit spelling for every row (specs/mutations.md';
+    '`where: {}` is the explicit spelling for every row; an omitted key never means the whole table (docs/querying/verbs.md)';
   table('bulk where', [
     [
       'updateMany without where',

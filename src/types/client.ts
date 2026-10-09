@@ -441,6 +441,26 @@ export type ModelClient<
      * Not a secret: it carries the values, readable. */
     cursorOf(values: CursorValues<Model>): CursorToken;
 
+    // Prisma's names for `findOne` (B430), refused with cosmo's: calling one
+    // says "not callable" and quotes the text below, where a missing member
+    // said only that it did not exist.
+    /** cosmo has no `findFirst` — `findOne` takes any `where`. */
+    findFirst: NotAVerb<
+      'findFirst is findOne in cosmo: findOne takes any where'
+    >;
+    /** cosmo has no `findUnique` — `findOne` takes a unique `where` too. */
+    findUnique: NotAVerb<
+      'findUnique is findOne in cosmo: findOne takes a unique where too'
+    >;
+    /** cosmo has no `findFirstOrThrow` — `findOne`, then test for null. */
+    findFirstOrThrow: NotAVerb<
+      'findFirstOrThrow is findOne in cosmo: it returns null for no row'
+    >;
+    /** cosmo has no `findUniqueOrThrow` — `findOne`, then test for null. */
+    findUniqueOrThrow: NotAVerb<
+      'findUniqueOrThrow is findOne in cosmo: it returns null for no row'
+    >;
+
     // A raw row source (specs/raw-sql.md): the caller's SELECT as the root
     // FROM, projected and decoded through the model's plan; select / include
     // / where / orderBy / pagination compose on top. Lazy and adoptable like
@@ -681,6 +701,11 @@ type I18nClient<Model, Lang extends string, Translated extends boolean> =
     }
     : unknown;
 
+/** A member another ORM's habit reaches for, typed so the call's error
+ * quotes `Text` — what cosmo calls it (B430).
+ * @internal */
+export type NotAVerb<Text extends string> = { readonly [K in Text]: never };
+
 // Views keep the full read surface — subscriptions and both pagination modes
 // included — and simply have no mutation members (specs/views.md).
 export type ReadonlyModelClient<
@@ -692,6 +717,10 @@ export type ReadonlyModelClient<
   | 'findOne'
   | 'findMany'
   | 'cursorOf'
+  | 'findFirst'
+  | 'findUnique'
+  | 'findFirstOrThrow'
+  | 'findUniqueOrThrow'
   | '$raw'
   | 'count'
   | 'aggregate'

@@ -9,7 +9,7 @@ advisory locks on a pool, and a worker host's clock.
 
 The claim form and row locks are specified in
 [`specs/row-locking.md`](../specs/row-locking.md); the
-[Transactions](transactions.md) guide has the rest of the locking story.
+[Transactions](transactions/README.md) guide has the rest of the locking story.
 
 ## The table
 
@@ -193,11 +193,11 @@ const reclaimed: number = await queue.job.updateMany({
 **Both sides read the database's clock.** The reclaim compares `lockedAt` with
 `now()`, so the claim must stamp `lockedAt` with the same clock: `{ now: true }`
 writes the server's `now()`
-([The database clock](querying.md#the-database-clock)). A `new Date()` is the
-worker host's clock instead. On a host running 40 seconds behind, a fresh claim
-already looks 40 seconds old, and a timeout shorter than that hands the job to a
-second worker while the first is still running it. The backoff's `runAt` above
-is stamped the same way for the same reason.
+([The database clock](querying/nested-writes.md#the-database-clock)). A
+`new Date()` is the worker host's clock instead. On a host running 40 seconds
+behind, a fresh claim already looks 40 seconds old, and a timeout shorter than
+that hands the job to a second worker while the first is still running it. The
+backoff's `runAt` above is stamped the same way for the same reason.
 
 ## Deadlocks
 
@@ -221,7 +221,7 @@ await queue.$transaction(async (tx) => {
 
 `retry` re-runs the whole callback, so keep its side effects (an email, an HTTP
 call) outside it or make them safe to repeat
-([Transactions](transactions.md#retry)).
+([Transactions](transactions/retry.md#retry)).
 
 ## One worker at a time: advisory locks
 
@@ -296,7 +296,7 @@ await listener.unlisten();
 Notifications are not durable: one sent while a worker was disconnected is gone.
 Keep polling as well, on a longer interval, so a missed wake-up delays a job
 rather than losing it. `listen` holds a connection of its own, and a pooler in
-transaction mode does not carry it ([Deploying](deployment.md)).
+transaction mode does not carry it ([Deploying](deployment/README.md)).
 
 A live count is a wake-up that needs no NOTIFY at all: it refreshes whenever a
 write changes the jobs it counts.
@@ -321,7 +321,7 @@ all — so a live count with the claim's `runAt <= now()` condition added never
 refreshes when it does, and a worker waiting on it sleeps through the retry. If
 the wake-up must follow due-ness, re-run it on an interval too:
 `subscribe: { every: 5_000 }`
-([Live queries](live-queries.md#queries-over-the-clock)).
+([Live queries](live-queries/refreshes.md#queries-over-the-clock)).
 
 ## Draining on shutdown
 
