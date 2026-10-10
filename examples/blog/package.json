@@ -14,7 +14,7 @@
     "start": "node src/main.ts"
   },
   "dependencies": {
-    "cosmo": "github:ibrahimthecosmic/cosmo#v1.0.0"
+    "cosmo": "github:ibrahimthecosmic/cosmo#v1.0.1"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",
