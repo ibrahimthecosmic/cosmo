@@ -742,8 +742,16 @@ ${body}
         async function* source() {
           for (let at = 0; at < total; at += MB) yield chunk;
         }
+        // Without a collection before each sample the reading is whatever
+        // garbage V8 has not reclaimed yet: +0 MB alone, +139 MB once in a
+        // full Node run. The test commands pass --expose-gc.
+        const gc = (globalThis as { gc?: () => void }).gc;
+        assert(
+          gc !== undefined,
+          'run with --expose-gc (node) or --v8-flags=--expose-gc (deno): the memory bound needs a collection per sample',
+        );
         const heap = () => {
-          (globalThis as { gc?: () => void }).gc?.();
+          gc();
           const usage = process.memoryUsage();
           return usage.heapUsed + usage.arrayBuffers;
         };

@@ -9,6 +9,28 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found after 1.0 (landed 2026-10-10)
+
+What chasing B438 found: a test fix, with no release.
+
+### B439 — the LazyBytes memory bound measured without a collection (landed 2026-10-10)
+
+- **Where:** a local full `pnpm test`, run while chasing B438. The step "300 MB
+  streams in and out with flat memory" (`tests/integration/lazy_bytes_test.ts`)
+  failed with `client memory stayed flat: +139 MB` against its 128 MB bound. It
+  passed in the two full runs either side of that one.
+- **Cause:** the step calls `globalThis.gc?.()` before each heap sample, but
+  neither `pnpm test` nor `deno task test` / `test:coverage` exposed `gc`. Each
+  sample was therefore whatever garbage V8 had not reclaimed yet: +0 MB with the
+  file run alone, +139 MB once in a full run. With `gc` exposed, the step reads
+  +3 MB on Node and +1 MB on Deno, steady across runs.
+- **Fix:**
+  - `node --expose-gc --test` in `pnpm test` (node forwards it to each file's
+    process), and `--v8-flags=--expose-gc` in `deno task test` and
+    `test:coverage`;
+  - the step now refuses to run without `gc`, naming the flag, so it cannot
+    silently measure noise again.
+
 ## Found cutting 1.0 (landed 2026-10-10)
 
 What re-pinning the examples to v1.0.0 found; released in v1.0.1.

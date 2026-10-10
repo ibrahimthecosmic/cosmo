@@ -64,8 +64,9 @@ already (a fork of a public repository), and its README header linking to cosmo
 CI then leaves khidmat on its own, and private vulnerability reporting needs
 enabling.
 
-**Next:** the backlog is empty. One gap left open by the round: the
-compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
+**Next:** one open item, B438 (an e2e relay step that hung once on khidmat;
+watch for a recurrence). One gap left open by the round: the compatibility
+page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Cutting a release
 
