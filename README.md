@@ -28,7 +28,7 @@ first‑class:
 - **⚡ An invalidation‑backed read cache** — `cache.reads` holds a read's result
   until a write actually touches it, off the same index live queries use.
 
-> **Status: v1.0.0 — stable; 1.x keeps
+> **Status: v1.0.1 — stable; 1.x keeps
 > [the compatibility promise](docs/compatibility.md).** The type layer, the
 > runtime client (reads, mutations, transactions, streaming, read replicas,
 > tenant scopes, live queries with durable replication slots and a fan‑out relay
@@ -164,7 +164,7 @@ New to cosmo? [Getting started](docs/getting-started.md) goes from an empty
 directory to a live query in about sixty lines.
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v1.0.0'
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v1.0.1'
 pnpm add -D typescript @types/node
 ```
 

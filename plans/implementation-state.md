@@ -36,9 +36,10 @@ in v0.16.0. Rounds eighteen to twenty-seven (B316–B436) are released in v1.0.0
 the first stable release: `docs/compatibility.md` is what every 1.x keeps, held
 by `tests/unit/surface_test.ts`.
 
-- **Latest release:** v1.0.0 (2026-10-10; rounds eighteen to twenty-seven,
-  B316–B436). `CHANGELOG.md` is the record; it needs driver fork v3.8.18 and
-  writes artifact format 4 (introspection cache version 3).
+- **Latest release:** v1.0.1 (2026-10-10; B437, what cutting 1.0 found), after
+  v1.0.0 the same day (rounds eighteen to twenty-seven, B316–B436).
+  `CHANGELOG.md` is the record; it needs driver fork v3.8.18 and writes artifact
+  format 4 (introspection cache version 3).
 - **Support floor:** Postgres 18, the only major CI runs (decided 2026-10-10:
   the 13–17 `pg-matrix.yml` is gone, and `os-smoke.yml` runs by hand only). Node
   ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9 through 7.x
@@ -53,16 +54,15 @@ by `tests/unit/surface_test.ts`.
 
 ## In flight
 
-Nothing is on a branch. v1.0.0 is tagged (2026-10-10) and CI went green on it;
-the examples are pinned to it. Both repositories stay **private** for now (the
-user's call, 2026-10-10): never change their visibility. The driver fork is
-public already (a fork of a public repository), and its README header linking to
-cosmo (b886b73) stays unpushed until cosmo is public. Going public is the user's
-step: CI then leaves khidmat on its own, and private vulnerability reporting
-needs enabling.
+Nothing is on a branch. v1.0.0 and v1.0.1 are tagged (2026-10-10); the examples
+are pinned to v1.0.1. Both repositories stay **private** for now (the user's
+call, 2026-10-10): never change their visibility. The driver fork is public
+already (a fork of a public repository), and its README header linking to cosmo
+(b886b73) stays unpushed until cosmo is public. Going public is the user's step:
+CI then leaves khidmat on its own, and private vulnerability reporting needs
+enabling.
 
-**Next:** B437 (`subscription-setup --check` misses a tenant-key identity),
-found re-pinning `examples/tasks`. One gap left open by the round: the
+**Next:** the backlog is empty. One gap left open by the round: the
 compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Cutting a release

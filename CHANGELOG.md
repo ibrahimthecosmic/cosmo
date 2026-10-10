@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v1.0.1 — 2026-10-10
+
+A patch: what cutting 1.0 found. Nothing to upgrade beyond the install line.
+
 ### Fixed
 
 - **`subscription-setup --check` checks the tenant-key identity** (B437). With a
