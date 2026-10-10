@@ -8,11 +8,13 @@
 // comment in a statement reaches the server, not the reader.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { test } from '../runtime.ts';
 import { assert } from './util.ts';
 
-const ROOT = new URL('../../', import.meta.url).pathname;
+// fileURLToPath, not `.pathname`, which is `/D:/…` on Windows.
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 function sources(dir: string): string[] {
   return readdirSync(join(ROOT, dir), { recursive: true, encoding: 'utf8' })
@@ -66,7 +68,8 @@ test('messages cite guides that ship, never specs or backlog numbers (B426, B432
   const guides = new Set(
     readdirSync(join(ROOT, 'docs'), { recursive: true, encoding: 'utf8' })
       .filter((name) => name.endsWith('.md'))
-      .map((name) => `docs/${name}`),
+      // Recursive names carry the platform's separator; citations use `/`.
+      .map((name) => `docs/${name.replaceAll('\\', '/')}`),
   );
   const broken: string[] = [];
   let cited = 0;

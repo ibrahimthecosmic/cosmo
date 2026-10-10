@@ -1,7 +1,7 @@
 {
-  "version": 3,
-  "generatedBy": "0.15.0",
-  "sourceHash": "f09310e932b84add1ca7b0cc48f87326e1cd0c7833483b59f7eaa8c066c39f8f",
+  "version": 4,
+  "generatedBy": "1.0.0",
+  "sourceHash": "e3a9bf89349c0bee1def4a2a938730cc574f8c88b534c141ed2c27a157f549f3",
   "publication": "cosmo",
   "models": {
     "author": {
@@ -143,7 +143,8 @@
         "Post": {
           "kind": "belongsTo",
           "target": "post",
-          "pairs": [["postId", "id"]]
+          "pairs": [["postId", "id"]],
+          "onDelete": "cascade"
         }
       },
       "replicaIdentity": "default"

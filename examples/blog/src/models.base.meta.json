@@ -1,5 +1,6 @@
 {
-  "cacheVersion": 2,
+  "cacheVersion": 3,
+  "generatedBy": "1.0.0",
   "enums": {},
   "models": {
     "AuthorsBase": {
@@ -109,7 +110,8 @@
         "Post": {
           "kind": "belongsTo",
           "target": "PostsBase",
-          "pairs": [["postId", "id"]]
+          "pairs": [["postId", "id"]],
+          "onDelete": "cascade"
         }
       }
     },
@@ -238,7 +240,8 @@
         "Post": {
           "kind": "belongsTo",
           "target": "PostsBase",
-          "pairs": [["postId", "id"]]
+          "pairs": [["postId", "id"]],
+          "onDelete": "cascade"
         }
       }
     }

@@ -6,17 +6,21 @@
 // the symbol's first segment must appear in it as a word.
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from '../runtime.ts';
 import { assert } from './util.ts';
 
-const ROOT = new URL('../../', import.meta.url).pathname;
+// fileURLToPath, not `.pathname`: on Windows that is `/D:/…`, which no fs call
+// reads; and every path is held with `/`, which the references are written in.
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+const slashed = (path: string) => path.replaceAll('\\', '/');
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) walk(path, out);
-    else if (entry.name.endsWith('.ts')) out.push(path);
+    else if (entry.name.endsWith('.ts')) out.push(slashed(path));
   }
   return out;
 }
@@ -35,7 +39,7 @@ test('specs and guides: every file.ts#symbol reference resolves (B242)', () => {
     ...['specs', 'docs'].flatMap((dir) =>
       readdirSync(join(ROOT, dir), { recursive: true, encoding: 'utf8' })
         .filter((name) => name.endsWith('.md'))
-        .map((name) => join(dir, name))
+        .map((name) => `${dir}/${slashed(name)}`)
     ),
     'CLAUDE.md',
   ];

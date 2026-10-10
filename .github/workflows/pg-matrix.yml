@@ -44,7 +44,9 @@ jobs:
   e2e:
     name: e2e on Postgres ${{ matrix.major }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # GitHub's runners take well over the 30 minutes the self-hosted one did
+    # (every 13–17 job hit that limit on the first run there).
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

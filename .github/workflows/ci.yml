@@ -116,7 +116,8 @@ jobs:
   e2e-node:
     name: e2e on Node
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # GitHub's runners take well over the 30 minutes the self-hosted one did.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager

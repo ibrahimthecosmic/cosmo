@@ -6,10 +6,12 @@
 // budgets of their own, smaller still, since an agent reads them every time.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from '../runtime.ts';
 import { assert } from './util.ts';
 
-const DOCS = new URL('../../docs/', import.meta.url).pathname;
+// fileURLToPath, not `.pathname`, which is `/D:/…` on Windows.
+const DOCS = fileURLToPath(new URL('../../docs/', import.meta.url));
 
 /** About 3k tokens of guide prose and code. */
 const GUIDE_BYTES = 12_000;
