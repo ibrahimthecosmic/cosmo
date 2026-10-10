@@ -559,6 +559,64 @@ test('subscription-setup', async (t) => {
             'nothing created',
           );
 
+          // A tenant key: each table setup would still give an identity
+          // holding it is a gap (B437); the ones setup skips or leaves alone
+          // are its to report, not the check's.
+          const tenant = await check(
+            '--publication',
+            'solo',
+            '--metadata',
+            solo,
+            '--tenant-key',
+            'org_id',
+          );
+          assert(tenant.code === 1, `a tenant gap exits 1: ${tenant.out}`);
+          assertContains(
+            tenant.out,
+            "cosmo subscription-setup --check: public.projects: its replica identity does not hold org_id (--tenant-key) — an update's old row would not name its tenant to a tenant-scoped live query; `cosmo subscription-setup --tenant-key org_id` provisions it",
+          );
+          for (
+            const name of [
+              'auth.sessions',
+              'public.invoices',
+              'public.members',
+              'public.notes',
+              `public.${LONG_TABLE}`,
+            ]
+          ) {
+            assertContains(
+              tenant.out,
+              `${name}: its replica identity does not hold org_id`,
+            );
+          }
+          assertContains(tenant.out, '6 gaps — run');
+          for (
+            const name of ['audits', 'tokens', 'drafts', 'settings', 'quotas']
+          ) {
+            assert(
+              !tenant.out.includes(`public.${name}:`),
+              `${name} is setup's to report: ${tenant.out}`,
+            );
+          }
+          // From the config, the bare command provisions it.
+          const config = artifact(
+            'tenant.cosmo.json',
+            JSON.stringify({ tenantKey: 'org_id' }),
+          );
+          const configured = await check(
+            '--config',
+            config,
+            '--publication',
+            'solo',
+            '--metadata',
+            solo,
+          );
+          assert(configured.code === 1, `configured: ${configured.out}`);
+          assertContains(
+            configured.out,
+            "public.projects: its replica identity does not hold org_id (tenantKey) — an update's old row would not name its tenant to a tenant-scoped live query; `cosmo subscription-setup` provisions it",
+          );
+
           // What it cannot do.
           const asked = await check('--metadata', solo, '--narrow');
           assert(asked.code === 2, 'a change beside --check is a usage error');
@@ -947,6 +1005,20 @@ test('subscription-setup', async (t) => {
           !result.out.includes('→ REPLICA IDENTITY USING INDEX'),
           'nothing re-applied',
         );
+        // Provisioned, the check finds no tenant gap (B437).
+        const checked = await runCli([
+          'subscription-setup',
+          '--url',
+          url,
+          '--publication',
+          'solo',
+          '--metadata',
+          join(artifactDir, 'solo.metadata.ts'),
+          '--check',
+          '--tenant-key',
+          'org_id',
+        ]);
+        assert(checked.code === 0, `ready: ${checked.out}${checked.err}`);
         const [{ n }] = await sql`
           SELECT count(*)::int AS n FROM pg_indexes WHERE indexname LIKE '%_cosmo_ri'
         `;

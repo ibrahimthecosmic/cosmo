@@ -167,8 +167,9 @@ the same way:
   `--drop-slot` drops the slot and does nothing else, so an action beside it
   (`--narrow`, `--all-tables`, `--tenant-key`, `--replica-identity-full`) was
   dropped; and `--narrow` and `--all-tables` ask for opposite publications.
-  `--check` changes nothing, so any of those actions (or `--drop-slot`,
-  `--prune`) beside it is refused the same way.
+  `--check` changes nothing, so any of those actions but `--tenant-key` (or
+  `--drop-slot`, `--prune`) beside it is refused the same way; beside `--check`,
+  `--tenant-key` names the column the check asks about (B437).
 - **`--publication`** is held to the stream's rule, like the config key.
 - **A value is never blank** (B418): every value-taking flag but `--url` (which
   names its source when empty) refuses an empty or whitespace value. An empty
@@ -726,11 +727,14 @@ table, its i18n table, a view's base tables) is not in the database, or not in
 the publication (a `FOR ALL TABLES` one covers all, a partition counts through
 an ancestor); a table without a replica identity, on which Postgres refuses
 `UPDATE` and `DELETE` once published; a table-list publication that does not
-publish via the partition root when a model is partitioned. Then one verdict
-line, and exit **1** on any gap, **0** when ready. It needs the artifact, like
-the reconcile; it does not check the connecting role's `REPLICATION` privilege
-(the CLI usually runs as another role than the app) nor the partition-retention
-marks table, which the reconcile installs.
+publish via the partition root when a model is partitioned; with a tenant key
+(`--tenant-key`, or the config's), each table `--tenant-key` would still give an
+identity holding the column — what `migrate`'s hand-off names, read before it
+trusts a pull (B437; the tables setup skips or leaves alone are its to report).
+Then one verdict line, and exit **1** on any gap, **0** when ready. It needs the
+artifact, like the reconcile; it does not check the connecting role's
+`REPLICATION` privilege (the CLI usually runs as another role than the app) nor
+the partition-retention marks table, which the reconcile installs.
 
 ### `cosmo relay`
 

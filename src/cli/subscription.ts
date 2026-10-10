@@ -213,6 +213,9 @@ export interface SubscriptionCheckOptions {
   url: string;
   publication: string;
   metadataPath?: string;
+  /** The tenant column and where it came from (`--tenant-key`, or the
+   * config key), when one is set: its identity is checked too (B437). */
+  tenantKey?: { column: string; key: string };
   log: (line: string) => void;
 }
 
@@ -223,7 +226,9 @@ export interface SubscriptionCheckOptions {
  * `subscription-setup` provides: `wal_level = logical`, the publication,
  * every table the models read in it (a partitioned one through its root),
  * and a replica identity on each, without which Postgres refuses UPDATE
- * and DELETE on a published table. One line per gap; returns how many. */
+ * and DELETE on a published table; with a tenant key, each table that
+ * `subscription-setup` would still give an identity holding it (B437) —
+ * the gap `migrate`'s hand-off names. One line per gap; returns how many. */
 export async function subscriptionCheck(
   options: SubscriptionCheckOptions,
 ): Promise<number> {
@@ -313,6 +318,22 @@ export async function subscriptionCheck(
           `${name}: no replica identity (no primary key) — Postgres refuses UPDATE and DELETE on a published table without one; give it a primary key, or pass --replica-identity-full ${name}`,
         );
       }
+    }
+    if (options.tenantKey !== undefined) {
+      const { column, key } = options.tenantKey;
+      // The flag is not in the config, so the bare command would skip it.
+      const run = key === '--tenant-key'
+        ? `\`cosmo subscription-setup --tenant-key ${column}\``
+        : '`cosmo subscription-setup`';
+      (await tenantTables(sql, column))
+        .filter((t) => tenantKeySkip(t, column) === undefined)
+        .forEach((t) =>
+          gap(
+            `${
+              qualified(t)
+            }: its replica identity does not hold ${column} (${key}) — an update's old row would not name its tenant to a tenant-scoped live query; ${run} provisions it`,
+          )
+        );
     }
     if (
       pub !== undefined && !pub.allTables && !pub.viaRoot &&

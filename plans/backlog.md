@@ -27,25 +27,5 @@ and B316/B317, the sixteenth (B290–B298), the fifteenth (B282–B289), the
 fourteenth (B263–B278), the thirteenth (B244–B259, with B262), the twelfth
 (B233–B242, with B243), the eleventh (B225–B232) and the tenth (B208–B224); all
 are archived in `plans/history/backlog-landed.md`, with the two items found
-building the twenty-seventh (B434–B436; landed 2026-10-10).
-
-## Found cutting 1.0 (2026-10-10)
-
-### B437 — `subscription-setup --check` says ready while a tenant-key identity is missing
-
-- **Where it came from:** re-pinning `examples/tasks` to v1.0.0. Its dogfood
-  database had B280's `tenant_column_everywhere` migration pending; `migrate`
-  applied it and warned "public.comments, public.task_labels: no tenant-key
-  replica identity yet … run `cosmo subscription-setup`".
-  `subscription-setup
-  --check` then answered "ready", exit 0. A real
-  `subscription-setup` built `task_labels_cosmo_ri`, and only the pull after it
-  got the `Unique<…, 'taskLabelsCosmoRi'>` tags back.
-- **What a user hits:** a deploy step that gates on `--check` (what
-  `docs/live-queries/prerequisites.md` recommends) passes a database whose
-  tenant-scoped live queries still lack the identity (B86, B260). It also passes
-  a `pull` that reads the schema without the index's unique.
-- **Candidate fix:** with `tenantKey` configured, `subscriptionCheck` reports
-  each table `pendingTenantKey` (src/cli/subscription.ts) returns, one line per
-  table, as a gap. The guide's list of what `--check` reports gains the line.
-  Pin it in the `--check` e2e with a table missing its identity.
+building the twenty-seventh (B434–B436; landed 2026-10-10) and B437 (found
+cutting 1.0, landed the same day). Nothing is open.

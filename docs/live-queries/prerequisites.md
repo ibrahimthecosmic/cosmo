@@ -23,9 +23,10 @@ Three things have to be true before the first `subscribe`:
 
    `--check` asks instead of doing: it changes nothing, prints one line per gap
    (`wal_level`, the publication, a model table it lacks, a table without a
-   replica identity) and exits 1 when there is one, 0 when live queries can
-   stream — the question to ask before the first `subscribe`, in a deploy step
-   or by hand:
+   replica identity, and, with a [tenant key](../tenancy/declaring.md), a table
+   whose identity does not hold it yet) and exits 1 when there is one, 0 when
+   live queries can stream — the question to ask before the first `subscribe`,
+   in a deploy step or by hand:
 
    ```sh
    pnpm exec cosmo subscription-setup --check

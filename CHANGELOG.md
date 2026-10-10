@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- **`subscription-setup --check` checks the tenant-key identity** (B437). With a
+  tenant key (`tenantKey` / `subscription.tenantKey`, or `--tenant-key` beside
+  `--check`, no longer refused there), each table `subscription-setup` would
+  still give a replica identity holding the column is a gap, exit 1. It answered
+  "ready" while one was missing — the gap `migrate`'s own hand-off names — so a
+  deploy step gating on it let a tenant-scoped app through without it.
+
 ## v1.0.0 — 2026-10-10
 
 The first stable release: from here on, every 1.x keeps what
