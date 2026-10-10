@@ -600,25 +600,25 @@ function pageMode(model: RuntimeModel, query: Rec): void {
         `cosmo: ${model.key}.findMany: \`offset\` cannot be combined with \`page\` — an offset page is { offset, pageSize }, a numbered one { page, pageSize } (docs/querying/pagination.md)`,
     });
   }
-  for (const key of ['take', 'skip']) {
-    if (query[key] !== undefined && !cursor) {
-      throw new CosmoError({
-        reason: 'invalid-query',
-        message:
-          `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\`, or \`offset\`/\`pageSize\` (docs/querying/pagination.md)`,
-      });
-    }
+  // `find`, not a loop with a throw inside: the merged coverage of such a
+  // loop loses its fall-through branch now and then.
+  const given = (key: string) => query[key] !== undefined;
+  if (!cursor) {
+    const key = ['take', 'skip'].find(given);
+    if (key === undefined) return;
+    throw new CosmoError({
+      reason: 'invalid-query',
+      message:
+        `cosmo: ${model.key}.findMany: \`${key}\` needs a \`cursor\` — the offset form is \`page\`/\`pageSize\`, or \`offset\`/\`pageSize\` (docs/querying/pagination.md)`,
+    });
   }
-  if (!cursor) return;
-  for (const key of ['page', 'pageSize', 'offset']) {
-    if (query[key] !== undefined) {
-      throw new CosmoError({
-        reason: 'invalid-query',
-        message:
-          `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (docs/querying/pagination.md)`,
-      });
-    }
-  }
+  const key = ['page', 'pageSize', 'offset'].find(given);
+  if (key === undefined) return;
+  throw new CosmoError({
+    reason: 'invalid-query',
+    message:
+      `cosmo: ${model.key}.findMany: \`cursor\` cannot be combined with \`${key}\` — cursor and offset pagination are alternatives (docs/querying/pagination.md)`,
+  });
 }
 
 /** A singular write addressed through a unique the database holds among

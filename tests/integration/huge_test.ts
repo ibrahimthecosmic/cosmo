@@ -57,6 +57,28 @@ async function until(check: () => boolean, what: string, tries = 400) {
   }
 }
 
+/** Wait until the client's stream has delivered every write committed so
+ * far: an owner written now reaches a live query of its own, and the stream
+ * is ordered. A slow runner decodes a huge write long after it commits; its
+ * late mark re-runs whatever query is live by then. */
+async function untilCaughtUp(client: Loose, admin: Loose, name: string) {
+  const seen: Loose[] = [];
+  const watch = client.owner.findMany({ where: { name }, subscribe: true });
+  watch.on('data', (payload: Loose) => seen.push(payload));
+  try {
+    await until(() => seen.length > 0, 'the sentinel watch');
+    await untilStreaming(admin);
+    await admin`insert into owners (name) values (${name})`;
+    await until(
+      () => seen.at(-1).data.length > 0,
+      `the stream past ${name}`,
+      2400,
+    );
+  } finally {
+    watch.destroy();
+  }
+}
+
 test('one huge value (B395, B399, B401, B402)', async (t) => {
   await withDatabase('huge', SCHEMA, async (url) => {
     const { metadata, metadataPath } = await generateFixtureArtifacts(
@@ -144,6 +166,10 @@ test('one huge value (B395, B399, B401, B402)', async (t) => {
             raised.message.includes('256 MB'),
           `an include: ${raised}`,
         );
+        // The insert's own change, delivered after the live query below
+        // started, would re-run it: a second error a write caused, not a
+        // timer.
+        await untilCaughtUp(client, admin, 'past the 270 MB');
         // A live query: one error, then no retry on a timer.
         const errors: Loose[] = [];
         const data: Loose[] = [];

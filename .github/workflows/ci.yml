@@ -103,9 +103,11 @@ jobs:
       - name: CLI smoke
         run: COSMO_SMOKE_ADMIN_URL="$COSMO_TEST_ADMIN_URL" deno run --allow-all tests/smoke/run.ts
 
+      # The tail, each line cut: the suite's huge values (B395–B402) land in
+      # the server log whole, and printing them all took an hour.
       - name: Postgres logs on failure
         if: failure() && env.PG_NAME != ''
-        run: docker logs "$PG_NAME"
+        run: docker logs --tail 500 "$PG_NAME" 2>&1 | cut -c1-400
       - name: Remove Postgres
         if: always() && env.PG_NAME != ''
         run: |
@@ -116,8 +118,8 @@ jobs:
   e2e-node:
     name: e2e on Node
     runs-on: ubuntu-latest
-    # GitHub's runners take well over the 30 minutes the self-hosted one did.
-    timeout-minutes: 90
+    # The suite takes about 12 minutes on GitHub's runners.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
@@ -155,9 +157,11 @@ jobs:
         env:
           TZ: America/New_York
 
+      # The tail, each line cut: the suite's huge values (B395–B402) land in
+      # the server log whole, and printing them all took an hour.
       - name: Postgres logs on failure
         if: failure() && env.PG_NAME != ''
-        run: docker logs "$PG_NAME"
+        run: docker logs --tail 500 "$PG_NAME" 2>&1 | cut -c1-400
       - name: Remove Postgres
         if: always() && env.PG_NAME != ''
         run: |
@@ -344,9 +348,11 @@ jobs:
       - name: Run on Bun
         run: bun src/main.ts
 
+      # The tail, each line cut: the suite's huge values (B395–B402) land in
+      # the server log whole, and printing them all took an hour.
       - name: Postgres logs on failure
         if: failure() && env.PG_NAME != ''
-        run: docker logs "$PG_NAME"
+        run: docker logs --tail 500 "$PG_NAME" 2>&1 | cut -c1-400
       - name: Remove Postgres
         if: always() && env.PG_NAME != ''
         run: docker rm -f "$PG_NAME"

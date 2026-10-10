@@ -214,8 +214,9 @@ test('a read refuses a column retyped under the build (B396)', async (t) => {
           await untilStreaming(admin);
           await admin`alter table items alter column active type text using active::text`;
           await admin`update items set label = 'y'`;
+          // 20 s: 5 ran out once on a hosted runner, under the Node suite.
           for (let n = 0; errors.length === 0; n++) {
-            assert(n < 200, 'the retype never surfaced');
+            assert(n < 800, 'the retype never surfaced');
             await sleep(25);
           }
           assert(
