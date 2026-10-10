@@ -91,25 +91,38 @@ Over a soft-deletable relation, counts and aggregates take its live rows, as
 every read does; `withDeleted: true` beside `where` takes the deleted ones too
 ([soft delete](../soft-delete.md)).
 
-The blocks reach one relation. Two away — the comments on each author's posts —
-nest the count under the first relation and add it up: one statement, a row per
-post. For one author, count from the far end through a relation filter:
+The blocks reach one relation, and so does `orderBy`. Two away — the comments on
+each author's published posts — nest the count under the first relation, add it
+up and sort in code. A per-author report is one statement, a row per post:
 
 ```ts
-const authorsWithPosts = await client.author.findMany({
+const published = { publishedAt: { isNull: false } } as const;
+const authorRows = await client.author.findMany({
   select: {
     id: true,
-    Posts: { select: { _count: { select: { Comments: true } } } },
+    name: true,
+    Posts: {
+      where: published,
+      select: { _count: { select: { Comments: true } } },
+    },
+    _max: { select: { Posts: { publishedAt: { where: published } } } },
   },
 });
-const commentsOnPosts = authorsWithPosts.map((author) => ({
-  id: author.id,
+const authorStats = authorRows.map((author) => ({
+  name: author.name,
+  posts: author.Posts.length,
   comments: author.Posts.reduce((sum, p) => sum + p._count.Comments, 0),
-}));
+  latest: author._max.Posts.publishedAt, // null: nothing published
+})).sort((a, b) => b.comments - a.comments);
+```
+
+For one author, count from the far end through a relation filter:
+
+```ts
 const onOnesPosts = await client.comment.count({
-  where: { Post: { authorId: 1 } },
+  where: { Post: { authorId: 1, publishedAt: { isNull: false } } },
 });
-void commentsOnPosts, onOnesPosts;
+void authorStats, onOnesPosts;
 ```
 
 ## `orderBy`
