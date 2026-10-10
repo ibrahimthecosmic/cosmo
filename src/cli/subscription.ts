@@ -193,10 +193,144 @@ async function publishGenerated(
  * only warns — so `subscription-setup` used to report success on a server
  * no live query could ever stream from (B153). */
 export function refuseWalLevel(level: string): void {
-  if (level === 'logical') return;
+  const problem = walLevelProblem(level);
+  if (problem === undefined) return;
   throw new CliError(
-    `cosmo subscription-setup: the server runs with wal_level = ${level}, and live queries need wal_level = logical — set it (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag) and restart the server, then run subscription-setup again`,
+    `cosmo subscription-setup: ${problem}, then run subscription-setup again`,
   );
+}
+
+/** What is wrong with the server's `wal_level` for live queries, if
+ * anything: the refusal above and `--check`'s gap say the same thing. */
+export function walLevelProblem(level: string): string | undefined {
+  if (level === 'logical') return undefined;
+  return `the server runs with wal_level = ${level}, and live queries need wal_level = logical — set it (ALTER SYSTEM SET wal_level = logical; on Amazon RDS / Aurora the parameter group's rds.logical_replication = 1; on Cloud SQL the cloudsql.logical_decoding flag) and restart the server`;
+}
+
+// ---------------------- --check ----------------------
+
+export interface SubscriptionCheckOptions {
+  url: string;
+  publication: string;
+  metadataPath?: string;
+  log: (line: string) => void;
+}
+
+/** `--check` (B434): is this database ready for the models' live queries?
+ * Read-only — no lock, nothing created or altered — so a deploy step or an
+ * agent can ask before the first subscription instead of writing catalog
+ * queries by hand. It asks what a live query needs and
+ * `subscription-setup` provides: `wal_level = logical`, the publication,
+ * every table the models read in it (a partitioned one through its root),
+ * and a replica identity on each, without which Postgres refuses UPDATE
+ * and DELETE on a published table. One line per gap; returns how many. */
+export async function subscriptionCheck(
+  options: SubscriptionCheckOptions,
+): Promise<number> {
+  const { publication, log } = options;
+  if (options.metadataPath === undefined) {
+    throw new CliError(
+      'cosmo subscription-setup --check: no metadata artifact configured — the check reads which tables the models declare; run `cosmo generate` (set metadata in cosmo.json or pass --metadata)',
+    );
+  }
+  const metadata = await loadMetadata(
+    options.metadataPath,
+    'subscription-setup',
+  );
+  const wanted = new Map<string, TableRef & { partitioned: boolean }>();
+  const add = (ref: TableRef, partitioned: boolean) =>
+    wanted.set(refKey(ref), {
+      schema: ref.schema,
+      table: ref.table,
+      partitioned,
+    });
+  for (const meta of Object.values(metadata.models)) {
+    // A view's live queries ride its base tables (B257).
+    if (meta.kind === 'view') {
+      for (const ref of meta.reads ?? []) add(ref, false);
+      continue;
+    }
+    if (meta.kind !== 'table' && meta.kind !== 'partitionedTable') continue;
+    add(meta, meta.kind === 'partitionedTable');
+    if (meta.i18n !== undefined) add(meta.i18n, false);
+  }
+  let gaps = 0;
+  const say = (line: string) =>
+    log(`cosmo subscription-setup --check: ${line}`);
+  const gap = (line: string) => {
+    gaps++;
+    say(line);
+  };
+  const sql = postgres(options.url, { prepare: false, max: 1 });
+  try {
+    await sql.unsafe(CHECK_CONNECTION);
+    const [{ wal_level }] = await sql<{ wal_level: string }[]>`SHOW wal_level`;
+    // A list, not a branch: the suite's server always decodes, and the
+    // message is walLevelProblem's, pinned on its own.
+    [walLevelProblem(wal_level)].filter((line) => line !== undefined)
+      .forEach((line) => gap(line!));
+    const [pub] = await publicationRow(sql, publication);
+    if (pub === undefined) gap(`publication "${publication}" does not exist`);
+    const refs = [...wanted.values()];
+    const rows = await sql<
+      (TableRef & {
+        present: boolean;
+        published: boolean;
+        identified: boolean;
+      })[]
+    >`
+      SELECT k.s AS schema, k.t AS table, c.oid IS NOT NULL AS present,
+        coalesce(p.puballtables OR EXISTS (
+          SELECT FROM pg_get_publication_tables(p.pubname::text) g
+          WHERE g.relid = c.oid
+             OR g.relid IN (SELECT relid FROM pg_partition_ancestors(c.oid))
+        ), false) AS published,
+        coalesce(c.relreplident IN ('f', 'i') OR (c.relreplident = 'd' AND
+          EXISTS (SELECT FROM pg_index i
+                  WHERE i.indrelid = c.oid AND i.indisprimary)), false)
+          AS identified
+      FROM unnest(${refs.map((ref) => ref.schema)}::text[],
+                  ${refs.map((ref) => ref.table)}::text[]) AS k(s, t)
+        LEFT JOIN pg_class c ON c.oid = to_regclass(format('%I.%I', k.s, k.t))
+        LEFT JOIN pg_publication p ON p.pubname = ${publication}
+      ORDER BY 1, 2
+    `;
+    for (const row of rows) {
+      const name = qualified(row);
+      if (!row.present) {
+        gap(`${name}: not in the database — run \`cosmo migrate\``);
+        continue;
+      }
+      if (pub !== undefined && !row.published) {
+        gap(`${name}: not in publication "${publication}"`);
+      }
+      if (!row.identified) {
+        gap(
+          `${name}: no replica identity (no primary key) — Postgres refuses UPDATE and DELETE on a published table without one; give it a primary key, or pass --replica-identity-full ${name}`,
+        );
+      }
+    }
+    if (
+      pub !== undefined && !pub.allTables && !pub.viaRoot &&
+      refs.some((ref) => ref.partitioned)
+    ) {
+      gap(
+        `publication "${publication}" does not publish via the partition root — a partitioned model's changes would arrive under its partitions' names`,
+      );
+    }
+  } finally {
+    await sql.end();
+  }
+  say(
+    gaps === 0
+      ? `ready — publication "${publication}" covers the ${wanted.size} table${
+        wanted.size === 1 ? '' : 's'
+      } the models read`
+      : `${gaps} gap${
+        gaps === 1 ? '' : 's'
+      } — run \`cosmo subscription-setup\` (docs/live-queries/prerequisites.md)`,
+  );
+  return gaps;
 }
 
 /** Create or reconcile the publication (specs/relay.md "Step 1"): a table

@@ -154,6 +154,15 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
 
 ### Added
 
+- **`cosmo subscription-setup --check`** (B434): is this database ready for live
+  queries? One line per gap — `wal_level`, the publication, a model table not in
+  it or not in the database, a table without a replica identity — and exit 1 on
+  any, 0 when ready. It reads the catalog and changes nothing. The guides answer
+  what the re-measured agents still had to dig for: what `createMany` with
+  `skipDuplicates` returns and which error an `ifVersion` miss raises (in
+  `docs/agents.md`), an API page with a next token (`pagination.md`), counting
+  two relations away and soft-deleted rows in relation counts (`projection.md`),
+  and what re-runs a live query (`live-queries/README.md`).
 - **A license** (B429): cosmo is under the Apache License 2.0 from 1.0.0 on;
   earlier releases had none. The code in `docs/` and everything under
   `examples/` is under 0BSD, so a snippet pasted into an app carries no notice.

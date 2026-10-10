@@ -87,6 +87,31 @@ client.author.findMany({ include: { _avg: true } });
 Every aggregate value is nullable: a relation with no matching rows aggregates
 to `null` (`_sum` included — that is Postgres's answer, not `0`).
 
+Over a soft-deletable relation, counts and aggregates take its live rows, as
+every read does; `withDeleted: true` beside `where` takes the deleted ones too
+([soft delete](../soft-delete.md)).
+
+The blocks reach one relation. Two away — the comments on each author's posts —
+nest the count under the first relation and add it up: one statement, a row per
+post. For one author, count from the far end through a relation filter:
+
+```ts
+const authorsWithPosts = await client.author.findMany({
+  select: {
+    id: true,
+    Posts: { select: { _count: { select: { Comments: true } } } },
+  },
+});
+const commentsOnPosts = authorsWithPosts.map((author) => ({
+  id: author.id,
+  comments: author.Posts.reduce((sum, p) => sum + p._count.Comments, 0),
+}));
+const onOnesPosts = await client.comment.count({
+  where: { Post: { authorId: 1 } },
+});
+void commentsOnPosts, onOnesPosts;
+```
+
 ## `orderBy`
 
 `orderBy` is one object; key order is sort order — there is no array form.
