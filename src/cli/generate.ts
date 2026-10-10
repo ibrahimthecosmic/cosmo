@@ -348,7 +348,7 @@ function reportUnregistered(
           : ` — so ${dropped.join(', ')} ${
             dropped.length === 1 ? 'is' : 'are'
           } left out of the artifact`
-      }; to use it, add \`interface ${entry} extends ${base} {}\` and \`${key}: ModelEntry<${registration}>\` to the entry file`,
+      }; to use it, add \`interface ${entry} extends ${base} {}\` and \`${key}: ModelEntry<${registration}>\` to the entry file, then run \`cosmo generate\` again — and \`cosmo subscription-setup\`, which publishes its table, if the app uses live queries`,
     );
   }
 }

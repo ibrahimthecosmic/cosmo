@@ -21,6 +21,16 @@ Three things have to be true before the first `subscribe`:
    pnpm exec cosmo subscription-setup --url "$DATABASE_URL"
    ```
 
+   `--check` asks instead of doing: it changes nothing, prints one line per gap
+   (`wal_level`, the publication, a model table it lacks, a table without a
+   replica identity) and exits 1 when there is one, 0 when live queries can
+   stream — the question to ask before the first `subscribe`, in a deploy step
+   or by hand:
+
+   ```sh
+   pnpm exec cosmo subscription-setup --check
+   ```
+
    Tables no model covers are never decoded for cosmo, and partitioned models
    receive their changes under the parent's name. `--all-tables` creates a
    `FOR ALL TABLES` publication instead (no artifact needed); `--narrow`

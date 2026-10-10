@@ -26,32 +26,5 @@ landed 2026-10-07, and the eighteenth (B318–B327), the seventeenth (B299–B31
 and B316/B317, the sixteenth (B290–B298), the fifteenth (B282–B289), the
 fourteenth (B263–B278), the thirteenth (B244–B259, with B262), the twelfth
 (B233–B242, with B243), the eleventh (B225–B232) and the tenth (B208–B224); all
-are archived in `plans/history/backlog-landed.md`.
-
-## Found building round 27
-
-### B434 — what the re-measured agents still opened a second guide for
-
-- **Where from:** the round-27 re-measure (B427): four fresh agents with the
-  map, each asked what would have saved the most reading.
-- **What a user hits:** each answer cost a guide part read whole (~2–3k tokens)
-  for one line:
-  - insert-if-absent: `createMany({ data: [row], skipDuplicates: true })`
-    returns 0 or 1 (likes; it grepped two guides to settle on it);
-  - the optimistic-lock outcomes: an `ifVersion` miss is `VersionConflictError`,
-    a missing or soft-deleted row `NotFoundError` (editor; it read all of
-    `timestamps-versions.md`);
-  - a count two relations away (author → posts → comments): in the database or
-    summed in code? (report; `projection.md` does not say);
-  - a page of N with a next token: read N + 1, slice, `cursorOf` the last or
-    `null` — the pieces are in three sections of `pagination.md`, and the
-    read-one-more trick is only mentioned for live queries;
-  - relation counts and `_max` leave out soft-deleted rows: unstated;
-  - whether a live query re-runs when a related table changes (comments behind a
-    `_count`, the author behind an `include`): not in the parts it read;
-  - "is this database ready for live queries?" took hand-written `psql` against
-    `pg_publication_tables`.
-- **Candidate fix:** a few lines each where the agent looked — the first two in
-  `agents.md` if its budget allows (it is at 9.0 KB of 9 KB: trim first), the
-  rest in their parts; a `subscription-setup --check` that exits 1 when the
-  publication or a replica identity is missing. Re-measure after.
+are archived in `plans/history/backlog-landed.md`, with the two items found
+building the twenty-seventh (B434, B435; landed 2026-10-10). Nothing is open.

@@ -144,6 +144,8 @@ const FLAGS: Readonly<Record<string, FlagText>> = {
   },
   check: {
     text: {
+      'subscription-setup':
+        'report whether live queries can stream here: exit 1 on a gap; changes nothing',
       '*': 'verify the artifact is current: exit 1 on drift instead of writing',
     },
   },
@@ -450,7 +452,8 @@ ${option('-v, --version', "print cosmo's version")}
 Exit codes:
   0    done
   1    the check found something: migrate status (pending, modified, …),
-       generate --check (stale or missing artifact)
+       generate --check (stale or missing artifact),
+       subscription-setup --check (not ready for live queries)
   2    usage or configuration error: an unknown command or flag, a bad
        value, cosmo.json, a path or URL not configured
   3    could not reach the database

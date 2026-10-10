@@ -137,6 +137,39 @@ refused when it was cut, altered or made for another model. It is not a secret:
 anyone can read the values in it, and a forged one only moves where the walk
 starts — the query's `where` and scope still apply.
 
+An API page that answers "is there more?" reads one row past the page: the extra
+row says a next page exists, and the page's own last row anchors its token.
+
+```ts
+const PAGE = 20;
+const feedOrder = { createdAt: 'desc', id: 'desc' } as const;
+const feedPick = { id: true, createdAt: true, title: true } as const;
+
+async function feedPage(after: string | null) {
+  const rows = after === null
+    ? await client.post.findMany({
+      orderBy: feedOrder,
+      pageSize: PAGE + 1,
+      select: feedPick,
+    })
+    : await client.post.findMany({
+      cursor: { after },
+      take: PAGE + 1,
+      orderBy: feedOrder,
+      select: feedPick,
+    });
+  const items = rows.slice(0, PAGE);
+  const last = items[items.length - 1];
+  const next = rows.length > PAGE
+    ? client.post.cursorOf({ createdAt: last.createdAt, id: last.id })
+    : null; // the last page
+  return { items, next };
+}
+
+const firstPage = await feedPage(null);
+if (firstPage.next !== null) await feedPage(firstPage.next);
+```
+
 `after` — spelled out or as a token — takes a value for every key of the walk's
 order and the primary key — nothing more, nothing less — over the model's own
 columns (a relation order anchors on a row). It compiles to the same keyset as a

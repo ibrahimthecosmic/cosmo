@@ -438,6 +438,144 @@ test('subscription-setup', async (t) => {
         );
       });
 
+      await t.step(
+        '--check: whether live queries can stream here, changing nothing (B434)',
+        async () => {
+          const check = (...flags: string[]) =>
+            runCli(['subscription-setup', '--url', url, '--check', ...flags]);
+          const before = await published('cosmo');
+          const solo = join(artifactDir, 'solo.metadata.ts');
+          const ready = await check(
+            '--publication',
+            'solo',
+            '--metadata',
+            solo,
+          );
+          assert(ready.code === 0, `ready: ${ready.out}${ready.err}`);
+          assertContains(
+            ready.out,
+            'cosmo subscription-setup --check: ready — publication "solo" covers the 1 table the models read',
+          );
+
+          // Every model table published, one not in the database.
+          const ghost = await check('--metadata', artifactPath);
+          assert(ghost.code === 1, `a gap exits 1: ${ghost.err}`);
+          assertContains(
+            ghost.out,
+            'public.ghost: not in the database — run `cosmo migrate`',
+          );
+          assertContains(ghost.out, '1 gap — run `cosmo subscription-setup`');
+
+          // A view's base table outside the publication and without a key, a
+          // partitioned model while the publication publishes partitions
+          // under their own names; a materialized view reads no stream.
+          const gaps = artifact(
+            'gaps.metadata.ts',
+            `export const metadata = { version: 2, models: {
+              user: ${model('public', 'users')},
+              feed: ${
+              model(
+                'public',
+                'feed',
+                'view',
+                ", reads: [{ schema: 'public', table: 'tokens' }]",
+              )
+            },
+              board: ${model('public', 'board', 'materializedView')},
+              ghost: ${model('public', 'ghost', 'partitionedTable')},
+            } };\n`,
+          );
+          await sql`ALTER PUBLICATION cosmo SET (publish_via_partition_root = false)`;
+          try {
+            const many = await check('--metadata', gaps);
+            assert(many.code === 1, `gaps exit 1: ${many.err}`);
+            for (
+              const line of [
+                'public.tokens: not in publication "cosmo"',
+                'public.tokens: no replica identity (no primary key)',
+                'public.ghost: not in the database',
+                'publication "cosmo" does not publish via the partition root',
+                '4 gaps — run `cosmo subscription-setup`',
+              ]
+            ) assertContains(many.out, line);
+            assert(
+              !many.out.includes('public.users:'),
+              `a published table with a key is no gap: ${many.out}`,
+            );
+            // Publishing leaves matters only to a partitioned model.
+            const leaves = await check('--metadata', solo);
+            assert(leaves.code === 0, `no partitioned model: ${leaves.out}`);
+          } finally {
+            await sql`ALTER PUBLICATION cosmo SET (publish_via_partition_root = true)`;
+          }
+
+          // FOR ALL TABLES covers every table, partitions through their root.
+          await sql`CREATE PUBLICATION everything FOR ALL TABLES`;
+          try {
+            const two = artifact(
+              'two.metadata.ts',
+              `export const metadata = { version: 2, models: {
+                user: ${model('public', 'users')},
+                org: ${model('public', 'orgs')},
+              } };\n`,
+            );
+            const all = await check(
+              '--publication',
+              'everything',
+              '--metadata',
+              two,
+            );
+            assert(all.code === 0, `ready: ${all.out}`);
+            assertContains(all.out, 'covers the 2 tables the models read');
+            const parts = await check(
+              '--publication',
+              'everything',
+              '--metadata',
+              gaps,
+            );
+            assert(
+              !parts.out.includes('partition root'),
+              `FOR ALL TABLES publishes no table list: ${parts.out}`,
+            );
+          } finally {
+            await sql`DROP PUBLICATION everything`;
+          }
+
+          // No publication: one gap, and no table reads as unpublished.
+          const none = await check(
+            '--publication',
+            'nosuch',
+            '--metadata',
+            solo,
+          );
+          assert(
+            none.code === 1,
+            `no publication exits 1: ${none.code} ${none.out}${none.err}`,
+          );
+          assertContains(none.out, 'publication "nosuch" does not exist');
+          assert(!none.out.includes('not in publication'), none.out);
+          assert(
+            (await publicationRow('nosuch')) === undefined,
+            'nothing created',
+          );
+
+          // What it cannot do.
+          const asked = await check('--metadata', solo, '--narrow');
+          assert(asked.code === 2, 'a change beside --check is a usage error');
+          assertContains(
+            asked.err,
+            '--check changes nothing, so --narrow would be ignored',
+          );
+          const bare = await check();
+          assert(bare.code === 4, 'no artifact is an error');
+          assertContains(bare.err, 'no metadata artifact configured');
+          assert(
+            JSON.stringify(await published('cosmo')) === JSON.stringify(before),
+            'the check changed nothing',
+          );
+        },
+      );
+
       await t.step('unusable artifacts are errors', async () => {
         const viewsOnly = artifact(
           'views.metadata.ts',

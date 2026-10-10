@@ -1,8 +1,7 @@
 # cosmo for coding agents
 
-The map for an agent working in a project that uses cosmo. Read this first, then
-open **one** guide file for the question at hand: each is about 3k tokens or
-less, so open the one named for the question, not a whole directory.
+Read this first, then open **one** guide file for the question at hand (each is
+about 3k tokens), not a whole directory.
 
 cosmo is a type-first Postgres ORM for TypeScript (Node ≥ 26, Deno, Bun). The
 database is the source of truth: you write SQL migrations, `cosmo pull` turns
@@ -15,12 +14,12 @@ the client runs on.
 - `cosmo.json`, `migrations/*.sql` — yours: the paths and the schema, as SQL.
 - `src/models.ts` — yours, the entry file: model names, relations' public names,
   the tags the database cannot know.
-- `src/models.base.ts` — `cosmo pull` writes it. Never edit it; grep it for one
-  interface (`interface PostsBase`) rather than reading it whole.
-- `*.meta.json`, `cosmo.metadata.json` — generated machine data that grows with
-  the schema. Do not read them.
-- `node_modules/cosmo/` — read `docs/` only. `src/` and `dist/` hold the same
-  code twice, and the guides answer what the types would.
+- `src/models.base.ts` — `cosmo pull` writes it. Never edit it; grep it for the
+  one interface you need (`interface PostsBase`).
+- `*.meta.json`, `cosmo.metadata.json` — generated machine data. Do not read
+  them.
+- `node_modules/cosmo/` — read `docs/` only; the guides answer what `src/` and
+  `dist/` would.
 
 ## Changing the schema
 
@@ -30,14 +29,14 @@ pnpm exec cosmo migrate new add_likes   # writes migrations/<timestamp>_add_like
 pnpm exec cosmo migrate                 # applies it, then pulls: models.base.ts follows
 # in src/models.ts: `export interface Like extends LikesBase {}` and a Models entry
 pnpm exec cosmo generate                # the artifact the client reads
-pnpm exec cosmo subscription-setup      # only if the app uses live queries
+pnpm exec cosmo subscription-setup      # live queries: publishes the new table
+pnpm exec cosmo subscription-setup --check  # exit 1: not ready for them
 pnpm exec cosmo generate --check        # CI: fails when the artifact is stale
 ```
 
 Run the CLI through the local install — `pnpm exec cosmo` or a package.json
 script — never `npx cosmo`: without one, it fetches an unrelated npm package.
 `cosmo <command> --help` prints one command's usage. The loop in full:
-[schema workflow](schema-workflow/README.md) and
 [migrations](migrations/loop.md).
 
 ## The client in one screen
@@ -122,11 +121,11 @@ await db.author.update({
 await db.post.update({
   where: { id: created.id },
   data: { title: 'Renamed' },
-  ifVersion: created.version, // optimistic lock: VersionConflictError on a miss
+  ifVersion: created.version, // VersionConflictError if it moved; NotFoundError if gone
 });
-await db.comment.createMany({
+const added = await db.comment.createMany({
   data: [{ postId: created.id, authorId: 1, body: 'First' }],
-  skipDuplicates: true,
+  skipDuplicates: true, // insert-if-absent: `added` is 0 if it existed
 });
 await db.comment.deleteMany({ where: { postId: created.id } }); // `where` required
 
@@ -146,7 +145,7 @@ try {
   else if (error instanceof NotFoundError) error.model;
   else throw error;
 }
-void post, counted, next, total, perAuthor;
+void post, counted, next, total, perAuthor, added;
 ```
 
 ## Habits from other ORMs that do not compile
@@ -190,9 +189,9 @@ optional: `const pick = { id: true, title: true } as const`.
 - Every verb and what it returns: [querying/verbs.md](querying/verbs.md)
 - Filters, `AND`/`OR`/`NOT`, relation filters:
   [querying/filters.md](querying/filters.md)
-- `select` / `include` / `omit` / `_count`:
+- `select` / `include` / `omit` / `_count`, counts two relations away:
   [querying/projection.md](querying/projection.md)
-- Offset pages, cursors, tokens:
+- Offset pages, cursors, an API page with a next token:
   [querying/pagination.md](querying/pagination.md)
 - `aggregate`, `groupBy`, `having`:
   [querying/aggregates.md](querying/aggregates.md)
@@ -205,14 +204,14 @@ optional: `const pick = { id: true, title: true } as const`.
 - Row locks, `skipLocked`, queues:
   [transactions/row-locks.md](transactions/row-locks.md), [queues.md](queues.md)
 - Live queries (`subscribe: true`):
-  [live-queries/prerequisites.md](live-queries/prerequisites.md)
+  [live-queries/prerequisites.md](live-queries/prerequisites.md); what re-runs
+  one: [live-queries/refreshes.md](live-queries/refreshes.md)
 - `cosmo.json`, `pull`, the entry file:
   [schema-workflow/config.md](schema-workflow/config.md)
 - Declaring relations:
   [schema-workflow/relations.md](schema-workflow/relations.md)
 - Migrations: [migrations/loop.md](migrations/loop.md)
-- Tests: a database per suite, a rollback per test:
-  [testing/transactions.md](testing/transactions.md)
+- Tests, a rollback per test: [testing/transactions.md](testing/transactions.md)
 - Naming row and payload types in your code: [typing/rows.md](typing/rows.md)
 - JSONB, arrays, enums, ranges, PostGIS:
   [postgres-types/README.md](postgres-types/README.md)
@@ -222,7 +221,7 @@ optional: `const pick = { id: true, title: true } as const`.
 - Coming from Prisma, Drizzle, Kysely, TypeORM:
   [from-prisma/README.md](from-prisma/README.md),
   [from-drizzle.md](from-drizzle.md), …
-- Everything else: [README.md](README.md) — the index of every guide
+- Every other guide: [README.md](README.md)
 
 An error message names the guide file that explains it — `(docs/<file>.md)` —
 under `node_modules/cosmo/`: open that file, not the whole guide.

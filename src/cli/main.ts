@@ -31,7 +31,11 @@ import { pull, type PullOptions } from './pull.ts';
 // compiler (extract.ts), ~280 ms and ~70 MB that `migrate status`, `seed`
 // and a long-running `relay` never use.
 const loadGenerate = () => import('./generate.ts');
-import { pendingTenantKey, subscriptionSetup } from './subscription.ts';
+import {
+  pendingTenantKey,
+  subscriptionCheck,
+  subscriptionSetup,
+} from './subscription.ts';
 import { seed } from './seed.ts';
 import { commandHelp, OVERVIEW } from './help.ts';
 import { Interrupted } from './session.ts';
@@ -355,13 +359,40 @@ export async function main(args: string[]): Promise<number> {
         }
         const { config, dir } = loadConfig(getCwd(), values.config);
         const url = connectionUrl(config, values.url);
+        const metadataPath = values.metadata ??
+          (config.metadata !== undefined
+            ? resolvePath(dir, config.metadata)
+            : undefined);
+        const publication = values.publication ?? config.publication ??
+          'cosmo';
+        if (values.check === true) {
+          // A question, not a change: a flag that asks for one would be
+          // dropped without a word.
+          const also = ([
+            'narrow',
+            'all-tables',
+            'replica-identity-full',
+            'tenant-key',
+            'drop-slot',
+            'prune',
+          ] as const).find((flag) => values[flag] !== undefined);
+          if (also !== undefined) {
+            throw new UsageError(
+              `cosmo subscription-setup: --check changes nothing, so --${also} would be ignored — run the check and the change separately`,
+            );
+          }
+          const gaps = await subscriptionCheck({
+            url,
+            publication,
+            metadataPath,
+            log: console.log,
+          });
+          return gaps === 0 ? EXIT.ok : EXIT.found;
+        }
         await subscriptionSetup({
           url,
-          publication: values.publication ?? config.publication ?? 'cosmo',
-          metadataPath: values.metadata ??
-            (config.metadata !== undefined
-              ? resolvePath(dir, config.metadata)
-              : undefined),
+          publication,
+          metadataPath,
           narrow: values.narrow === true,
           allTables: values['all-tables'] === true,
           replicaIdentityFull: values['replica-identity-full'] ?? [],
@@ -502,6 +533,7 @@ export const INVOCATIONS: ReadonlyMap<string, Invocation> = new Map([
       'tenant-key',
       'drop-slot',
       'prune',
+      'check',
     ],
   }],
   ['migrate', {

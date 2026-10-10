@@ -344,7 +344,7 @@ test('cli: a flag the command does not read is refused, naming whose it is', asy
     // `--check` is generate's: this applied every pending migration.
     [
       ['migrate', '--check'],
-      'cosmo migrate: --check is not a migrate option (generate takes it)',
+      'cosmo migrate: --check is not a migrate option (generate and subscription-setup take it)',
     ],
     // …and this wrote the base file it was asked to leave alone.
     [

@@ -9,7 +9,77 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
-## Found building round 27
+## Found building round 27 (landed 2026-10-10)
+
+The two items the twenty-seventh round's build left open.
+
+### B434 — what the re-measured agents still opened a second guide for (landed 2026-10-10)
+
+- **Where from:** the round-27 re-measure (B427): four fresh agents with the
+  map, each asked what would have saved the most reading.
+- **What a user hits:** each answer cost a guide part read whole (~2–3k tokens)
+  for one line:
+  - insert-if-absent: `createMany({ data: [row], skipDuplicates: true })`
+    returns 0 or 1 (likes; it grepped two guides to settle on it);
+  - the optimistic-lock outcomes: an `ifVersion` miss is `VersionConflictError`,
+    a missing or soft-deleted row `NotFoundError` (editor; it read all of
+    `timestamps-versions.md`);
+  - a count two relations away (author → posts → comments): in the database or
+    summed in code? (report; `projection.md` does not say);
+  - a page of N with a next token: read N + 1, slice, `cursorOf` the last or
+    `null` — the pieces are in three sections of `pagination.md`, and the
+    read-one-more trick is only mentioned for live queries;
+  - relation counts and `_max` leave out soft-deleted rows: unstated;
+  - whether a live query re-runs when a related table changes (comments behind a
+    `_count`, the author behind an `include`): not in the parts it read;
+  - "is this database ready for live queries?" took hand-written `psql` against
+    `pg_publication_tables`.
+- **Candidate fix:** a few lines each where the agent looked — the first two in
+  `agents.md` if its budget allows (it is at 9.0 KB of 9 KB: trim first), the
+  rest in their parts; a `subscription-setup --check` that exits 1 when the
+  publication or a replica identity is missing. Re-measure after.
+- **Landed (2026-10-10):** a line each where the agents looked, and the command.
+  `docs/agents.md`: the `createMany` with `skipDuplicates` assigns its count
+  (`0` when the row existed), `ifVersion`'s comment names both outcomes
+  (`VersionConflictError` if it moved, `NotFoundError` if gone or soft-deleted),
+  the schema loop gains `subscription-setup --check`, and the question list
+  points at counts two relations away, an API page with a next token and what
+  re-runs a live query — trimmed elsewhere to stay under 9 KB (8988 bytes).
+  `querying/pagination.md`: the read-one-more page with a `cursorOf` token or
+  `null`, run by `check:docs --run`. `querying/projection.md`: relation counts
+  and aggregates take live rows (`withDeleted` for the rest), and two relations
+  away nests the count under the first and sums it, or counts from the far end
+  through a relation filter. `live-queries/README.md`: a live query re-runs on a
+  write to any table the read touches. **`cosmo subscription-setup --check`**
+  (`subscriptionCheck` in `src/cli/subscription.ts`): read-only, no lock; one
+  line per gap — `wal_level` (`walLevelProblem`, split out of `refuseWalLevel`),
+  no publication, a table the models read (a model's, its i18n table, a view's
+  base tables) missing from the database or the publication (`FOR ALL TABLES`
+  covers all, a partition counts through an ancestor), no replica identity, a
+  table-list publication not via the root with a partitioned model — then a
+  verdict, exit 1 on any gap. Any action flag beside it is a usage error. The
+  build found the catalog query failing with no publication on 16+
+  (`pg_get_publication_tables(NULL)` refuses a null array element, and `OR` does
+  not short-circuit): a `CASE` guards it. Pinned by one e2e step through every
+  gap kind, ready over one and several tables, `FOR ALL TABLES`, no publication,
+  the refusals, and that nothing changed. **Re-measured** (fresh `pnpm pack`,
+  same four prompts and snippet, fresh agents): **79k, 78k, 81k, 89k** tokens
+  (was 82k / 78k / 82k / 86k), 12 / 9 / 8 / 15 tool calls (was 14 / 9 / 9 / 14):
+  flat in total (124k above the no-op agent, was 125k). The lookups themselves
+  went: likes read the `skipDuplicates` answer off the map, the editor did not
+  open `timestamps-versions.md`, the report took the two-hop count and the
+  next-token page from the parts the map named, and the feed ran `--check`; the
+  report spent what that saved seeding data and checking its numbers by hand in
+  SQL and mid-walk inserts. The likes agent found the one real friction:
+  `migrate`'s reconcile reported the publication "up to date" before the new
+  model was registered (it runs against the artifact from before the migration,
+  B221), and `--check` caught the unpublished table — so `generate`'s "pulled
+  but not registered" line now ends with running `generate` again and
+  `subscription-setup` for live queries, and the map's loop says what
+  `subscription-setup` is for. Their remaining wishes are one line each and not
+  filed: the live `data` payload `({ data, count }, last)` on the map, that
+  `pageSize` without `page` is the top-N form, that `deleteMany` returns a
+  count, a per-parent stats recipe, and an index hint for a keyset walk.
 
 ### B435 — a relay-matched read-cache eviction did not arrive within 10 s, once, in a full coverage run (landed 2026-10-10)
 

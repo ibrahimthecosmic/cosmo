@@ -167,6 +167,8 @@ the same way:
   `--drop-slot` drops the slot and does nothing else, so an action beside it
   (`--narrow`, `--all-tables`, `--tenant-key`, `--replica-identity-full`) was
   dropped; and `--narrow` and `--all-tables` ask for opposite publications.
+  `--check` changes nothing, so any of those actions (or `--drop-slot`,
+  `--prune`) beside it is refused the same way.
 - **`--publication`** is held to the stream's rule, like the config key.
 - **A value is never blank** (B418): every value-taking flag but `--url` (which
   names its source when empty) refuses an empty or whitespace value. An empty
@@ -714,6 +716,21 @@ durable replication slot's lifecycle: `--drop-slot <name>` runs
 `pg_drop_replication_slot` and nothing else in that invocation — a missing slot
 is reported and not an error, an active one is an error naming the holder's pid
 (`durable-slots.md`; the runtime creates and reuses the slot, never drops it).
+
+`--check` (B434) asks instead of doing: is this database ready for the models'
+live queries? It reads the catalog and changes nothing — no lock, no publication
+created, no identity set — so a deploy step or an agent can run it anywhere. One
+line per gap, prefixed `cosmo subscription-setup --check:`: `wal_level` is not
+`logical`; the publication does not exist; a table the models read (a model's
+table, its i18n table, a view's base tables) is not in the database, or not in
+the publication (a `FOR ALL TABLES` one covers all, a partition counts through
+an ancestor); a table without a replica identity, on which Postgres refuses
+`UPDATE` and `DELETE` once published; a table-list publication that does not
+publish via the partition root when a model is partitioned. Then one verdict
+line, and exit **1** on any gap, **0** when ready. It needs the artifact, like
+the reconcile; it does not check the connecting role's `REPLICATION` privilege
+(the CLI usually runs as another role than the app) nor the partition-retention
+marks table, which the reconcile installs.
 
 ### `cosmo relay`
 

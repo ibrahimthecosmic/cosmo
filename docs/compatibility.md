@@ -625,14 +625,14 @@ The exit codes:
 
 <!-- surface: exit codes -->
 
-| Code | Meaning                                                          |
-| ---- | ---------------------------------------------------------------- |
-| 0    | done                                                             |
-| 1    | the check found something (`migrate status`, `generate --check`) |
-| 2    | usage or configuration error                                     |
-| 3    | the database could not be reached                                |
-| 4    | the command ran and failed                                       |
-| 130  | interrupted                                                      |
+| Code | Meaning                                                                                        |
+| ---- | ---------------------------------------------------------------------------------------------- |
+| 0    | done                                                                                           |
+| 1    | the check found something (`migrate status`, `generate --check`, `subscription-setup --check`) |
+| 2    | usage or configuration error                                                                   |
+| 3    | the database could not be reached                                                              |
+| 4    | the command ran and failed                                                                     |
+| 130  | interrupted                                                                                    |
 
 `project` is an identity, not a setting: `migrate` tags its ledger rows with it
 and `subscription-setup` records its tables under it (B263, B264), so changing
