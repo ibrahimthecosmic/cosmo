@@ -173,6 +173,18 @@ it already saw — which costs one round trip on the next read and nothing else.
 The snapshot refinement stays available; it is an admission-rate optimization,
 not a correctness one.
 
+_Built (B435): two orderings the rule above leans on, made explicit._ Over a
+matching relay, registering first is not enough — the relay must **hold** the
+registration before the statement takes its snapshot, or a commit it decoded
+first is matched against registrations without this one and marked for nobody.
+So the statement waits for the same acknowledgements a live query's first read
+waits for (`relay-matching.md` "Ordering"): one round trip to the relay per
+miss, none in direct mode. Doubt (a mark, a clear, every reader leaving) ends
+the wait, and the rows are refused. And clause 1 holds at **both ends**: a
+statement sent before the stream was live is refused even if the stream is up
+when its rows land, since a commit between its snapshot and the stream's start
+is on no stream.
+
 _Built: clause 2 is met by routing, not by proving._ A cacheable read runs on
 the primary even when the client has replicas. The barrier `read-replicas.md`
 gives a live refresh is keyed to the LSN of the mark it answers, and a cache

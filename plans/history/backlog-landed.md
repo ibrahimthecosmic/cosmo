@@ -9,6 +9,64 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found building round 27
+
+### B435 — a relay-matched read-cache eviction did not arrive within 10 s, once, in a full coverage run (landed 2026-10-10)
+
+- **Seen:** round 27's second `test:coverage` run (PG 18, 2026-10-10),
+  1002/1003: `relay_match_test.ts:898`, "the read cache rides the same
+  registrations" — `a mark the relay matched evicted the entry`. The entry had
+  been admitted (so the relay had acknowledged its registration: a read that
+  races the acknowledgement is refused admission, `live.ts#registerCache`), a
+  hit was served, then `update articles … where id = 1` produced no eviction in
+  400 × 25 ms. The first full run of the same code passed it; the file alone
+  passed 3/3 at ~130 ms. Round 27 touched neither the relay nor the read cache.
+- **Open question:** load (the relay's slot decoding a backlog of the cluster's
+  WAL behind the update, past 10 s) or a real gap (a mark lost or matched
+  against a stale registration set — a stale entry served until its TTL). The
+  first is a test that waits on a clock; the second is a correctness bug.
+- **Candidate fix:** find out first, by the flake recipe: an in-test diagnostic
+  on failure (the relay's `positionLsn` against `pg_current_wal_lsn()`, the
+  client's registration set, `$metrics().relay`), then a jittered single-step
+  harness under load. If it is lag, wait on the relay's position passing the
+  update's commit LSN instead of a clock.
+- **Landed (2026-10-10):** a real gap, three of them. Read rather than
+  reproduced: the relay transport's `register`/`watch`/`deregister` returned
+  early on `!ready`, trusting the pending `hello` to carry the change — but the
+  hello is built at `onopen`, so a change made after it and before `ready` rode
+  nothing, and `ready` then recorded the registration as **held** (and acked
+  nothing for it, since none was asked). The test's first cached reads race the
+  connection coming up (its loop retries until one is admitted), so a read that
+  registered in that window was admitted with a registration the relay never
+  had, and no mark ever came — a stale entry until its TTL. The same window
+  left a live subscription unmarked until a reconnect. Fixed in
+  `src/client/relay.ts`: the hello records what it carried (`greeted`), a change
+  in the window waits on a late list, and `ready` sends the difference
+  (`catchUp`: one `watch`, a `deregister` per dropped registration, a full
+  `register` per new or replaced one — never a delta, `held` covers only what
+  the hello carried) and hands the waiters to the relay's answers; a loss in
+  the window releases late watches and carries late registrations to the next
+  `ready`, whose hello holds them. Reading the cache's side found two more:
+  over a matching relay the cache dispatched its statement without waiting for
+  the registration's acknowledgement (the comment said a read that raced it
+  "is refused admission"; nothing did), so a commit the relay decoded before
+  applying the registration was marked for nobody — and refusing an unacked
+  read at landing would not have fixed it, since the ack can arrive before the
+  rows do. The cache's registration now takes the gate a live first read takes
+  (`publish(reg, true)`; `registerCache` returns `acknowledged`, from the
+  shared `outstanding()` that `runNow` now uses too), and the statement waits
+  for it — doubt (`spoil()`: a mark, `clear()`, every reader gone) ends the
+  wait and refuses the rows. And admission checked `admits()` only at landing:
+  a statement sent before the stream was live, landing after, was admitted
+  though a commit between its snapshot and the stream's start is on no stream;
+  `vouched` is now taken at dispatch too, in both modes. Cost: one relay round
+  trip per cache miss in matching mode (none in direct mode), in
+  `specs/read-cache.md` "Admission" and `docs/read-cache.md`. Pins: two
+  `relay_client_test.ts` tests (the window's frames, a declining relay, a
+  net-zero watch, a loss in the window — both fail on the old transport) and
+  three `read_cache_test.ts` tests (the wait, doubt ending it, dispatch before
+  the stream). `specs/relay-matching.md` "Ordering" records the window.
+
 ## Agents as the users, context economy, going public (assessment 2026-10-09, twenty-seventh round; landed 2026-10-09)
 
 Requested 2026-10-09: cosmo's main users will be coding agents (Claude Code and

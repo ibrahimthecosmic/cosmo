@@ -223,7 +223,9 @@ the same things live queries need: `wal_level = logical`, a publication covering
 the tables (`cosmo subscription-setup`), and a role that may replicate — or a
 [relay](relay/README.md), which needs neither of the last two on the app's own
 role. Configuring `cache.reads` opens that stream with the client rather than
-waiting for a first subscription.
+waiting for a first subscription. Over a relay with `matching: true`, a miss
+first waits for the relay to take the read's registration — one round trip to
+the relay, so that a write committed during the read cannot slip past it.
 
 If the stream cannot be established, cosmo says so once on `console.warn` and
 every read runs uncached. You lose the latency, never the correctness. The same

@@ -467,22 +467,24 @@ export class LiveEngine {
   /** Index one read-cache footprint: the trie, the transport's watch set
    * and a matching relay's registration, exactly as a subscription's — and
    * nothing else. Registration happens before the read it vouches for is
-   * dispatched, which is what makes admission sound. */
+   * dispatched, and `acknowledged` is what the read waits for first — the
+   * relay watching its tables and holding its registration, the same
+   * acknowledgements a live query's first read waits for. Without them a
+   * commit the relay decoded before it held the registration is marked
+   * for nobody, and the read's rows would be admitted stale (B435). Null
+   * when nothing is outstanding, which is always in direct mode. */
   registerCache(
     tables: ReadonlyMap<string, TableReg>,
     evict: () => void,
-  ): number {
+  ): { id: number; acknowledged: Promise<void> | null } {
     const reg: Registration = { id: nextLiveId(), tables };
     this.cacheRegs.set(reg.id, evict);
     this.watch(this.index(reg), []);
-    // No gate: nothing waits on a cache registration, and a read that
-    // raced the relay's acknowledgement is refused admission rather than
-    // delayed.
-    this.publish(reg, false);
+    this.publish(reg, true);
     // A publication that does not cover these tables is doubt like any
     // other: the store empties and reads go on uncached.
     this.ensureTransport(reg, () => this.readCache?.clear());
-    return reg.id;
+    return { id: reg.id, acknowledged: this.outstanding(reg) };
   }
 
   /** Open the stream without a registration (specs/read-cache.md
@@ -495,6 +497,7 @@ export class LiveEngine {
 
   deregisterCache(id: number): void {
     this.cacheRegs.delete(id);
+    this.regAcks.delete(id);
     this.options.transport.deregister?.(id);
     this.watch([], this.deindex(id));
   }
@@ -535,10 +538,9 @@ export class LiveEngine {
     // A swap of key sets the relay has not acknowledged: until it has, the
     // registration it matches with is the old one, so this query keeps
     // taking the relay's exposure marks (specs/relay-membership.md "The
-    // exposure window, and what closes it"). A cache registration has no
-    // window — nothing re-reads it — so it tracks nothing.
-    const state = this.byId.get(query.id);
-    if (state === undefined) return;
+    // exposure window, and what closes it"). Only a resync swaps without a
+    // gate, and it runs for a query still registered.
+    const state = this.byId.get(query.id)!;
     state.unacked++;
     this.touchExposure(state);
     void ack.then(() => {
@@ -768,6 +770,17 @@ export class LiveEngine {
    * until it has (specs/relay.md "Watch acknowledgement"); in direct mode
    * nothing is ever pending and the run is synchronous. */
   runNow(query: LiveQuery): void {
+    const pending = this.outstanding(query);
+    if (pending === null) return this.runNowUnblocked(query);
+    void pending.then(() => {
+      if (this.byId.has(query.id)) this.runNowUnblocked(query);
+    });
+  }
+
+  /** The acknowledgements a first read waits for: the transport watching
+   * each of its tables, and a matching relay holding its registration.
+   * Null when none is outstanding. */
+  private outstanding(query: Registration): Promise<void> | null {
     const pending: Promise<void>[] = [];
     for (const key of query.tables.keys()) {
       const ack = this.acks.get(key);
@@ -775,10 +788,8 @@ export class LiveEngine {
     }
     const registered = this.regAcks.get(query.id);
     if (registered !== undefined) pending.push(registered);
-    if (pending.length === 0) return this.runNowUnblocked(query);
-    void Promise.all(pending).then(() => {
-      if (this.byId.has(query.id)) this.runNowUnblocked(query);
-    });
+    if (pending.length === 0) return null;
+    return Promise.all(pending).then(() => {});
   }
 
   private runNowUnblocked(query: LiveQuery): void {

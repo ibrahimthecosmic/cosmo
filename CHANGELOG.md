@@ -387,6 +387,16 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
 
 ### Fixed
 
+- **A subscription or cached read made while the relay connection was coming up
+  was never marked** (B435): a registration or watch made after the `hello` went
+  out and before `ready` came back rode neither, and `ready` recorded it as held
+  — the subscription missed every change until a reconnect, and a cached read
+  was admitted and never evicted before its TTL. `ready` now sends what changed
+  meanwhile, and the first read waits for the relay's answer. Two orderings the
+  read cache's admission leaned on are now enforced: over a matching relay a
+  miss waits for the relay to hold its registration before the statement runs
+  (one round trip to the relay), and a statement sent before the stream was live
+  is refused even if the stream is up when its rows land.
 - **A hard delete of a translated row returned its translated columns as
   `null`** (B425): when another table cascades from the model, the delete
   re-reads its tree after the action ran (B320) — after the translation rows had

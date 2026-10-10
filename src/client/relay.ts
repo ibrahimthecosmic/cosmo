@@ -203,6 +203,17 @@ export class RelayTransport implements Transport {
   private readonly regs = new Map<number, WireRegistration>();
   /** Registrations sent on the current socket, awaiting `registered`. */
   private readonly regAcks = new Map<number, (() => void)[]>();
+  /** What the `hello` on the current socket carried, until its `ready`. A
+   * change made between the two went out in neither — the hello was built
+   * before it and nothing is sent until `ready` — so `ready` sends the
+   * difference (B435). */
+  private greeted:
+    | { tables: Set<string>; regs: Map<number, WireRegistration> }
+    | undefined;
+  /** Who waits on a watch or a registration made while the hello was in
+   * flight: released by the relay's answer to what `ready` sends. */
+  private readonly lateWatches: (() => void)[] = [];
+  private readonly lateRegs = new Map<number, (() => void)[]>();
   /** Epoch per subscription — a swap the relay may receive out of order. */
   private readonly epochs = new Map<number, number>();
   /** The registration the relay is known to hold for each subscription, on
@@ -306,6 +317,7 @@ export class RelayTransport implements Transport {
           hello.regs = regs;
         }
       }
+      this.greeted = { tables: new Set(this.tables), regs: new Map(this.regs) };
       socket.send(JSON.stringify(hello));
     };
     socket.onmessage = (event) => {
@@ -332,8 +344,17 @@ export class RelayTransport implements Transport {
     if (this.socket !== socket) return;
     this.socket = undefined;
     this.ready = false;
+    this.greeted = undefined;
     this.quiet();
     this.acks.splice(0).forEach((ack) => ack());
+    // A late change rides the next hello like any other: a watch is
+    // released now, as the ones sent are; a registration's waiters are
+    // carried to the next `ready`, which acknowledges what its hello held.
+    this.lateWatches.splice(0).forEach((ack) => ack());
+    for (const [sub, waiting] of this.lateRegs) {
+      this.regAcks.set(sub, [...(this.regAcks.get(sub) ?? []), ...waiting]);
+    }
+    this.lateRegs.clear();
     this.failed(error);
   }
 
@@ -471,11 +492,17 @@ export class RelayTransport implements Transport {
         // encodes from here on depends on this answer.
         this.deltas = this.matching && frame.deltas === true;
         // `hello` carried every registration and `ready` acknowledges the
-        // lot, so this is exactly what the relay holds now.
+        // lot, so this is exactly what the relay holds now — less what
+        // changed after the hello was built, which goes out next.
+        const greeted = this.greeted!;
+        this.greeted = undefined;
         this.held.clear();
         if (this.matching) {
-          for (const [sub, tables] of this.regs) this.held.set(sub, tables);
+          for (const [sub, tables] of this.regs) {
+            if (greeted.regs.get(sub) === tables) this.held.set(sub, tables);
+          }
         }
+        this.catchUp(socket, greeted);
         this.sink.negotiated({
           membership: this.matching && frame.membership === true,
         });
@@ -517,9 +544,10 @@ export class RelayTransport implements Transport {
         const sent = this.regs.get(frame.sub);
         if (sent !== undefined) this.held.set(frame.sub, sent);
         relay.registrations = this.regs.size;
-        this.chain = this.chain.then(() => {
-          for (const ack of waiting) ack();
-        });
+        // (`forEach`, not a loop: whether anyone still waits — a registration
+        // dropped before its answer has nobody — is timing, and a loop's
+        // zero-iteration branch made the coverage gate depend on it.)
+        this.chain = this.chain.then(() => waiting.forEach((ack) => ack()));
         return;
       }
       case 'position':
@@ -610,7 +638,12 @@ export class RelayTransport implements Transport {
   ): Promise<void> | null {
     for (const table of removed) this.tables.delete(table);
     for (const table of added) this.tables.add(table);
-    if (!this.ready || this.socket === undefined) return null;
+    if (!this.ready || this.socket === undefined) {
+      // Between the hello and its `ready`: `ready` sends the difference,
+      // and a first read on an added table waits for its answer (B435).
+      if (this.greeted === undefined || added.length === 0) return null;
+      return new Promise<void>((resolve) => this.lateWatches.push(resolve));
+    }
     const frame: WatchFrame = {
       t: 'watch',
       add: [...added],
@@ -622,6 +655,55 @@ export class RelayTransport implements Transport {
       return null;
     }
     return new Promise<void>((resolve) => this.acks.push(resolve));
+  }
+
+  /** Send what changed between the hello and its `ready` (B435): the
+   * table set's difference as one watch, and every registration made,
+   * replaced or dropped meanwhile. Whoever waited on those changes waits
+   * for the relay's answer to these frames, as if they had been made
+   * connected. */
+  private catchUp(
+    socket: WebSocketLike,
+    greeted: { tables: Set<string>; regs: Map<number, WireRegistration> },
+  ): void {
+    const add = [...this.tables].filter((table) => !greeted.tables.has(table));
+    const remove = [...greeted.tables].filter((table) =>
+      !this.tables.has(table)
+    );
+    const watchers = this.lateWatches.splice(0);
+    if (add.length > 0 || remove.length > 0) {
+      const frame: WatchFrame = { t: 'watch', add, remove };
+      socket.send(JSON.stringify(frame));
+      this.acks.push(() => watchers.forEach((ack) => ack()));
+    } else {
+      // Added and removed again before the hello was answered.
+      watchers.forEach((ack) => ack());
+    }
+    const late = new Map(this.lateRegs);
+    this.lateRegs.clear();
+    if (!this.matching) {
+      // The relay declined: nothing is matched there, nothing to wait for.
+      for (const waiting of late.values()) waiting.forEach((ack) => ack());
+      return;
+    }
+    for (const sub of greeted.regs.keys()) {
+      if (this.regs.has(sub)) continue;
+      const frame: DeregisterFrame = { t: 'deregister', sub };
+      socket.send(JSON.stringify(frame));
+    }
+    for (const [sub, tables] of this.regs) {
+      if (greeted.regs.get(sub) === tables) continue;
+      const frame: RegisterFrame = {
+        t: 'register',
+        sub,
+        epoch: this.nextEpoch(sub),
+        tables,
+      };
+      socket.send(JSON.stringify(frame));
+      // Every change since the hello went through register(), which left
+      // its waiters here.
+      this.regAcks.set(sub, late.get(sub)!);
+    }
   }
 
   /** Publish one subscription's registration. While connected the first
@@ -636,7 +718,17 @@ export class RelayTransport implements Transport {
     this.regs.set(sub, tables);
     // Anything in flight makes the base unknowable until it is acknowledged.
     this.held.delete(sub);
-    if (!this.ready || this.socket === undefined || !this.matching) return null;
+    if (!this.ready || this.socket === undefined) {
+      // Between the hello and its `ready`, neither carries it: `ready`
+      // sends it, and the first read waits for the answer (B435).
+      if (this.greeted === undefined) return null;
+      return new Promise<void>((resolve) => {
+        const waiting = this.lateRegs.get(sub) ?? [];
+        waiting.push(resolve);
+        this.lateRegs.set(sub, waiting);
+      });
+    }
+    if (!this.matching) return null;
     const epoch = this.nextEpoch(sub);
     const full = JSON.stringify(
       { t: 'register', sub, epoch, tables } as RegisterFrame,
@@ -694,6 +786,8 @@ export class RelayTransport implements Transport {
     this.held.delete(sub);
     this.regAcks.get(sub)?.splice(0).forEach((ack) => ack());
     this.regAcks.delete(sub);
+    this.lateRegs.get(sub)?.splice(0).forEach((ack) => ack());
+    this.lateRegs.delete(sub);
     if (!this.ready || this.socket === undefined || !this.matching) return;
     const frame: DeregisterFrame = { t: 'deregister', sub };
     this.socket.send(JSON.stringify(frame));
