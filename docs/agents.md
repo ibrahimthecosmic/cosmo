@@ -29,7 +29,7 @@ pnpm exec cosmo migrate new add_likes   # writes migrations/<timestamp>_add_like
 pnpm exec cosmo migrate                 # applies it, then pulls: models.base.ts follows
 # in src/models.ts: `export interface Like extends LikesBase {}` and a Models entry
 pnpm exec cosmo generate                # the artifact the client reads
-pnpm exec cosmo subscription-setup      # only if the app uses live queries
+pnpm exec cosmo subscription-setup      # live queries: publishes the new table
 pnpm exec cosmo subscription-setup --check  # exit 1: not ready for them
 pnpm exec cosmo generate --check        # CI: fails when the artifact is stale
 ```

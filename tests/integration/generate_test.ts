@@ -250,7 +250,7 @@ export type Models = { user: ModelEntry<User> };
         JSON.parse(result.out);
         assertContains(
           result.err,
-          'cosmo generate: public.posts is pulled but not registered in Models — so user.Posts, user.PostsViaMemberships are left out of the artifact; to use it, add `interface Post extends PostsBase {}` and `post: ModelEntry<Post>` to the entry file',
+          'cosmo generate: public.posts is pulled but not registered in Models — so user.Posts, user.PostsViaMemberships are left out of the artifact; to use it, add `interface Post extends PostsBase {}` and `post: ModelEntry<Post>` to the entry file, then run `cosmo generate` again — and `cosmo subscription-setup`, which publishes its table, if the app uses live queries',
         );
         assertContains(
           result.err,
