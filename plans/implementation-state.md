@@ -46,11 +46,13 @@ by `tests/unit/surface_test.ts`.
   with `strictNullChecks` (`tests/consumer/`, its own CI job).
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
 - **CI runners:** while the repository is private, every job runs on khidmat
-  (2026-10-10: the account's hosted minutes ran out): the light jobs on its two
-  `light` runners, then both e2e suites, one at a time, on its `postgres`
-  runner. Public, every job is hosted with no commit; the repository variable
-  `HOSTED_ONLY` does the same while khidmat is down. CI runs on pushes to `main`
-  and pull requests, not on tags nor on `plans/`-only changes.
+  (2026-10-10: the account's hosted minutes ran out): the light jobs on the
+  runners labelled `light` (all three; ci.yml's comment says two — khidmat
+  itself gained the label after it was written), then both e2e suites, one at a
+  time, on its `postgres` runner. Public, every job is hosted with no commit;
+  the repository variable `HOSTED_ONLY` does the same while khidmat is down. CI
+  runs on pushes to `main` and pull requests, not on tags nor on `plans/`-only
+  changes.
 
 ## In flight
 
@@ -77,7 +79,12 @@ compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
    and move every install line in `docs/` and the README to the new tag (a unit
    test holds them to the newest release in `CHANGELOG.md`, B390); commit,
    annotated tag, push both. A tag runs no CI: `main`'s run on the release
-   commit is the check, and it must be green.
+   commit is the check, and it must be green. Then a GitHub Release for the tag,
+   its changelog section as the notes (relative links made absolute to the tag's
+   files), marked latest:
+   `gh release create vX.Y.Z --verify-tag --notes-file <section> --latest`. The
+   repository page shows the newest Release, not the newest tag (v0.14.0 to
+   v0.16.0 have none).
 4. Re-pin both examples to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.
 5. The first commit after it that changes `src/` bumps `package.json#version`
