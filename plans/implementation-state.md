@@ -45,10 +45,10 @@ by `tests/unit/surface_test.ts`.
   ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9 through 7.x
   with `strictNullChecks` (`tests/consumer/`, its own CI job).
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
-- **CI runners:** while the repository is private, khidmat takes the e2e jobs
-  (its `postgres` runner, one at a time) and the static job (its two `light`
-  runners); the short jobs stay on GitHub's (2026-10-10, to spend fewer metered
-  minutes). Public, every job is hosted with no commit; the repository variable
+- **CI runners:** while the repository is private, every job runs on khidmat
+  (2026-10-10: the account's hosted minutes ran out): the light jobs on its two
+  `light` runners, then both e2e suites, one at a time, on its `postgres`
+  runner. Public, every job is hosted with no commit; the repository variable
   `HOSTED_ONLY` does the same while khidmat is down. CI runs on pushes to `main`
   and pull requests, not on tags nor on `plans/`-only changes.
 

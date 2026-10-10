@@ -6,17 +6,18 @@
 # consumer example installed from GitHub and run on Node, Deno and Bun.
 # 18 is the supported floor; no older major is tested.
 #
-# Where the jobs run: split between khidmat and GitHub's hosted runners while
-# the repository is private (2026-10-10), all hosted once it is public (B428).
-# Hosted minutes are metered for a private repository, so khidmat takes the
-# long jobs: both e2e suites on its one runner labelled `postgres`, one after
-# the other (the live-query tests pin throttle windows of tens of
-# milliseconds, which two suites sharing its four cores miss), and the static
-# job on the two labelled `light`. The short jobs (Bun, workerd, the consumer
-# compilers, the example) stay hosted. A public repository sends every job to
-# GitHub's runners with no commit (`github.event.repository.private`), so a
-# fork's pull request never reaches the machine; the repository variable
-# HOSTED_ONLY (any value) does the same while khidmat is down.
+# Where the jobs run: on khidmat while the repository is private (2026-10-10:
+# hosted minutes are metered for a private repository, and this account's ran
+# out), on GitHub's hosted runners once it is public (B428). On khidmat the
+# light jobs share its two runners labelled `light`; both e2e suites take its
+# one labelled `postgres`, one after the other and only after every light job
+# has passed — the live-query tests pin throttle windows of tens of
+# milliseconds, which a suite sharing its four cores with other work misses
+# (and a lint or type failure stops the run before 45 minutes of e2e). A public
+# repository sends every job to GitHub's runners with no commit
+# (`github.event.repository.private`), so a fork's pull request never reaches
+# the machine; the repository variable HOSTED_ONLY (any value) does the same
+# while khidmat is down.
 #
 # Not run: a tag push (its commit already ran on main) and a change confined to
 # plans/, which no job reads.
@@ -71,6 +72,7 @@ jobs:
 
   e2e:
     name: e2e + coverage gate
+    needs: [static, bun, workers, consumer, example]
     runs-on: ${{ github.event.repository.private && !vars.HOSTED_ONLY && fromJSON('["self-hosted", "postgres"]') || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
@@ -134,6 +136,7 @@ jobs:
 
   e2e-node:
     name: e2e on Node
+    needs: [static, bun, workers, consumer, example]
     runs-on: ${{ github.event.repository.private && !vars.HOSTED_ONLY && fromJSON('["self-hosted", "postgres"]') || 'ubuntu-latest' }}
     # The suite takes about 12 minutes on GitHub's runners; the limit counts
     # from the job's start, not its wait for khidmat.
@@ -191,7 +194,7 @@ jobs:
 
   bun:
     name: unit suite on Bun ${{ matrix.bun }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && !vars.HOSTED_ONLY && fromJSON('["self-hosted", "light"]') || 'ubuntu-latest' }}
     # The floor docs/compatibility.md states (B421) beside the newest; a unit
     # test holds the page's number to the first entry.
     strategy:
@@ -204,7 +207,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # khidmat keeps its pnpm store; only a hosted runner round-trips it
+          # through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ matrix.bun }}
@@ -222,7 +227,7 @@ jobs:
 
   workers:
     name: client under workerd · wrangler ${{ matrix.wrangler }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && !vars.HOSTED_ONLY && fromJSON('["self-hosted", "light"]') || 'ubuntu-latest' }}
     # The floor docs/compatibility.md states (B421) — the lockfile's wrangler,
     # which a unit test holds to the page — beside the newest release.
     strategy:
@@ -235,7 +240,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # khidmat keeps its pnpm store; only a hosted runner round-trips it
+          # through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - run: pnpm install --frozen-lockfile
       # wrangler (and the workerd binary it ships) lives in its own package
       # so a git install of cosmo never downloads it: `prepare` installs the
@@ -258,14 +265,16 @@ jobs:
 
   consumer:
     name: consumer compilers · TypeScript 5.9 + 7
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && !vars.HOSTED_ONLY && fromJSON('["self-hosted", "light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # khidmat keeps its pnpm store; only a hosted runner round-trips it
+          # through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
       # The compilers live in their own package, pinned: the supported floor
@@ -283,7 +292,7 @@ jobs:
 
   example:
     name: example · install from GitHub · Node + Deno + Bun
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && !vars.HOSTED_ONLY && fromJSON('["self-hosted", "light"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: examples/blog
