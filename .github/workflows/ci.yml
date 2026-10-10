@@ -6,9 +6,15 @@
 # consumer example installed from GitHub and run on Node, Deno and Bun.
 # 18 is the supported floor; no older major is tested.
 #
-# Where the jobs run: GitHub's hosted runners, every job (B428). The
-# repository is public, so a pull request's code must never reach a machine
-# of ours, and hosted minutes are free for a public repository.
+# Where the jobs run: GitHub's hosted runners (B428), except the two e2e jobs
+# while the repository is private (2026-10-10): hosted minutes are metered for
+# a private repository, and its pull requests come from no stranger. They go
+# to khidmat's one runner labelled `postgres`, so they run one after the other
+# — the live-query tests pin throttle windows of tens of milliseconds, which
+# two suites sharing its four cores miss. A public repository sends them back
+# to GitHub's runners with no commit (`github.event.repository.private`), so
+# a fork's pull request never reaches the machine; the repository variable
+# E2E_HOSTED (any value) does the same while khidmat is down.
 name: CI
 
 on:
@@ -57,14 +63,17 @@ jobs:
 
   e2e:
     name: e2e + coverage gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && !vars.E2E_HOSTED && fromJSON('["self-hosted", "postgres"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/pnpm # version from package.json#packageManager
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # khidmat keeps its pnpm store; only a hosted runner round-trips it
+          # through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -117,8 +126,9 @@ jobs:
 
   e2e-node:
     name: e2e on Node
-    runs-on: ubuntu-latest
-    # The suite takes about 12 minutes on GitHub's runners.
+    runs-on: ${{ github.event.repository.private && !vars.E2E_HOSTED && fromJSON('["self-hosted", "postgres"]') || 'ubuntu-latest' }}
+    # The suite takes about 12 minutes on GitHub's runners; the limit counts
+    # from the job's start, not its wait for khidmat.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -126,7 +136,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          cache: pnpm
+          # khidmat keeps its pnpm store; only a hosted runner round-trips it
+          # through the Actions cache.
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       # Deno stays installed: the suite shells out to `deno check` / `deno fmt`
       # to assert emitted code is check- and fmt-clean on either runtime.
       - uses: denoland/setup-deno@v2

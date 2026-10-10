@@ -43,6 +43,10 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
   ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9 through 7.x
   with `strictNullChecks` (`tests/consumer/`, its own CI job).
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
+- **CI runners:** GitHub-hosted (B428), except the two e2e jobs, which run on
+  khidmat's `postgres` runner while the repository is private (2026-10-10);
+  going public sends them back with no commit, and the repository variable
+  `E2E_HOSTED` does so while khidmat is down.
 
 ## In flight
 
