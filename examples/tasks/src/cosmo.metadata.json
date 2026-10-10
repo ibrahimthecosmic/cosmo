@@ -1,7 +1,7 @@
 {
-  "version": 3,
-  "generatedBy": "0.15.0",
-  "sourceHash": "52eee6a57cc47844aeae5233bcb78c36dd858bc6d31e86423086ac675a50c1b9",
+  "version": 4,
+  "generatedBy": "1.0.0",
+  "sourceHash": "1ae0a2aff9b9cbd6b73699d14154d727b4fd801463e615d8c8265cd8f5099e7e",
   "publication": "cosmo_tasks",
   "tenantKey": {
     "column": "workspace_id",
@@ -84,12 +84,14 @@
         "Author": {
           "kind": "belongsTo",
           "target": "user",
-          "pairs": [["authorId", "id"]]
+          "pairs": [["authorId", "id"]],
+          "onDelete": "cascade"
         },
         "Task": {
           "kind": "belongsTo",
           "target": "task",
-          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]],
+          "onDelete": "cascade"
         }
       },
       "replicaIdentity": "index:comments_cosmo_ri"
@@ -143,7 +145,8 @@
         "Workspace": {
           "kind": "belongsTo",
           "target": "workspace",
-          "pairs": [["workspaceId", "id"]]
+          "pairs": [["workspaceId", "id"]],
+          "onDelete": "cascade"
         },
         "TaskLabels": {
           "kind": "hasMany",
@@ -205,12 +208,14 @@
         "User": {
           "kind": "belongsTo",
           "target": "user",
-          "pairs": [["userId", "id"]]
+          "pairs": [["userId", "id"]],
+          "onDelete": "cascade"
         },
         "Workspace": {
           "kind": "belongsTo",
           "target": "workspace",
-          "pairs": [["workspaceId", "id"]]
+          "pairs": [["workspaceId", "id"]],
+          "onDelete": "cascade"
         }
       },
       "replicaIdentity": "default"
@@ -254,12 +259,14 @@
         "Label": {
           "kind": "belongsTo",
           "target": "label",
-          "pairs": [["labelId", "id"], ["workspaceId", "workspaceId"]]
+          "pairs": [["labelId", "id"], ["workspaceId", "workspaceId"]],
+          "onDelete": "cascade"
         },
         "Task": {
           "kind": "belongsTo",
           "target": "task",
-          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]],
+          "onDelete": "cascade"
         }
       },
       "replicaIdentity": "index:task_labels_cosmo_ri"
@@ -398,12 +405,14 @@
         "Assignee": {
           "kind": "belongsTo",
           "target": "user",
-          "pairs": [["assigneeId", "id"]]
+          "pairs": [["assigneeId", "id"]],
+          "onDelete": "setNull"
         },
         "Workspace": {
           "kind": "belongsTo",
           "target": "workspace",
-          "pairs": [["workspaceId", "id"]]
+          "pairs": [["workspaceId", "id"]],
+          "onDelete": "cascade"
         },
         "Comments": {
           "kind": "hasMany",

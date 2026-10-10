@@ -1,5 +1,7 @@
 # Changelog
 
+## Unreleased
+
 ## v1.0.0 — 2026-10-10
 
 The first stable release: from here on, every 1.x keeps what

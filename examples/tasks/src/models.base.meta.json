@@ -1,5 +1,6 @@
 {
-  "cacheVersion": 2,
+  "cacheVersion": 3,
+  "generatedBy": "1.0.0",
   "enums": {
     "taskStatus": {
       "kind": "enum",
@@ -64,12 +65,14 @@
         "Author": {
           "kind": "belongsTo",
           "target": "UsersBase",
-          "pairs": [["authorId", "id"]]
+          "pairs": [["authorId", "id"]],
+          "onDelete": "cascade"
         },
         "Task": {
           "kind": "belongsTo",
           "target": "TasksBase",
-          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]],
+          "onDelete": "cascade"
         }
       }
     },
@@ -114,7 +117,8 @@
         "Workspace": {
           "kind": "belongsTo",
           "target": "WorkspacesBase",
-          "pairs": [["workspaceId", "id"]]
+          "pairs": [["workspaceId", "id"]],
+          "onDelete": "cascade"
         },
         "TaskLabels": {
           "kind": "hasMany",
@@ -167,12 +171,14 @@
         "User": {
           "kind": "belongsTo",
           "target": "UsersBase",
-          "pairs": [["userId", "id"]]
+          "pairs": [["userId", "id"]],
+          "onDelete": "cascade"
         },
         "Workspace": {
           "kind": "belongsTo",
           "target": "WorkspacesBase",
-          "pairs": [["workspaceId", "id"]]
+          "pairs": [["workspaceId", "id"]],
+          "onDelete": "cascade"
         }
       }
     },
@@ -208,12 +214,14 @@
         "Label": {
           "kind": "belongsTo",
           "target": "LabelsBase",
-          "pairs": [["labelId", "id"], ["workspaceId", "workspaceId"]]
+          "pairs": [["labelId", "id"], ["workspaceId", "workspaceId"]],
+          "onDelete": "cascade"
         },
         "Task": {
           "kind": "belongsTo",
           "target": "TasksBase",
-          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]]
+          "pairs": [["taskId", "id"], ["workspaceId", "workspaceId"]],
+          "onDelete": "cascade"
         }
       }
     },
@@ -312,12 +320,14 @@
         "Assignee": {
           "kind": "belongsTo",
           "target": "UsersBase",
-          "pairs": [["assigneeId", "id"]]
+          "pairs": [["assigneeId", "id"]],
+          "onDelete": "setNull"
         },
         "Workspace": {
           "kind": "belongsTo",
           "target": "WorkspacesBase",
-          "pairs": [["workspaceId", "id"]]
+          "pairs": [["workspaceId", "id"]],
+          "onDelete": "cascade"
         },
         "Comments": {
           "kind": "hasMany",

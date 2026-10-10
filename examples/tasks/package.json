@@ -18,7 +18,7 @@
     "drive": "node src/drive.ts"
   },
   "dependencies": {
-    "cosmo": "github:ibrahimthecosmic/cosmo#v0.16.0"
+    "cosmo": "github:ibrahimthecosmic/cosmo#v1.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",

@@ -32,12 +32,13 @@ attacked, job queues, the hot path under a profiler; B282–B289), the sixteenth
 (randomized writes, a team on one schema, observability in production;
 B290–B298) and the seventeenth (text beyond ASCII, time passing, a primary and a
 real standby; B299–B311), with what shipping it found (B312–B315), are released
-in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
-`tests/unit/surface_test.ts`.
+in v0.16.0. Rounds eighteen to twenty-seven (B316–B436) are released in v1.0.0,
+the first stable release: `docs/compatibility.md` is what every 1.x keeps, held
+by `tests/unit/surface_test.ts`.
 
-- **Latest release:** v0.16.0 (2026-10-06; B260 and B282–B315, rounds fifteen to
-  seventeen and what shipping found). `CHANGELOG.md` is the record; it needs
-  driver fork v3.8.14 and writes artifact format 3.
+- **Latest release:** v1.0.0 (2026-10-10; rounds eighteen to twenty-seven,
+  B316–B436). `CHANGELOG.md` is the record; it needs driver fork v3.8.18 and
+  writes artifact format 4 (introspection cache version 3).
 - **Support floor:** Postgres 18, the only major CI runs (decided 2026-10-10:
   the 13–17 `pg-matrix.yml` is gone, and `os-smoke.yml` runs by hand only). Node
   ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9 through 7.x
@@ -50,38 +51,16 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 
 ## In flight
 
-Nothing is on a branch. The twenty-seventh round (agents as the users, context
-economy, going public; B424–B433) merged on `main` 2026-10-09: cursor tokens,
-the guides split into parts that ship in the package with `docs/agents.md` as
-the map, messages citing those parts, one help page per command, GitHub's
-runners, Apache-2.0 (0BSD snippets), `SECURITY.md` / `CONTRIBUTING.md`. The four
-agent tasks re-measured at 82k / 78k / 82k / 86k tokens (was 86k / 95k / 89k /
-113k; −31% above a no-op agent's 50.6k). What they still looked for, B434,
-landed 2026-10-10 (the answers on the map and in the parts,
-`subscription-setup --check`), and what its re-measure still asked, B436, the
-same day. B435 (a relay-matched read-cache eviction that missed its 10 s once in
-a full run) landed 2026-10-10: a registration made between the relay `hello` and
-its `ready` was never sent, and the read cache did not wait for the relay to
-hold its registration. Both repositories go public with 1.0 (decided
-2026-10-09); the fork's README header is committed there (b886b73), unpushed.
-The twenty-sixth round (the 1.0 surface swept again, formats that must last
-through 1.x, the upgrade to 1.0 executed, defaults and config fuzzed;
-B413–B423), the last before 1.0, merged on `main` 2026-10-09, after the
-twenty-fifth (B404–B412), the twenty-fourth (B395–B402) and B403 (`LazyBytes`,
-`specs/lazy-bytes.md`), the twenty-third (B379–B394), the twenty-second
-(B365–B378), the twenty-first (B353–B363), B364, the twentieth (B340–B352), the
-nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
-`CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18**.
+Nothing is on a branch. v1.0.0 is tagged (2026-10-10) and CI went green on it;
+the examples are pinned to it. Both repositories stay **private** for now (the
+user's call, 2026-10-10): never change their visibility. The driver fork is
+public already (a fork of a public repository), and its README header linking to
+cosmo (b886b73) stays unpushed until cosmo is public. Going public is the user's
+step: CI's e2e jobs then leave khidmat on their own, and private vulnerability
+reporting needs enabling.
 
-**Next: cut 1.0.0** by the ritual below, straight from `0.17.0-dev` with no
-v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule is retired). The
-user said go on 2026-10-10, with both repositories staying private for now;
-`main` is on GitHub, and CI there went green before the tag. macOS and Windows
-are outside the 1.0 promise (B421), and `os-smoke.yml` runs by hand only until a
-later minor covers them. The release ships a format 4 artifact and cache version
-3 (its upgrading note says to re-run `pull` then `generate`); the examples'
-re-pin must regenerate them with it and move their lockfiles to fork v3.8.18.
-The bump goes to `1.1.0-dev` after 1.0.0. One gap left open by the round: the
+**Next:** B437 (`subscription-setup --check` misses a tenant-key identity),
+found re-pinning `examples/tasks`. One gap left open by the round: the
 compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Cutting a release
@@ -96,11 +75,13 @@ compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
    and move every install line in `docs/` and the README to the new tag (a unit
    test holds them to the newest release in `CHANGELOG.md`, B390); commit,
    annotated tag, push both; CI must go green on the tag.
-4. Re-pin `examples/blog` to the tag in the **next** commit — pnpm resolves the
+4. Re-pin both examples to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.
-5. In that commit too, bump `package.json#version` and `src/version.ts` to the
-   next `-dev` prerelease (`1.1.0-dev` after 1.0.0; B363): an artifact from an
-   unreleased commit must not claim the release, which refuses it as newer.
+5. The first commit after it that changes `src/` bumps `package.json#version`
+   and `src/version.ts` to the next `-dev` prerelease (B363): an artifact from
+   unreleased code must not claim the release, which refuses it as newer. Until
+   then `main` keeps the release's version — the user releases finished work the
+   same day (2026-10-10), and the re-pin changes no code.
 
 ## Environment bootstrap (fresh machine / session)
 
