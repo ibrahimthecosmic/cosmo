@@ -280,11 +280,15 @@ export async function subscriptionCheck(
       })[]
     >`
       SELECT k.s AS schema, k.t AS table, c.oid IS NOT NULL AS present,
-        coalesce(p.puballtables OR EXISTS (
-          SELECT FROM pg_get_publication_tables(p.pubname::text) g
-          WHERE g.relid = c.oid
-             OR g.relid IN (SELECT relid FROM pg_partition_ancestors(c.oid))
-        ), false) AS published,
+        -- CASE, not OR: with no publication the name is NULL, which
+        -- pg_get_publication_tables refuses (16+), and OR may evaluate both.
+        CASE WHEN p.oid IS NULL OR c.oid IS NULL THEN false
+             ELSE p.puballtables OR EXISTS (
+               SELECT FROM pg_get_publication_tables(p.pubname::text) g
+               WHERE g.relid = c.oid
+                  OR g.relid IN (
+                    SELECT relid FROM pg_partition_ancestors(c.oid))
+             ) END AS published,
         coalesce(c.relreplident IN ('f', 'i') OR (c.relreplident = 'd' AND
           EXISTS (SELECT FROM pg_index i
                   WHERE i.indrelid = c.oid AND i.indisprimary)), false)

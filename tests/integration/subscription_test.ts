@@ -548,7 +548,10 @@ test('subscription-setup', async (t) => {
             '--metadata',
             solo,
           );
-          assert(none.code === 1, 'no publication exits 1');
+          assert(
+            none.code === 1,
+            `no publication exits 1: ${none.code} ${none.out}${none.err}`,
+          );
           assertContains(none.out, 'publication "nosuch" does not exist');
           assert(!none.out.includes('not in publication'), none.out);
           assert(
