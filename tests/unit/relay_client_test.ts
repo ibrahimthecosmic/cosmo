@@ -465,6 +465,10 @@ test('relay client: matching mode — negotiation, registrations, marks', async 
     transport.deregister(11);
     await sleep(1);
     assert(released, 'the pending acknowledgement was released');
+    // The relay's answer still arrives: it names nothing this client holds.
+    socket.frame({ t: 'registered', sub: 11, epoch: 1, position: '0/115' });
+    await sleep(1);
+    assertEq(counters.relay!.registrations, 2, 'nothing held for it');
 
     // Deregistering sends the frame and drops the registration.
     transport.deregister(9);

@@ -538,10 +538,9 @@ export class LiveEngine {
     // A swap of key sets the relay has not acknowledged: until it has, the
     // registration it matches with is the old one, so this query keeps
     // taking the relay's exposure marks (specs/relay-membership.md "The
-    // exposure window, and what closes it"). A cache registration has no
-    // window — nothing re-reads it — so it tracks nothing.
-    const state = this.byId.get(query.id);
-    if (state === undefined) return;
+    // exposure window, and what closes it"). Only a resync swaps without a
+    // gate, and it runs for a query still registered.
+    const state = this.byId.get(query.id)!;
     state.unacked++;
     this.touchExposure(state);
     void ack.then(() => {

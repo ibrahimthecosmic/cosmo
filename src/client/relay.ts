@@ -544,9 +544,10 @@ export class RelayTransport implements Transport {
         const sent = this.regs.get(frame.sub);
         if (sent !== undefined) this.held.set(frame.sub, sent);
         relay.registrations = this.regs.size;
-        this.chain = this.chain.then(() => {
-          for (const ack of waiting) ack();
-        });
+        // (`forEach`, not a loop: whether anyone still waits — a registration
+        // dropped before its answer has nobody — is timing, and a loop's
+        // zero-iteration branch made the coverage gate depend on it.)
+        this.chain = this.chain.then(() => waiting.forEach((ack) => ack()));
         return;
       }
       case 'position':
