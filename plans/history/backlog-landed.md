@@ -9,6 +9,42 @@ moves here when it lands.
 Entries are dated records. Where one disagrees with a spec, the spec is the
 current contract.
 
+## Found cutting 1.0 (landed 2026-10-10)
+
+What re-pinning the examples to v1.0.0 found; released in v1.0.1.
+
+### B437 — `subscription-setup --check` says ready while a tenant-key identity is missing (landed 2026-10-10)
+
+- **Where it came from:** re-pinning `examples/tasks` to v1.0.0. Its dogfood
+  database had B280's `tenant_column_everywhere` migration pending; `migrate`
+  applied it and warned "public.comments, public.task_labels: no tenant-key
+  replica identity yet … run `cosmo subscription-setup`".
+  `subscription-setup
+  --check` then answered "ready", exit 0. A real
+  `subscription-setup` built `task_labels_cosmo_ri`, and only the pull after it
+  got the `Unique<…, 'taskLabelsCosmoRi'>` tags back.
+- **What a user hits:** a deploy step that gates on `--check` (what
+  `docs/live-queries/prerequisites.md` recommends) passes a database whose
+  tenant-scoped live queries still lack the identity (B86, B260). It also passes
+  a `pull` that reads the schema without the index's unique.
+- **Candidate fix:** with `tenantKey` configured, `subscriptionCheck` reports
+  each table `pendingTenantKey` (src/cli/subscription.ts) returns, one line per
+  table, as a gap. The guide's list of what `--check` reports gains the line.
+  Pin it in the `--check` e2e with a table missing its identity.
+- **Landed (2026-10-10):** with a tenant key — `--tenant-key <column>` beside
+  `--check` (no longer refused there: it names the column the check asks about)
+  or the config's `tenantKey` / `subscription.tenantKey` — the check reads the
+  same catalog rows `--tenant-key` provisions from and reports each table it
+  would still change:
+  `<table>: its replica identity does not hold
+  <column> (<source>) — … ; <command> provisions it`,
+  the command carrying `--tenant-key <column>` when the column came from the
+  flag. The tables setup skips or leaves alone (no key, a nullable column, FULL,
+  a key already holding it) are setup's to report, not gaps. Pinned in
+  `subscription_test.ts`: six gaps from the flag, the config's wording, and a
+  ready check after provisioning. The guide's list, the spec's `--check`
+  paragraph and the flag's help line say so.
+
 ## Found building round 27 (landed 2026-10-10)
 
 The items the twenty-seventh round's build left open.

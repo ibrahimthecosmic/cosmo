@@ -365,14 +365,18 @@ export async function main(args: string[]): Promise<number> {
             : undefined);
         const publication = values.publication ?? config.publication ??
           'cosmo';
+        const tenantFlag = values['tenant-key'];
+        const tenantKey = tenantFlag !== undefined
+          ? { column: tenantFlag, key: '--tenant-key' }
+          : replicaTenantKey(config);
         if (values.check === true) {
           // A question, not a change: a flag that asks for one would be
-          // dropped without a word.
+          // dropped without a word. `--tenant-key` names the column the
+          // check asks about (B437).
           const also = ([
             'narrow',
             'all-tables',
             'replica-identity-full',
-            'tenant-key',
             'drop-slot',
             'prune',
           ] as const).find((flag) => values[flag] !== undefined);
@@ -385,6 +389,7 @@ export async function main(args: string[]): Promise<number> {
             url,
             publication,
             metadataPath,
+            tenantKey,
             log: console.log,
           });
           return gaps === 0 ? EXIT.ok : EXIT.found;
@@ -396,7 +401,7 @@ export async function main(args: string[]): Promise<number> {
           narrow: values.narrow === true,
           allTables: values['all-tables'] === true,
           replicaIdentityFull: values['replica-identity-full'] ?? [],
-          tenantKey: values['tenant-key'] ?? replicaTenantKey(config)?.column,
+          tenantKey: tenantKey?.column,
           dropSlot: values['drop-slot'],
           project: config.project,
           prune: values.prune === true,

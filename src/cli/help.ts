@@ -177,7 +177,7 @@ const FLAGS: Readonly<Record<string, FlagText>> = {
     arg: '<column>',
     text: {
       '*':
-        'on every table carrying the column, REPLICA IDENTITY USING INDEX over (pk…, column) (config: tenantKey)',
+        'on every table carrying the column, REPLICA IDENTITY USING INDEX over (pk…, column); with --check, the tables still lacking it (config: tenantKey)',
     },
   },
   'drop-slot': {
