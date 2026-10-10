@@ -4,7 +4,7 @@
 # the same suite on Node, the unit suite on Bun and the client under workerd,
 # the types under a consumer's compilers (TypeScript 5.9 and 7), and the
 # consumer example installed from GitHub and run on Node, Deno and Bun.
-# The older supported majors (13-17) run in pg-matrix.yml.
+# 18 is the supported floor; no older major is tested.
 #
 # Where the jobs run: GitHub's hosted runners, every job (B428). The
 # repository is public, so a pull request's code must never reach a machine
@@ -70,8 +70,8 @@ jobs:
           deno-version: v2.x
       - run: pnpm install --frozen-lockfile
 
-      # 18 is the newest major and the one whose publication rules differ
-      # (backlog B82); 13-17 run in pg-matrix.yml (B83).
+      # 18, the supported floor, and the major whose publication rules differ
+      # (backlog B82).
       - name: Start Postgres 18 + PostGIS
         run: .github/start-postgres.sh 18-3.6
       # A streaming standby of it, for the read-replica e2e
@@ -98,8 +98,8 @@ jobs:
       - name: Guides run
         run: deno task check:docs --run
 
-      # The CLI smoke os-smoke.yml runs on macOS and Windows (B352), here
-      # on every push: it fails when its committed artifacts go stale.
+      # The CLI smoke (os-smoke.yml runs it on macOS and Windows when
+      # dispatched by hand; B352), here on every push: it fails when its committed artifacts go stale.
       - name: CLI smoke
         run: COSMO_SMOKE_ADMIN_URL="$COSMO_TEST_ADMIN_URL" deno run --allow-all tests/smoke/run.ts
 
@@ -134,8 +134,8 @@ jobs:
           deno-version: v2.x
       - run: pnpm install --frozen-lockfile
 
-      # 18, the newest major: the one whose publication rules differ
-      # (backlog B82). 13-17 run in pg-matrix.yml (B83).
+      # 18, the supported floor, and the major whose publication rules differ
+      # (backlog B82).
       - name: Start Postgres 18 + PostGIS
         run: .github/start-postgres.sh 18-3.6
       # A streaming standby of it, for the read-replica e2e

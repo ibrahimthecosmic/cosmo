@@ -6,4 +6,4 @@
 // package.json#version; the release ritual bumps both, and the commit after a
 // release moves them to the next `-dev` prerelease (B363) so a commit installed
 // from GitHub never calls itself the last release.
-export const VERSION = '0.17.0-dev';
+export const VERSION = '1.0.0';

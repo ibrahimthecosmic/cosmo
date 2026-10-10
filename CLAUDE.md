@@ -124,24 +124,24 @@ tests/          models.ts + type-tests.ts (type suite), unit/ (compiler SQL
                 smoke test; its own pnpm workspace for wrangler), runtime.ts
                 (the test/step shim over Deno.test and node:test),
                 coverage_gate.ts, smoke/ (the CLI smoke over a committed
-                project: os-smoke.yml on macOS and Windows, ci.yml on Linux)
+                project: ci.yml on Linux; os-smoke.yml on macOS and
+                Windows, dispatched by hand only for now)
 ````
 
 ### The e2e suite and its Postgres
 
 `tests/integration/` drives the CLI in-process (`util.ts#runCli` calls `main()`,
-so coverage sees every line) against a real Postgres with PostGIS — any major
-from 13 (the supported floor); CI runs 18 on every push, the one with the extra
-publication rule (backlog B82), so gate on 18 before a merge. `pg-matrix.yml`
-runs 13–17 weekly, on release tags and on pushes touching the version-sensitive
-files (B83); `.github/start-postgres.sh <tag>` starts any major the way CI does
-(`PG_NAME` / `PG_PORT` to run it beside the local container). It defaults to
-`postgres://postgres:postgres@127.0.0.1:5432/postgres`; override with
-`COSMO_TEST_ADMIN_URL`. Scratch databases `cosmo_e2e_*` are created and dropped
-per test file. `deno task test:coverage` runs the suite under `deno coverage`
-and fails on any uncovered line or branch in `src/cli/`, `src/runtime/` and
-`src/client/`; sanctioned exceptions are `deno-coverage-ignore` ranges in the
-sources, each with a reason.
+so coverage sees every line) against a real Postgres with PostGIS — 18, the
+supported floor (decided 2026-10-10; 13–17 are no longer tested, and the
+`pg-matrix.yml` that ran them is gone), the major CI runs on every push, so gate
+on 18 before a merge. `.github/start-postgres.sh <tag>` starts a major the way
+CI does (`PG_NAME` / `PG_PORT` to run it beside the local container). It
+defaults to `postgres://postgres:postgres@127.0.0.1:5432/postgres`; override
+with `COSMO_TEST_ADMIN_URL`. Scratch databases `cosmo_e2e_*` are created and
+dropped per test file. `deno task test:coverage` runs the suite under
+`deno coverage` and fails on any uncovered line or branch in `src/cli/`,
+`src/runtime/` and `src/client/`; sanctioned exceptions are
+`deno-coverage-ignore` ranges in the sources, each with a reason.
 
 The suite is runtime-agnostic: tests register through `tests/runtime.ts` (`test`
 / `t.step`, backed by `Deno.test` on Deno and `node:test` on Node) and use

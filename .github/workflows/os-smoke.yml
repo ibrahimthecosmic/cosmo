@@ -1,32 +1,20 @@
-# macOS and Windows, proven (backlog B352): docs/compatibility.md supports the
-# CLI and the client on Linux, macOS and Windows. Linux is where the full suite
-# runs (ci.yml); here the unit suite runs, and the CLI smoke
+# macOS and Windows (backlog B352; outside docs/compatibility.md's promise
+# since B421). Linux is where the full suite runs (ci.yml); here the unit suite runs, and the CLI smoke
 # (tests/smoke/run.ts): migrate → generate --check → pull → generate →
 # generate --check → seed, against the runner's own Postgres, from a project
 # whose path holds a space, `#`, `%` and `ü`. On Windows the checkout uses
 # Git for Windows' default `core.autocrlf=true`, so the committed artifacts,
 # entry file and migrations arrive CRLF — what a Windows developer has (B346).
 #
-# GitHub's runners, as every job is (B428). Not per push, to bound the cost of two
-# hosted jobs: weekly, on every release tag, by hand, and on pushes touching
-# the CLI, the runtime adapters, the dependencies or the smoke itself — the
-# same shape as pg-matrix.yml.
+# GitHub's runners, as every job is (B428). Disabled for now (2026-10-10, the
+# user's call): macOS and Windows are outside the promise, so it runs only when
+# dispatched by hand. Enabling it again means restoring its triggers — weekly,
+# release tags, pushes touching the CLI, the runtime adapters, the dependencies
+# or the smoke itself.
 name: OS smoke
 
 on:
-  schedule:
-    - cron: '43 4 * * 1' # Mondays 04:43 UTC
   workflow_dispatch:
-  push:
-    tags: ['v*']
-    branches: [main]
-    paths:
-      - .github/workflows/os-smoke.yml
-      - tests/smoke/**
-      - src/cli/**
-      - src/runtime/**
-      - package.json
-      - pnpm-lock.yaml
 
 concurrency:
   group: os-smoke-${{ github.ref }}

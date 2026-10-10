@@ -673,17 +673,18 @@ release of the fork that changes them is a major release of cosmo.
   `compatibility_date` of 2026-09-01 or later (wrangler ≥ 4.130). CI runs one
   job of each at its floor beside the latest.
 - Linux, for the CLI and the client: the whole suite runs there.
-- Postgres ≥ 13.
+- Postgres ≥ 18.
 - TypeScript 5.9 through 7.x, with `strictNullChecks` (or `strict`) on.
 
 A window narrows only in a major release, and widens in any.
 
-macOS and Windows are not yet covered. `os-smoke.yml` runs the unit suite and a
-CLI smoke there (migrate, pull, generate, `generate --check`, seed, from a path
-with a space and non-ASCII characters; on Windows with a CRLF checkout), and
-line endings and a byte-order mark in the files cosmo reads are not content —
-but until a minor release covers them, a failure on either is not a break of
-this page. Covering them is a widening, which any release may make (B421).
+macOS and Windows are not yet covered. `os-smoke.yml`, run by hand for now, runs
+the unit suite and a CLI smoke there (migrate, pull, generate,
+`generate --check`, seed, from a path with a space and non-ASCII characters; on
+Windows with a CRLF checkout), and line endings and a byte-order mark in the
+files cosmo reads are not content — but until a minor release covers them, a
+failure on either is not a break of this page. Covering them is a widening,
+which any release may make (B421).
 
 ### Between processes
 

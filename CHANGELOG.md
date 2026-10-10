@@ -1,28 +1,36 @@
 # Changelog
 
-## Unreleased
+## v1.0.0 — 2026-10-10
 
-The eighteenth assessment's findings (B318–B327), the first round judged against
-the 1.0 bar: what 1.0 would freeze that a later release could only change by
-breaking it; then the nineteenth's (B328–B339): the WAL's odd shapes, a
-real-world schema (GitLab's), types against runtime at random, and isolation
-under real anomalies; then the twentieth's (B340–B352): code generic over cosmo,
-the database's own history, a frozen process, real hand-written queries,
-libraries around cosmo, and files from another OS; then the twenty-first's
-(B353–B363): randomized schemas, upgrading from v0.16.0, and porting from
-TypeORM; then the twenty-second's (B365–B378): randomized live queries, runtime
-error messages read, a memory-starved host, and every Postgres type; then the
-twenty-third's (B379–B394): randomized aggregates and concurrency, injection
-fuzz, DDL under a warm app, sharing the database, a year compressed, an agent
-writing the app, and the suite mutated; then the twenty-fourth's (B395–B402):
-randomized nested reads, one huge value, and randomized schema evolution;
-`LazyBytes` (B403), the large `bytea` it called for; the twenty-fifth's
-(B404–B412): `LazyBytes` attacked, values JavaScript and Postgres disagree on,
-and the migration pipeline fuzzed; and the twenty-sixth's (B413–B423), the last
-before 1.0: the 1.0 surface swept again, the formats that must last through 1.x,
-the upgrade to 1.0 executed, and defaults and config fuzzed; and the
-twenty-seventh's (B424–B433): coding agents as the users, what they pay in
-context to learn cosmo, and the repositories going public.
+The first stable release: from here on, every 1.x keeps what
+[`docs/compatibility.md`](docs/compatibility.md) promises, and only a 2.0 breaks
+it. What it adds since v0.16.0: the eighteenth assessment's findings
+(B318–B327), the first round judged against the 1.0 bar: what 1.0 would freeze
+that a later release could only change by breaking it; then the nineteenth's
+(B328–B339): the WAL's odd shapes, a real-world schema (GitLab's), types against
+runtime at random, and isolation under real anomalies; then the twentieth's
+(B340–B352): code generic over cosmo, the database's own history, a frozen
+process, real hand-written queries, libraries around cosmo, and files from
+another OS; then the twenty-first's (B353–B363): randomized schemas, upgrading
+from v0.16.0, and porting from TypeORM; then the twenty-second's (B365–B378):
+randomized live queries, runtime error messages read, a memory-starved host, and
+every Postgres type; then the twenty-third's (B379–B394): randomized aggregates
+and concurrency, injection fuzz, DDL under a warm app, sharing the database, a
+year compressed, an agent writing the app, and the suite mutated; then the
+twenty-fourth's (B395–B402): randomized nested reads, one huge value, and
+randomized schema evolution; `LazyBytes` (B403), the large `bytea` it called
+for; the twenty-fifth's (B404–B412): `LazyBytes` attacked, values JavaScript and
+Postgres disagree on, and the migration pipeline fuzzed; and the twenty-sixth's
+(B413–B423), the last before 1.0: the 1.0 surface swept again, the formats that
+must last through 1.x, the upgrade to 1.0 executed, and defaults and config
+fuzzed; and the twenty-seventh's (B424–B433): coding agents as the users, what
+they pay in context to learn cosmo, and the repositories going public; and what
+building it found (B434–B436): a relay registration lost while the connection
+came up, and what the re-measured agents still looked for.
+
+**The supported Postgres is 18 or newer** (it was 13): CI tests 18 only, and the
+weekly 13–17 matrix is retired. Nothing in cosmo checks the server's version,
+but a failure on 13–17 is no longer a break of `docs/compatibility.md`.
 
 **Upgrading:** re-run `cosmo pull`, then `cosmo generate`. Pull now records
 foreign-key actions (introspection cache version 3) and the artifact carries
@@ -238,7 +246,8 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
 - **`os-smoke.yml`: the unit suite and a CLI smoke on macOS and Windows**
   (B352), from a path with a space and `ü`, on Windows with a CRLF checkout.
   macOS and Windows are not yet covered by `docs/compatibility.md` (B421): 1.0
-  promises Linux, and a later minor may widen it.
+  promises Linux, and a later minor may widen it. Until then the workflow runs
+  only when dispatched by hand.
 - **`docs/compatibility.md` "Between processes"** (B416): a relay and its apps
   of one major interoperate in either order of upgrade, the relays of an `--ha`
   set recognise each other, and the relay's `/metrics` is covered on

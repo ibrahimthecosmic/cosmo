@@ -7,7 +7,7 @@ Part of [Live queries](README.md).
 Live queries ride Postgres logical replication through cosmo's driver fork.
 Three things have to be true before the first `subscribe`:
 
-1. The server is Postgres 13 or newer and runs with `wal_level = logical` (a
+1. The server is Postgres 18 or newer and runs with `wal_level = logical` (a
    restart setting).
 2. A publication covers the model tables. `cosmo subscription-setup` reads the
    metadata artifact (`cosmo.json#metadata`, so run `cosmo generate` first) and

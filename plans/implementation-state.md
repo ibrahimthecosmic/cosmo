@@ -38,9 +38,10 @@ in v0.16.0. `docs/compatibility.md` is the draft of what 1.0 promises, held by
 - **Latest release:** v0.16.0 (2026-10-06; B260 and B282–B315, rounds fifteen to
   seventeen and what shipping found). `CHANGELOG.md` is the record; it needs
   driver fork v3.8.14 and writes artifact format 3.
-- **Support floor:** Postgres 13; CI runs 18 on every push, `pg-matrix.yml` runs
-  13–17. Node ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9
-  through 7.x with `strictNullChecks` (`tests/consumer/`, its own CI job).
+- **Support floor:** Postgres 18, the only major CI runs (decided 2026-10-10:
+  the 13–17 `pg-matrix.yml` is gone, and `os-smoke.yml` runs by hand only). Node
+  ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9 through 7.x
+  with `strictNullChecks` (`tests/consumer/`, its own CI job).
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
 
 ## In flight
@@ -69,23 +70,21 @@ nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all und
 `CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18**.
 
 **Next: cut 1.0.0** by the ritual below, straight from `0.17.0-dev` with no
-v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule is retired). Ask
-before pushing: the user's call on 2026-10-09 was no push yet, and `main` has
-not reached GitHub since. When it does, `os-smoke.yml` (B352) first runs; macOS
-and Windows are outside the 1.0 promise (B421) and may be covered in a later
-minor. The release ships a format 4 artifact and cache version 3 (its upgrading
-note says to re-run `pull` then `generate`); the examples' re-pin must
-regenerate them with it and move their lockfiles to fork v3.8.18. The bump goes
-to `1.1.0-dev` after 1.0.0. One gap left open by the round: the compatibility
-page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
+v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule is retired). The
+user said go on 2026-10-10, with both repositories staying private for now;
+`main` is on GitHub, and CI there went green before the tag. macOS and Windows
+are outside the 1.0 promise (B421), and `os-smoke.yml` runs by hand only until a
+later minor covers them. The release ships a format 4 artifact and cache version
+3 (its upgrading note says to re-run `pull` then `generate`); the examples'
+re-pin must regenerate them with it and move their lockfiles to fork v3.8.18.
+The bump goes to `1.1.0-dev` after 1.0.0. One gap left open by the round: the
+compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Cutting a release
 
 1. The gate from `CLAUDE.md` green on `main`, plus `deno task check:docs` and
    `deno task bench:types`.
-2. `gh workflow run pg-matrix.yml --ref main` and wait for green — it only runs
-   on its own for tags, a weekly cron and pushes touching version-sensitive
-   files, so a batch can otherwise reach a tag never having run on 13–17.
+2. CI green on the commit to be tagged (`gh run list --commit <full sha>`).
 3. Move `CHANGELOG.md`'s `Unreleased` into the version (with an upgrading note
    for anything breaking), bump `package.json#version` and `src/version.ts` from
    the `-dev` to the release (a unit test holds them equal; the artifacts'
@@ -101,8 +100,8 @@ page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
 
 ## Environment bootstrap (fresh machine / session)
 
-- **Postgres**: any major from 13, a superuser, **PostGIS**, **pgvector**
-  (contrib `citext` / `ltree` ship with the image) and `wal_level=logical`.
+- **Postgres**: 18 or newer, a superuser, **PostGIS**, **pgvector** (contrib
+  `citext` / `ltree` ship with the image) and `wal_level=logical`.
   `.github/start-postgres.sh <tag>` (e.g. `18-3.6`) starts one the way CI does,
   pgvector included. Tests read `COSMO_TEST_ADMIN_URL` (default
   `postgres://postgres:postgres@127.0.0.1:5432/postgres`) and create and drop

@@ -1,7 +1,7 @@
 # Getting started
 
 From an empty directory to a query and a live query, with nothing but the CLI
-and an editor. You need Node 26 (24 works too), pnpm, and a Postgres 13 or newer
+and an editor. You need Node 26 (24 works too), pnpm, and a Postgres 18 or newer
 server; the live query at the end also needs `wal_level = logical` and a role
 with `REPLICATION`
 ([deployment](deployment/poolers.md#live-queries-on-the-server)).
@@ -28,7 +28,7 @@ Then install, and add the `tsconfig.json` from the
 [README](../README.md#install-from-github--not-published-to-npm):
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.16.0'
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v1.0.0'
 pnpm add -D typescript @types/node
 ```
 

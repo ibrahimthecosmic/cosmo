@@ -65,7 +65,7 @@ it has replayed.
   refreshes waiting on one commit would hold 200 pool connections for the length
   of the wait, or be coalesced into one wait on the maximum barrier — which is
   the shared poll again, minus up to one interval of latency. And while the
-  floor is Postgres 13 (`subscriptions.md`), it would be a second code path for
+  floor is Postgres 18 (`subscriptions.md`), it would be a second code path for
   one major. **Reopen when** the floor reaches 19 and a deployment's
   `lsnInterval` is the latency it is trying to shed.
 - **No read-your-writes by default.** Routing every read that follows a mutation
@@ -345,11 +345,11 @@ Unit (no Postgres):
 - The shared poll: N waiters on one replica produce one poll per interval.
 
 E2E against a real streaming standby (`tests/integration/standby_test.ts`,
-`.github/start-standby.sh`; CI starts one beside the primary, on 18 and across
-the `pg-matrix`, and the file skips without one): plain reads served there; a
-read cancelled by a lock conflict retried on the primary (B304); a standby
-frozen by `recovery_target_lsn` exactly before a commit reports the commit's
-start and does not hold its rows, so only the end is a sound barrier (B299);
+`.github/start-standby.sh`; CI starts one beside the primary on 18, and the file
+skips without one): plain reads served there; a read cancelled by a lock
+conflict retried on the primary (B304); a standby frozen by
+`recovery_target_lsn` exactly before a commit reports the commit's start and
+does not hold its rows, so only the end is a sound barrier (B299);
 `pg_promote()` beside the primary parks the node as diverged and warns once
 (B301) — then the file rebuilds the standby.
 

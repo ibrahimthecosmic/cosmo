@@ -28,7 +28,8 @@ first‑class:
 - **⚡ An invalidation‑backed read cache** — `cache.reads` holds a read's result
   until a write actually touches it, off the same index live queries use.
 
-> **Status: v0.16.0 — feature‑complete against the specs.** The type layer, the
+> **Status: v1.0.0 — stable; 1.x keeps
+> [the compatibility promise](docs/compatibility.md).** The type layer, the
 > runtime client (reads, mutations, transactions, streaming, read replicas,
 > tenant scopes, live queries with durable replication slots and a fan‑out relay
 > that matches for every instance at once — dynamic include‑table key sets
@@ -163,7 +164,7 @@ New to cosmo? [Getting started](docs/getting-started.md) goes from an empty
 directory to a live query in about sixty lines.
 
 ```sh
-pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v0.16.0'
+pnpm add 'cosmo@github:ibrahimthecosmic/cosmo#v1.0.0'
 pnpm add -D typescript @types/node
 ```
 
@@ -218,9 +219,8 @@ and bundler resolution all work.
 What 1.0 will promise, and what it leaves out (message text, SQL text, the
 machinery types), is [docs/compatibility.md](docs/compatibility.md).
 
-cosmo supports **Postgres 13 or newer**: the whole suite has run on every major
-from 13 to 18: CI runs it on 18 on every push, and on 13–17 weekly and for every
-release tag. Live queries also need `wal_level = logical`.
+cosmo supports **Postgres 18 or newer**: CI runs the whole suite on 18 on every
+push. Live queries also need `wal_level = logical`.
 
 Pin a tag; `main` moves. Two pnpm settings are needed in the consuming project's
 `pnpm-workspace.yaml`, because cosmo and its postgres driver fork are both
