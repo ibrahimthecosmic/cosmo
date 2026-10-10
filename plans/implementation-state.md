@@ -53,20 +53,20 @@ runners, Apache-2.0 (0BSD snippets), `SECURITY.md` / `CONTRIBUTING.md`. The four
 agent tasks re-measured at 82k / 78k / 82k / 86k tokens (was 86k / 95k / 89k /
 113k; −31% above a no-op agent's 50.6k). What they still looked for, B434,
 landed 2026-10-10 (the answers on the map and in the parts,
-`subscription-setup --check`). B435 (a relay-matched read-cache eviction that
-missed its 10 s once in a full run) landed 2026-10-10: a registration made
-between the relay `hello` and its `ready` was never sent, and the read cache did
-not wait for the relay to hold its registration. Both repositories go public
-with 1.0 (decided 2026-10-09); the fork's README header is committed there
-(b886b73), unpushed. The twenty-sixth round (the 1.0 surface swept again,
-formats that must last through 1.x, the upgrade to 1.0 executed, defaults and
-config fuzzed; B413–B423), the last before 1.0, merged on `main` 2026-10-09,
-after the twenty-fifth (B404–B412), the twenty-fourth (B395–B402) and B403
-(`LazyBytes`, `specs/lazy-bytes.md`), the twenty-third (B379–B394), the
-twenty-second (B365–B378), the twenty-first (B353–B363), B364, the twentieth
-(B340–B352), the nineteenth (B328–B339), the eighteenth (B318–B327) and
-B316/B317 — all under `CHANGELOG.md`'s `Unreleased`. The driver pin is fork
-**v3.8.18**.
+`subscription-setup --check`), and what its re-measure still asked, B436, the
+same day. B435 (a relay-matched read-cache eviction that missed its 10 s once in
+a full run) landed 2026-10-10: a registration made between the relay `hello` and
+its `ready` was never sent, and the read cache did not wait for the relay to
+hold its registration. Both repositories go public with 1.0 (decided
+2026-10-09); the fork's README header is committed there (b886b73), unpushed.
+The twenty-sixth round (the 1.0 surface swept again, formats that must last
+through 1.x, the upgrade to 1.0 executed, defaults and config fuzzed;
+B413–B423), the last before 1.0, merged on `main` 2026-10-09, after the
+twenty-fifth (B404–B412), the twenty-fourth (B395–B402) and B403 (`LazyBytes`,
+`specs/lazy-bytes.md`), the twenty-third (B379–B394), the twenty-second
+(B365–B378), the twenty-first (B353–B363), B364, the twentieth (B340–B352), the
+nineteenth (B328–B339), the eighteenth (B318–B327) and B316/B317 — all under
+`CHANGELOG.md`'s `Unreleased`. The driver pin is fork **v3.8.18**.
 
 **Next: cut 1.0.0** by the ritual below, straight from `0.17.0-dev` with no
 v0.17.0 (decided 2026-10-09; the two-clean-rounds exit rule is retired). Ask

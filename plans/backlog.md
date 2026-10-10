@@ -10,7 +10,7 @@ the fix turned out to be, what it found on the way), mark its heading
 section has landed — to the top of `plans/history/backlog-landed.md`. An item
 decided against moves there too, with the reason in the entry and, where it
 settles a contract, in the relevant spec. Numbering continues from the highest
-B-number in the archive, or in this file (B435 at this writing).
+B-number in the archive, or in this file (B436 at this writing).
 
 Ordering within a section is by judged value, highest first. Assessment rounds
 file their findings as one section each, newest first.
@@ -27,4 +27,4 @@ and B316/B317, the sixteenth (B290–B298), the fifteenth (B282–B289), the
 fourteenth (B263–B278), the thirteenth (B244–B259, with B262), the twelfth
 (B233–B242, with B243), the eleventh (B225–B232) and the tenth (B208–B224); all
 are archived in `plans/history/backlog-landed.md`, with the two items found
-building the twenty-seventh (B434, B435; landed 2026-10-10). Nothing is open.
+building the twenty-seventh (B434–B436; landed 2026-10-10). Nothing is open.

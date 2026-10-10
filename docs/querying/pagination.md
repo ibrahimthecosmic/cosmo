@@ -100,7 +100,9 @@ client.post.findMany({
 
 A cursor page costs the same at any depth when an index covers the walk's order
 (`(created_at, id)` here): the keyset is a row comparison on the order's columns
-when they are `NOT NULL` and share one direction.
+when they are `NOT NULL` and share one direction. A column the `where` pins to
+one value leads that index — a post's comments by `createdAt, id` walk
+`(post_id, created_at, id)`; without it a page reads past other posts' comments.
 
 A row cursor reads its anchor's order values from the row, so the row has to
 exist: when the end row of a page is hard-deleted before the next request, the

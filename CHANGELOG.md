@@ -162,7 +162,10 @@ to date", and keeps the keys of it a newer cosmo wrote (B415).
   `skipDuplicates` returns and which error an `ifVersion` miss raises (in
   `docs/agents.md`), an API page with a next token (`pagination.md`), counting
   two relations away and soft-deleted rows in relation counts (`projection.md`),
-  and what re-runs a live query (`live-queries/README.md`).
+  and what re-runs a live query (`live-queries/README.md`); then what their
+  re-run still asked (B436): the live `data` payload and the top-N form on the
+  map, that the bulk verbs return a count, a per-author report in
+  `projection.md`, and the index a keyset walk under a `where` wants.
 - **A license** (B429): cosmo is under the Apache License 2.0 from 1.0.0 on;
   earlier releases had none. The code in `docs/` and everything under
   `examples/` is under 0BSD, so a snippet pasted into an app carries no notice.

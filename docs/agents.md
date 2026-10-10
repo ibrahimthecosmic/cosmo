@@ -4,10 +4,9 @@ Read this first, then open **one** guide file for the question at hand (each is
 about 3k tokens), not a whole directory.
 
 cosmo is a type-first Postgres ORM for TypeScript (Node ≥ 26, Deno, Bun). The
-database is the source of truth: you write SQL migrations, `cosmo pull` turns
-the schema into generated base interfaces, you name the models and add what the
-database cannot know in an entry file, and `cosmo generate` writes the artifact
-the client runs on.
+database is the source of truth: SQL migrations → `cosmo pull` (generated base
+interfaces) → your entry file (model names, what the database cannot know) →
+`cosmo generate` (the artifact the client runs on).
 
 ## The files of a cosmo project
 
@@ -34,8 +33,8 @@ pnpm exec cosmo subscription-setup --check  # exit 1: not ready for them
 pnpm exec cosmo generate --check        # CI: fails when the artifact is stale
 ```
 
-Run the CLI through the local install — `pnpm exec cosmo` or a package.json
-script — never `npx cosmo`: without one, it fetches an unrelated npm package.
+Run the CLI as `pnpm exec cosmo` (or a package.json script), never `npx cosmo`:
+without a local install it fetches an unrelated npm package.
 `cosmo <command> --help` prints one command's usage. The loop in full:
 [migrations](migrations/loop.md).
 
@@ -55,11 +54,11 @@ import { custom } from './custom.ts';
 const db = createClient<Models, { langs: 'en' | 'bn'; defaultLang: 'en' }>({
   connection: process.env.DATABASE_URL!,
   metadata,
-  custom, // resolvers for the entry file's `Custom` columns, when it has any
+  custom, // the entry file's `Custom` column resolvers, if any
   defaultLang: 'en',
 });
 
-// Reads. `findOne` takes any filter; a unique `where` is still `findOne`.
+// Reads. `findOne` takes any filter, unique or not.
 const post = await db.post.findOne({ where: { slug: 'hello' } });
 const recent = await db.post.findMany({
   where: { publishedAt: { isNull: false }, title: { iContains: 'cosmo' } },
@@ -72,12 +71,12 @@ const recent = await db.post.findMany({
     publishedAt: true,
     Author: { select: { name: true } },
   },
-  page: 1,
   pageSize: 20,
 });
 const counted = await db.author.findMany({
   include: { _count: { select: { Posts: true } } },
-  orderBy: { Posts: { _count: 'desc' } }, // by a relation's count
+  orderBy: { Posts: { _count: 'desc' } }, // by a count
+  pageSize: 5, // the top 5 (`page` defaults to 1)
 });
 
 // Keyset pages: hand out the token, take it back.
@@ -89,14 +88,15 @@ const next = await db.post.findMany({
   orderBy: { publishedAt: 'desc' },
 });
 
-// Live: the same read plus `subscribe: true`, re-emitted on change.
+// Live: the same read plus `subscribe: true`; re-runs on change.
 const live = db.post.findMany({
   include: { _count: { select: { Comments: true } } },
   orderBy: { publishedAt: 'desc' },
   pageSize: 10,
   subscribe: true,
 });
-live.on('data', ({ data }) => console.log(data.length));
+// `count`: the total; `last`: false if another refresh is due.
+live.on('data', ({ data, count }, last) => console.log(data, count, last));
 live.destroy(); // stop; then `db.$disconnect()` to exit
 
 // Aggregates.
@@ -127,7 +127,8 @@ const added = await db.comment.createMany({
   data: [{ postId: created.id, authorId: 1, body: 'First' }],
   skipDuplicates: true, // insert-if-absent: `added` is 0 if it existed
 });
-await db.comment.deleteMany({ where: { postId: created.id } }); // `where` required
+// Bulk verbs return the row count; `where` is required.
+await db.comment.deleteMany({ where: { postId: created.id } });
 
 // A transaction: the callback commits on return, rolls back on throw.
 await db.$transaction(async (tx) => {
@@ -150,7 +151,7 @@ void post, counted, next, total, perAuthor, added;
 
 ## Habits from other ORMs that do not compile
 
-Each line below is refused by the compiler; the comment is cosmo's spelling.
+Each is a compile error; the comment is cosmo's spelling.
 
 ```ts
 // @ts-expect-error findFirst → findOne
@@ -189,7 +190,7 @@ optional: `const pick = { id: true, title: true } as const`.
 - Every verb and what it returns: [querying/verbs.md](querying/verbs.md)
 - Filters, `AND`/`OR`/`NOT`, relation filters:
   [querying/filters.md](querying/filters.md)
-- `select` / `include` / `omit` / `_count`, counts two relations away:
+- `select` / `include` / `omit` / `_count`, a per-parent report:
   [querying/projection.md](querying/projection.md)
 - Offset pages, cursors, an API page with a next token:
   [querying/pagination.md](querying/pagination.md)
@@ -223,5 +224,5 @@ optional: `const pick = { id: true, title: true } as const`.
   [from-drizzle.md](from-drizzle.md), …
 - Every other guide: [README.md](README.md)
 
-An error message names the guide file that explains it — `(docs/<file>.md)` —
-under `node_modules/cosmo/`: open that file, not the whole guide.
+An error message names its guide file, `(docs/<file>.md)` under
+`node_modules/cosmo/`: open that file, not the whole guide.

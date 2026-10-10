@@ -11,7 +11,32 @@ current contract.
 
 ## Found building round 27 (landed 2026-10-10)
 
-The two items the twenty-seventh round's build left open.
+The items the twenty-seventh round's build left open.
+
+### B436 — what the B434 re-measure's agents still asked for (landed 2026-10-10)
+
+- **Where from:** B434's re-measure: its four agents' answers to "what would
+  have saved the most reading", not filed there and requested 2026-10-10.
+- **What a user hits:** one line each, read for elsewhere — the live `data`
+  payload's shape (`({ data, count }, last)`; the feed read `main.ts` and the
+  prerequisites part for it); that `pageSize` without `page` is the top-N form
+  (likes grepped `pagination.md`); that `deleteMany` returns a count (likes
+  inferred it); a per-author stats recipe — a `where` on the nested relation,
+  `_count` under it, `_max` with a `where`, the two-hop total sorted in code
+  (report combined three snippets and guessed two of them); and which index a
+  keyset walk under a `where` wants (report: `comments` has none on `post_id`).
+- **Landed (2026-10-10):** on the map, the live example's listener takes
+  `({ data, count }, last)` with what `last` means, the count-ordered example
+  takes `pageSize: 5` ("the top 5", `page` defaulting to 1 — `offsetOf`), and
+  the bulk verbs' comment says they return the row count; trimmed elsewhere (the
+  intro as an arrow chain, `page: 1` dropped where it was the default, the CLI
+  and error-message paragraphs) to 8988 bytes. `projection.md`'s two-hop snippet
+  became the per-author report (published posts, comments on them, latest
+  publish, most-commented first) with the far-end count beside it, run by
+  `check:docs --run`; its lead says `orderBy` reaches one relation too.
+  `pagination.md`: a column the `where` pins leads the walk's index,
+  `(post_id, created_at, id)` for a post's comments. Not re-measured: each is
+  one line where an agent already looked.
 
 ### B434 — what the re-measured agents still opened a second guide for (landed 2026-10-10)
 
