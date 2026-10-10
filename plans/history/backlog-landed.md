@@ -38,27 +38,27 @@ current contract.
   nothing for it, since none was asked). The test's first cached reads race the
   connection coming up (its loop retries until one is admitted), so a read that
   registered in that window was admitted with a registration the relay never
-  had, and no mark ever came — a stale entry until its TTL. The same window
-  left a live subscription unmarked until a reconnect. Fixed in
+  had, and no mark ever came — a stale entry until its TTL. The same window left
+  a live subscription unmarked until a reconnect. Fixed in
   `src/client/relay.ts`: the hello records what it carried (`greeted`), a change
   in the window waits on a late list, and `ready` sends the difference
   (`catchUp`: one `watch`, a `deregister` per dropped registration, a full
   `register` per new or replaced one — never a delta, `held` covers only what
-  the hello carried) and hands the waiters to the relay's answers; a loss in
-  the window releases late watches and carries late registrations to the next
-  `ready`, whose hello holds them. Reading the cache's side found two more:
-  over a matching relay the cache dispatched its statement without waiting for
-  the registration's acknowledgement (the comment said a read that raced it
-  "is refused admission"; nothing did), so a commit the relay decoded before
-  applying the registration was marked for nobody — and refusing an unacked
-  read at landing would not have fixed it, since the ack can arrive before the
-  rows do. The cache's registration now takes the gate a live first read takes
-  (`publish(reg, true)`; `registerCache` returns `acknowledged`, from the
-  shared `outstanding()` that `runNow` now uses too), and the statement waits
-  for it — doubt (`spoil()`: a mark, `clear()`, every reader gone) ends the
-  wait and refuses the rows. And admission checked `admits()` only at landing:
-  a statement sent before the stream was live, landing after, was admitted
-  though a commit between its snapshot and the stream's start is on no stream;
+  the hello carried) and hands the waiters to the relay's answers; a loss in the
+  window releases late watches and carries late registrations to the next
+  `ready`, whose hello holds them. Reading the cache's side found two more: over
+  a matching relay the cache dispatched its statement without waiting for the
+  registration's acknowledgement (the comment said a read that raced it "is
+  refused admission"; nothing did), so a commit the relay decoded before
+  applying the registration was marked for nobody — and refusing an unacked read
+  at landing would not have fixed it, since the ack can arrive before the rows
+  do. The cache's registration now takes the gate a live first read takes
+  (`publish(reg, true)`; `registerCache` returns `acknowledged`, from the shared
+  `outstanding()` that `runNow` now uses too), and the statement waits for it —
+  doubt (`spoil()`: a mark, `clear()`, every reader gone) ends the wait and
+  refuses the rows. And admission checked `admits()` only at landing: a
+  statement sent before the stream was live, landing after, was admitted though
+  a commit between its snapshot and the stream's start is on no stream;
   `vouched` is now taken at dispatch too, in both modes. Cost: one relay round
   trip per cache miss in matching mode (none in direct mode), in
   `specs/read-cache.md` "Admission" and `docs/read-cache.md`. Pins: two
