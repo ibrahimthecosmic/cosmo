@@ -35,7 +35,7 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
     while read -r old started; do
       if [ "${started:-0}" -lt "$cutoff" ]; then
         echo "removing stale CI container $old"
-        docker rm -f "$old" >/dev/null
+        docker rm -f -v "$old" >/dev/null
       fi
     done
 else

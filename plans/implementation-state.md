@@ -44,10 +44,12 @@ by `tests/unit/surface_test.ts`.
   ≥ 26, Deno ≥ 2.9, Bun and workerd for the client. TypeScript 5.9 through 7.x
   with `strictNullChecks` (`tests/consumer/`, its own CI job).
 - **Distribution:** GitHub install only, never npm (decided 2026-09-30).
-- **CI runners:** GitHub-hosted (B428), except the two e2e jobs, which run on
-  khidmat's `postgres` runner while the repository is private (2026-10-10);
-  going public sends them back with no commit, and the repository variable
-  `E2E_HOSTED` does so while khidmat is down.
+- **CI runners:** while the repository is private, khidmat takes the e2e jobs
+  (its `postgres` runner, one at a time) and the static job (its two `light`
+  runners); the short jobs stay on GitHub's (2026-10-10, to spend fewer metered
+  minutes). Public, every job is hosted with no commit; the repository variable
+  `HOSTED_ONLY` does the same while khidmat is down. CI runs on pushes to `main`
+  and pull requests, not on tags nor on `plans/`-only changes.
 
 ## In flight
 
@@ -56,8 +58,8 @@ the examples are pinned to it. Both repositories stay **private** for now (the
 user's call, 2026-10-10): never change their visibility. The driver fork is
 public already (a fork of a public repository), and its README header linking to
 cosmo (b886b73) stays unpushed until cosmo is public. Going public is the user's
-step: CI's e2e jobs then leave khidmat on their own, and private vulnerability
-reporting needs enabling.
+step: CI then leaves khidmat on its own, and private vulnerability reporting
+needs enabling.
 
 **Next:** B437 (`subscription-setup --check` misses a tenant-key identity),
 found re-pinning `examples/tasks`. One gap left open by the round: the
@@ -74,7 +76,8 @@ compatibility page's Deno ≥ 2.9 floor has no CI job at it (CI runs `v2.x`).
    `generatedBy` need no regenerate — `generate --check` does not compare it),
    and move every install line in `docs/` and the README to the new tag (a unit
    test holds them to the newest release in `CHANGELOG.md`, B390); commit,
-   annotated tag, push both; CI must go green on the tag.
+   annotated tag, push both. A tag runs no CI: `main`'s run on the release
+   commit is the check, and it must be green.
 4. Re-pin both examples to the tag in the **next** commit — pnpm resolves the
    ref from the remote, so the pin cannot ride the release commit.
 5. The first commit after it that changes `src/` bumps `package.json#version`
