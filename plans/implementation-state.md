@@ -52,8 +52,10 @@ the map, messages citing those parts, one help page per command, GitHub's
 runners, Apache-2.0 (0BSD snippets), `SECURITY.md` / `CONTRIBUTING.md`. The four
 agent tasks re-measured at 82k / 78k / 82k / 86k tokens (was 86k / 95k / 89k /
 113k; −31% above a no-op agent's 50.6k). What they still looked for is B434,
-open; B435 (a relay-matched read-cache eviction that missed its 10 s once in a
-full run) is open and unexplained — the user decides whether it holds the tag.
+open. B435 (a relay-matched read-cache eviction that missed its 10 s once in a
+full run) landed 2026-10-10: a registration made between the relay `hello` and
+its `ready` was never sent, and the read cache did not wait for the relay to
+hold its registration.
 Both repositories go public with 1.0 (decided 2026-10-09); the fork's README
 header is committed there (b886b73), unpushed. The twenty-sixth round (the 1.0
 surface swept again, formats that must last through 1.x, the upgrade to 1.0

@@ -36,14 +36,18 @@ class FakeHost implements CacheHost {
   readonly issued = new Map<number, () => void>();
   readonly deregistered: number[] = [];
 
+  /** What the next registration answers as its acknowledgement — a
+   * matching relay that has not answered yet, when a test sets it. */
+  acknowledged: Promise<void> | null = null;
+
   registerCache(
     _tables: ReadonlyMap<string, TableReg>,
     evict: () => void,
-  ): number {
+  ): { id: number; acknowledged: Promise<void> | null } {
     const id = this.next++;
     this.evictors.set(id, evict);
     this.issued.set(id, evict);
-    return id;
+    return { id, acknowledged: this.acknowledged };
   }
 
   deregisterCache(id: number): void {
@@ -312,6 +316,46 @@ test('read cache: nothing is admitted while the stream is not live', async () =>
   assertEq(cache.stats.refused, 1, 'refused');
   assertEq(cache.stats.entries, 0, 'and held');
   assertEq(host.deregistered.length, 1, 'the registration was dropped');
+});
+
+test('read cache: a stream that came up mid-read does not vouch for it (B435)', async () => {
+  const { cache, host } = store();
+  host.admitting = false;
+  // The statement went out before the stream was live; it is by the time
+  // the rows land. A commit between its snapshot and the stream's start is
+  // on no stream, so the rows cannot be vouched for.
+  await cache.read('k', 1000, tablesOf, () => {
+    host.admitting = true;
+    return Promise.resolve([{ id: 1 }]);
+  });
+  assertEq(cache.stats.refused, 1, 'refused');
+  assertEq(cache.stats.entries, 0, 'nothing held');
+});
+
+test('read cache: the statement waits for its registration to be acknowledged (B435)', async () => {
+  const { cache, host } = store();
+  let acknowledge!: () => void;
+  host.acknowledged = new Promise<void>((resolve) => (acknowledge = resolve));
+  const { exec, runs } = source([{ id: 1 }]);
+  const read = cache.read('k', 1000, tablesOf, exec);
+  await new Promise((resolve) => setTimeout(resolve, 1));
+  // A matching relay that has not answered may have decoded a commit after
+  // this snapshot against registrations without this one: nobody is marked.
+  assertEq(runs(), 0, 'not dispatched before the relay holds it');
+  acknowledge();
+  assertEq(await read, [{ id: 1 }], 'then it runs');
+  assertEq(runs(), 1, 'once');
+  assertEq(cache.stats.admitted, 1, 'and is admitted');
+});
+
+test('read cache: doubt ends the wait for an acknowledgement, and refuses (B435)', async () => {
+  const { cache, host } = store();
+  // A relay that never answers: an outage clears the store.
+  host.acknowledged = new Promise<void>(() => {});
+  const read = cache.read('k', 1000, tablesOf, source([{ id: 1 }]).exec);
+  cache.clear();
+  assertEq(await read, [{ id: 1 }], 'the caller still gets its rows');
+  assertEq(cache.stats.refused, 1, 'but nothing is admitted');
 });
 
 test('read cache: identical misses share one statement', async () => {

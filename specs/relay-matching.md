@@ -251,6 +251,17 @@ applies only while connected: a disconnected client's pending `hello` carries
 every registration, and `ready` acknowledges them all, so no query hangs on a
 relay that is down.
 
+_Built (B435):_ "disconnected" ends when the `hello` is sent, not when `ready`
+arrives. A registration, a deregistration or a watch made between the two is in
+neither the `hello` (built before it) nor any frame (nothing is sent before
+`ready`), so `ready` sends the difference — the table set's change as one
+`watch`, each registration made or replaced as a `register`, each dropped one as
+a `deregister` — and whoever waited on those changes waits for the relay's
+answer to them. Before this, `ready` recorded such a registration as held: a
+subscription made in that window was never marked, and a cached read was
+admitted and never evicted. The read cache rides the same gate (`read-cache.md`
+"Admission").
+
 ### Reconnect, replay and resets
 
 `hello` carries `matching: true`, the `since` position and **every current

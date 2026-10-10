@@ -875,6 +875,173 @@ test('relay client: an acknowledgement waits behind the frames before it', async
   }
 });
 
+/** Whether a promise has settled, after the microtasks before it ran. */
+async function settled(promise: Promise<void> | null): Promise<boolean> {
+  let done = false;
+  void promise!.then(() => (done = true));
+  await sleep(1);
+  return done;
+}
+
+test('relay client: what changed between the hello and its ready goes out with the ready (B435)', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  try {
+    const { transport, counters, sink: s } = makeMatching();
+    const REG2: WireRegistration = {
+      'public.posts': { mode: 'marks', columns: ['title'] },
+    };
+    // Held before the socket is up: the hello carries these.
+    assertEq(transport.register(7, REG), null, 'rides the hello');
+    assertEq(transport.register(8, REG), null, 'rides the hello');
+    assertEq(transport.watch(['public.gone'], []), null, 'rides the hello');
+    const started = transport.start(s);
+    const socket = FakeWebSocket.last();
+    socket.open();
+    const hello = socket.sent[0] as unknown as Record<string, unknown>;
+    assertEq(hello.regs, { '7': REG, '8': REG }, 'the hello as built');
+    assertEq(hello.watch, ['public.gone'], 'and its table set');
+
+    // The hello is out and `ready` is not back: neither carries these, and
+    // nothing may be sent before `ready`. The relay used to never hear of
+    // them, and `ready` said it held them — a subscription made here was
+    // never marked, and a cached read was admitted and never evicted.
+    const watched = transport.watch(['public.posts'], []);
+    assert(watched !== null, 'a first read on an added table waits');
+    assertEq(transport.watch([], ['public.gone']), null, 'a removal: nothing');
+    const nine = transport.register(9, REG);
+    assert(nine !== null, 'a new registration waits');
+    const replaced = transport.register(7, REG2);
+    const replacedAgain = transport.register(7, REG2);
+    const dropped = transport.register(12, REG);
+    transport.deregister(12);
+    assert(await settled(dropped), 'deregistered: its waiter is released');
+    transport.deregister(8);
+    assertEq(socket.sent.length, 1, 'nothing goes out before ready');
+
+    socket.frame({
+      t: 'ready',
+      resumed: false,
+      slot: 's',
+      position: '0/100',
+      matching: true,
+    });
+    await started;
+    assertEq(
+      socket.sent.slice(1),
+      [
+        { t: 'watch', add: ['public.posts'], remove: ['public.gone'] },
+        { t: 'deregister', sub: 8 },
+        { t: 'register', sub: 7, epoch: 1, tables: REG2 },
+        { t: 'register', sub: 9, epoch: 1, tables: REG },
+      ] as unknown as ClientFrame[],
+      'ready sends the difference: the table set, a drop, a swap, a new one',
+    );
+    assertEq(counters.relay!.registrations, 2, 'what the relay will hold');
+    assert(!(await settled(watched)), 'the watch waits for its answer');
+    assert(!(await settled(nine)), 'the registration waits for its answer');
+    socket.frame({ t: 'watching' });
+    assert(await settled(watched), 'watching releases the first read');
+    socket.frame({ t: 'registered', sub: 9, epoch: 1, position: '0/110' });
+    assert(await settled(nine), 'registered releases it');
+    assert(!(await settled(replaced)), 'a swap waits for its own answer');
+    socket.frame({ t: 'registered', sub: 7, epoch: 1, position: '0/110' });
+    assert(await settled(replaced), 'both waiters on the swap are released');
+    assert(
+      await settled(replacedAgain),
+      'both waiters on the swap are released',
+    );
+    transport.stop();
+  } finally {
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
+test('relay client: late changes on a relay that declines, a net-zero watch, a lost hello (B435)', async () => {
+  (globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket;
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    // A table added and removed again before `ready`: nothing to send, and
+    // the read that waited goes on. A relay that declines matching holds
+    // no registration, so nobody waits for one.
+    {
+      const { transport, sink: s } = makeMatching();
+      const started = transport.start(s);
+      const socket = FakeWebSocket.last();
+      socket.open();
+      const watched = transport.watch(['public.tmp'], []);
+      transport.watch([], ['public.tmp']);
+      const registered = transport.register(5, REG);
+      socket.frame({
+        t: 'ready',
+        resumed: false,
+        slot: 's',
+        position: '0/100',
+        matching: false,
+      });
+      await started;
+      assertEq(socket.sent.length, 1, 'nothing to catch up on');
+      assert(await settled(watched), 'the net-zero watch is released');
+      assert(await settled(registered), 'a declined registration too');
+      transport.stop();
+    }
+    // The socket drops with the hello unanswered: a late watch is released
+    // as sent ones are; a late registration rides the next hello and the
+    // next `ready` acknowledges it, with any waiter carried from before.
+    {
+      const { transport, sink: s } = makeMatching();
+      const started = transport.start(s);
+      const first = FakeWebSocket.last();
+      first.open();
+      first.frame({
+        t: 'ready',
+        resumed: false,
+        slot: 's',
+        position: '0/100',
+        matching: true,
+      });
+      await started;
+      const carried = transport.register(6, REG);
+      first.drop();
+      await sleep(60); // the reconnect's backoff
+      const second = FakeWebSocket.last();
+      assert(second !== first, 'reconnecting');
+      second.open();
+      const watched = transport.watch(['public.posts'], []);
+      const six = transport.register(6, REG);
+      const four = transport.register(4, REG);
+      second.drop();
+      assert(await settled(watched), 'a late watch is released by the loss');
+      assert(!(await settled(six)), 'a late registration is not');
+      await sleep(120);
+      const third = FakeWebSocket.last();
+      assert(third !== second, 'reconnecting again');
+      third.open();
+      const hello = third.sent[0] as unknown as Record<string, unknown>;
+      assertEq(
+        Object.keys(hello.regs as object),
+        ['4', '6'],
+        'the hello has them',
+      );
+      third.frame({
+        t: 'ready',
+        resumed: false,
+        slot: 's',
+        position: '0/100',
+        matching: true,
+      });
+      assert(await settled(six), 'ready acknowledges the late one');
+      assert(await settled(four), 'and one that was only ever late');
+      assert(await settled(carried), 'and the one carried from before');
+      assertEq(third.sent.length, 1, 'with nothing left to catch up on');
+      transport.stop();
+    }
+  } finally {
+    console.warn = realWarn;
+    (globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket;
+  }
+});
+
 // ---------------------- membership deltas (B43) ----------------------
 
 /** A registration whose membership key set is the only thing that moves —

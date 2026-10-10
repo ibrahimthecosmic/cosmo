@@ -103,8 +103,8 @@ const TABLES: ReadonlyMap<string, TableReg> = new Map([[
 class Host1 implements CacheHost {
   warn = warner(undefined);
   next = 1;
-  registerCache(): number {
-    return this.next++;
+  registerCache(): { id: number; acknowledged: null } {
+    return { id: this.next++, acknowledged: null };
   }
   deregisterCache(): void {}
   admits(): boolean {

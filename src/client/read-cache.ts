@@ -87,11 +87,13 @@ export interface ReadCacheStats {
  * it (and so the unit suite can drive it with a fake). */
 export interface CacheHost {
   /** Index a footprint's registrations under a fresh id; `evict` is called
-   * when a mark reaches them. */
+   * when a mark reaches them. `acknowledged`, when not null, is what the
+   * statement must wait for: a matching relay holding the registration
+   * (B435). */
   registerCache(
     tables: ReadonlyMap<string, TableReg>,
     evict: () => void,
-  ): number;
+  ): { id: number; acknowledged: Promise<void> | null };
   deregisterCache(id: number): void;
   /** Whether the stream is live enough to vouch for an entry. */
   admits(): boolean;
@@ -129,8 +131,13 @@ interface Flight {
   id: number;
   rows: Promise<Rec[]>;
   /** A mark reached the registration while the read was running, so its
-   * rows cannot be vouched for (specs/read-cache.md "Admission"). */
+   * rows cannot be vouched for (specs/read-cache.md "Admission"). Set by
+   * `spoil`, which also ends a wait on `acknowledged`. */
   dirty: boolean;
+  spoil: () => void;
+  spoiled: Promise<void>;
+  /** The registration's acknowledgement the statement waits for. */
+  acknowledged: Promise<void> | null;
   /** Readers still waiting on it. One without a signal never leaves. */
   waiters: number;
   /** The statement's own signal: aborted once every waiter has left, and by
@@ -409,9 +416,8 @@ export class ReadCache {
     // refused) or evicts the entry once it is admitted. That ordering is
     // what makes admission sound without a snapshot on the wire.
     const holder: { flight?: Flight } = {};
-    const id = this.host.registerCache(tables(), () => {
-      const flight = holder.flight;
-      if (flight !== undefined) flight.dirty = true;
+    const { id, acknowledged } = this.host.registerCache(tables(), () => {
+      holder.flight?.spoil();
       this.evict(id);
     });
     this.byId.set(id, key);
@@ -426,10 +432,17 @@ export class ReadCache {
     // Node's default policy). Joiners await `flight.rows` themselves, so they
     // still see the error (specs/read-cache.md "Single flight").
     rows.catch(() => {});
+    let spoiled!: () => void;
     const flight: Flight = {
       id,
       rows,
       dirty: false,
+      spoil: () => {
+        flight.dirty = true;
+        spoiled();
+      },
+      spoiled: new Promise<void>((resolve) => spoiled = resolve),
+      acknowledged,
       waiters: 0,
       abandon: new AbortController(),
     };
@@ -459,7 +472,7 @@ export class ReadCache {
         if (--flight.waiters > 0) return;
         // Nobody is left to answer, and the key may already be a newer
         // flight's: whatever this one returns late is not admitted.
-        flight.dirty = true;
+        flight.spoil();
         this.land(key, flight);
         flight.abandon.abort(signal.reason);
       };
@@ -492,6 +505,16 @@ export class ReadCache {
     fail: (error: unknown) => void,
   ): Promise<void> {
     const { id } = flight;
+    // A matching relay holds the registration before the statement takes
+    // its snapshot, or a commit it decoded first is marked for nobody
+    // (B435). Doubt ends the wait — the rows are refused whatever they are,
+    // and the readers still get them.
+    if (flight.acknowledged !== null) {
+      await Promise.race([flight.acknowledged, flight.spoiled]);
+    }
+    // The stream was live when the statement went out: a read sent before
+    // it was can miss a commit no stream carried (B435).
+    const vouched = this.host.admits();
     let result: Rec[];
     try {
       result = await exec(flight.abandon.signal);
@@ -506,7 +529,7 @@ export class ReadCache {
     this.land(key, flight);
     const bytes = estimateBytes(result);
     const bucket = model === undefined ? undefined : this.buckets.get(model);
-    if (flight.dirty || !this.host.admits()) {
+    if (flight.dirty || !vouched || !this.host.admits()) {
       this.stats.refused++;
       this.release(id);
     } else if (this.overBytes(bytes, bucket)) {
@@ -628,7 +651,7 @@ export class ReadCache {
    * marked so they cannot admit what they were about to. */
   clear(): void {
     for (const [key, entry] of this.entries) this.drop(key, entry);
-    for (const flight of this.flights.values()) flight.dirty = true;
+    for (const flight of this.flights.values()) flight.spoil();
     this.stats.cleared++;
     this.bytes = 0;
     this.account();
