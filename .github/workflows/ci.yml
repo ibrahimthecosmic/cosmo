@@ -6,18 +6,19 @@
 # consumer example installed from GitHub and run on Node, Deno and Bun.
 # 18 is the supported floor; no older major is tested.
 #
-# Where the jobs run: on khidmat while the repository is private (2026-10-10:
-# hosted minutes are metered for a private repository, and this account's ran
-# out), on GitHub's hosted runners once it is public (B428). On khidmat the
-# light jobs share its two runners labelled `light`; both e2e suites take its
-# one labelled `postgres`, one after the other and only after every light job
-# has passed — the live-query tests pin throttle windows of tens of
-# milliseconds, which a suite sharing its four cores with other work misses
-# (and a lint or type failure stops the run before 45 minutes of e2e). A public
-# repository sends every job to GitHub's runners with no commit
-# (`github.event.repository.private`), so a fork's pull request never reaches
-# the machine; the repository variable HOSTED_ONLY (any value) does the same
-# while khidmat is down.
+# Where the jobs run: on our self-hosted runners while the repository is
+# private (2026-10-10: hosted minutes are metered for a private repository, and
+# this account's ran out), on GitHub's hosted runners once it is public (B428).
+# The self-hosted machine (since 2026-10-15 a WSL2 Ubuntu on a Windows desktop;
+# khidmat before it) has three runners labelled `light`, which the light jobs
+# share; both e2e suites take the one labelled `postgres`, one after the other
+# and only after every light job has passed — the live-query tests pin
+# throttle windows of tens of milliseconds, which a suite sharing its cores
+# with other work misses (and a lint or type failure stops the run before 45
+# minutes of e2e). A public repository sends every job to GitHub's runners with
+# no commit (`github.event.repository.private`), so a fork's pull request never
+# reaches the machine; the repository variable HOSTED_ONLY (any value) does the
+# same while the machine is down.
 #
 # Not run: a tag push (its commit already ran on main) and a change confined to
 # plans/, which no job reads.
@@ -44,8 +45,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # khidmat keeps its pnpm store; only a hosted runner round-trips it
-          # through the Actions cache.
+          # A self-hosted runner keeps its pnpm store; only a hosted one
+          # round-trips it through the Actions cache.
           cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
@@ -81,8 +82,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # khidmat keeps its pnpm store; only a hosted runner round-trips it
-          # through the Actions cache.
+          # A self-hosted runner keeps its pnpm store; only a hosted one
+          # round-trips it through the Actions cache.
           cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: denoland/setup-deno@v2
         with:
@@ -139,7 +140,7 @@ jobs:
     needs: [static, bun, workers, consumer, example]
     runs-on: ${{ github.event.repository.private && !vars.HOSTED_ONLY && fromJSON('["self-hosted", "postgres"]') || 'ubuntu-latest' }}
     # The suite takes about 12 minutes on GitHub's runners; the limit counts
-    # from the job's start, not its wait for khidmat.
+    # from the job's start, not its wait for a runner.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -147,8 +148,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # khidmat keeps its pnpm store; only a hosted runner round-trips it
-          # through the Actions cache.
+          # A self-hosted runner keeps its pnpm store; only a hosted one
+          # round-trips it through the Actions cache.
           cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       # Deno stays installed: the suite shells out to `deno check` / `deno fmt`
       # to assert emitted code is check- and fmt-clean on either runtime.
@@ -207,8 +208,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # khidmat keeps its pnpm store; only a hosted runner round-trips it
-          # through the Actions cache.
+          # A self-hosted runner keeps its pnpm store; only a hosted one
+          # round-trips it through the Actions cache.
           cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - uses: oven-sh/setup-bun@v2
         with:
@@ -240,8 +241,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # khidmat keeps its pnpm store; only a hosted runner round-trips it
-          # through the Actions cache.
+          # A self-hosted runner keeps its pnpm store; only a hosted one
+          # round-trips it through the Actions cache.
           cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - run: pnpm install --frozen-lockfile
       # wrangler (and the workerd binary it ships) lives in its own package
@@ -272,8 +273,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          # khidmat keeps its pnpm store; only a hosted runner round-trips it
-          # through the Actions cache.
+          # A self-hosted runner keeps its pnpm store; only a hosted one
+          # round-trips it through the Actions cache.
           cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
       - run: pnpm install --frozen-lockfile
       - run: pnpm run build
